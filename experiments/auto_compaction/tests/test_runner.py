@@ -13,7 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from experiments.auto_compaction import runner
-from experiments.auto_compaction.datasets import Case, smoke_cases
+from experiments.auto_compaction.datasets import Case, case_hash, smoke_cases
 from experiments.auto_compaction.runner import (
     ConfigError,
     ContextConfig,
@@ -269,7 +269,7 @@ class CliTests(unittest.TestCase):
     def test_later_day_commands_exist_but_refuse_to_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.write_config(tmp, sample_config())
-            for command in ("generate-diagnostics", "smoke", "freeze"):
+            for command in ("generate-diagnostics", "freeze"):
                 with self.subTest(command = command):
                     code, _, err = self.run_cli(command, "--config", path)
                     self.assertEqual(code, 2)
@@ -855,6 +855,346 @@ class ArtifactStoreTests(unittest.TestCase):
         path = self.store.save_originals("case-a", {"t1": CappedText("full", True, 9, 4, 5)})
         self.assertEqual(path, self.config.experiment_dir / "originals" / "case-a.json")
         self.assertEqual(json.loads(path.read_text())["t1"]["original_tokens"], 9)
+
+
+# --- smoke ------------------------------------------------------------------------------
+
+
+def _smoke_config(root: Path) -> runner.Config:
+    raw = sample_config()
+    raw["runtime_root"] = str(root / "run")
+    return validate_config(raw)
+
+
+class FakeStudio:
+    """A Studio stand-in for the smoke command: counts words, appends a capture per
+    generation like the hook does, and refuses an over-budget baseline like Studio."""
+
+    def __init__(self, capture_log: Path, context_length: int = 2048):
+        self.capture_log = capture_log
+        self.context_length = context_length
+        self.payloads: list[dict] = []
+        self.counted: list[dict] = []
+        self.threads: list[str] = []
+
+    def status(self):
+        n = self.context_length
+        return {
+            "is_gguf": True, "context_length": n, "requested_context_length": n, "speculative_type": "off",
+            "parallel_slots": 1, "resident_on_gpu": True, "supports_tools": True, "llama_cpp_installed_tag": "b1",
+        }
+
+    def load(self, payload, **kw):
+        self.context_length = payload["max_seq_length"]
+        return {"status": "loaded"}
+
+    def count_tokens(self, payload):
+        self.counted.append(copy.deepcopy(payload))
+        return {"input_tokens": count_messages(payload["messages"])}
+
+    def create_thread(self, thread_id, **kw):
+        self.threads.append(thread_id)
+
+    def put_messages(self, thread_id, rows):
+        return rows
+
+    def stream_completion(self, payload, **kw):
+        self.payloads.append(copy.deepcopy(payload))
+        budget = studio_prompt_budget(self.context_length, payload["max_tokens"])
+        if payload["context_overflow"] == "error" and count_messages(payload["messages"]) > budget:
+            return StreamResult(error = {"message": "context length exceeded"}, done = True)
+        with open(self.capture_log, "a", encoding = "utf-8") as handle:
+            handle.write(json.dumps({"sequence": len(self.payloads), "payload": payload}) + "\n")
+        return StreamResult(text = "a short reply", usage = {"prompt_tokens": 10, "completion_tokens": 3}, done = True)
+
+
+FAKE_CMDLINE = lambda n: [["llama-server", "--no-context-shift", "--parallel", "1", "-c", str(n)]]
+
+
+class SmokeRunTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = _smoke_config(self.root)
+        self.capture = self.root / "captured_payloads.jsonl"
+        self.studio = FakeStudio(self.capture)
+
+    def smoke(self, scope = "constrained_a", **kw) -> int:
+        run = runner.SmokeRun(
+            self.config, self.studio, capture_log = self.capture,
+            cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length),
+        )
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return run.execute(scope, **kw)
+
+    def cell_dir(self, case_id, policy, context = "constrained_a") -> Path:
+        return self.config.experiment_dir / "cases" / case_id / context / policy
+
+    def test_stop_after_case_leaves_next_case_untouched(self):
+        first, second = runner.SMOKE_MATRIX["constrained_a"][:2]
+        code = self.smoke(stop_after = 1)
+        self.assertEqual(code, 0)
+        self.assertTrue((self.cell_dir(*first) / "attempt-1" / "complete.json").exists())
+        self.assertFalse(self.cell_dir(*second).exists())
+        result = json.loads((self.cell_dir(*first) / "attempt-1" / "result.json").read_text())
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("score", result)
+        gate = json.loads((self.config.experiment_dir / "smoke" / "gate.json").read_text())
+        self.assertFalse(gate["passed"])
+
+    def test_resume_skips_completed_cells_and_refuses_without_it(self):
+        self.smoke(stop_after = 1)
+        first = runner.SMOKE_MATRIX["constrained_a"][0]
+        self.assertEqual(self.smoke(stop_after = 1), 2)
+        self.smoke(resume = True, stop_after = 1)
+        self.assertEqual(sorted(p.name for p in self.cell_dir(*first).iterdir()), ["attempt-1"])
+        self.assertTrue(self.cell_dir(*runner.SMOKE_MATRIX["constrained_a"][1]).exists())
+
+    def test_full_constrained_run_records_evidence_for_every_check(self):
+        self.smoke()
+        gate = json.loads((self.config.experiment_dir / "smoke" / "gate.json").read_text())
+        mine = {e["check"] for e in gate["entries"] if e["scope"] == "constrained_a"}
+        for check in ("cells", "1_three_checkpoints", "2_recall_and_clean_baselines", "3_inert_tool_history",
+                      "4_same_capped_tool_text", "5_oversized_baseline_errors", "6_summary_calls",
+                      "7_captures", "8_forced_compaction", "native_checkpoint_path"):
+            self.assertIn(check, mine)
+        entries = {e["check"]: e for e in gate["entries"] if e["scope"] == "constrained_a"}
+        self.assertTrue(entries["cells"]["passed"], entries["cells"]["detail"])
+        self.assertTrue(entries["4_same_capped_tool_text"]["passed"], entries["4_same_capped_tool_text"]["detail"])
+        self.assertTrue(entries["5_oversized_baseline_errors"]["passed"])
+        self.assertTrue(entries["7_captures"]["passed"], entries["7_captures"]["detail"])
+        self.assertIs(entries["8_forced_compaction"]["forced"], True)
+        self.assertTrue(entries["8_forced_compaction"]["passed"], entries["8_forced_compaction"]["detail"])
+        for entry in entries.values():
+            self.assertTrue(entry["evidence"], entry["check"])
+        # The fake reports no checkpoints, so the natural-reset check must fail, with counts.
+        self.assertFalse(entries["1_three_checkpoints"]["passed"])
+        self.assertEqual(entries["1_three_checkpoints"]["detail"]["natural_resets"], 0)
+        self.assertIn("smoke-three-checkpoints", gate["fixtures"]["constrained_a"])
+        self.assertFalse(gate["passed"])
+        # Baselines never carried a thread; count calls priced the same fields.
+        for payload in self.studio.payloads:
+            if payload["context_overflow"] == "error":
+                self.assertNotIn("thread_id", payload)
+        self.assertTrue(all(p["enable_thinking"] is False for p in self.studio.counted))
+
+    def test_full_scope_loads_derived_size_and_reuses_tool_free_cells(self):
+        code = self.smoke("full")
+        load = json.loads((self.config.experiment_dir / "smoke" / "full" / "load.json").read_text())
+        self.assertEqual(load["context_length"], derive_full_context(load["longest_tokens"], 512))
+        self.assertEqual(load["margin"], full_margin(load["longest_tokens"]))
+        self.assertEqual(self.studio.context_length, load["context_length"])
+        self.assertEqual(load["problems"], [])
+        reused = json.loads(next(self.cell_dir("smoke-short", "full", "constrained_b").glob("attempt-*/result.json")).read_text())
+        self.assertEqual(reused["reused_from"], "constrained_a")
+        self.assertEqual(reused["status"], "completed")
+        gate = json.loads((self.config.experiment_dir / "smoke" / "gate.json").read_text())
+        full = {e["check"]: e for e in gate["entries"] if e["scope"] == "full"}
+        self.assertTrue(full["full_load"]["passed"], full["full_load"]["detail"])
+        self.assertTrue(full["cells"]["passed"], full["cells"]["detail"])
+        self.assertEqual(code, 0 if all(e["passed"] for e in full.values()) else 1)
+
+    def test_failed_first_full_cell_fails_its_reused_cells(self):
+        cases, _ = smoke_cases(self.config.runtime.seed)
+        run = runner.SmokeRun(self.config, self.studio, capture_log = self.capture,
+                              cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length))
+        case = next(c for c in cases if c.case_id == "smoke-short")
+        attempt = run.store.begin(
+            case.case_id, "constrained_a", "full", case_hash = case_hash(case), config_hash = run.config_digest
+        )
+        attempt.complete({"status": "failed", "prediction": None, "score": None})
+        with redirect_stdout(io.StringIO()):
+            run._reuse_cell(case, "constrained_b", "constrained_a")
+        result = json.loads(next(self.cell_dir("smoke-short", "full", "constrained_b").glob("attempt-*/result.json")).read_text())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reused_from"], "constrained_a")
+
+
+class SmokeCliTests(unittest.TestCase):
+    def test_smoke_cli_no_longer_says_not_implemented(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "run.json")
+            with open(path, "w", encoding = "utf-8") as handle:
+                json.dump(sample_config(), handle)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                # Nothing listens on the discard port: the command must try Studio and fail closed.
+                code = runner.main(["smoke", "--config", path, "--base-url", "http://127.0.0.1:9", "--resume",
+                                    "--stop-after-case", "1", "--context", "constrained_b"])
+        self.assertNotIn("not implemented", err.getvalue())
+        self.assertEqual(code, 1)
+        self.assertIn("Studio", err.getvalue())
+
+
+# Synthetic evidence for evaluate_gate: one dict per call, as collected from an attempt.
+
+
+def gcall(purpose, round_index = None, *, request = None, truncation = None, captures = None, error = None):
+    payloads = captures if captures is not None else [{"messages": [{"role": "user", "content": "recent"}]}]
+    return {
+        "purpose": purpose, "round": round_index, "request": request or {"messages": []},
+        "context_truncation": truncation, "error": error, "capture": {"start": 0, "end": len(payloads)},
+        "captures": [{"payload": p} for p in payloads],
+    }
+
+
+def gcell(case_id, policy, calls = (), *, scope = "constrained_a", status = "completed", score = True, **result):
+    return {
+        "case": case_id, "policy": policy, "scope": scope, "context": scope,
+        "dir": f"/x/{scope}/{case_id}/{policy}/attempt-1",
+        "result": {"status": status, "score": score, "prediction": "ok", **result}, "calls": list(calls),
+    }
+
+
+def reset(round_index, *, archived = 4, forced = False, checkpoint = True):
+    truncation = {"checkpoint_started": True, "archived_messages": archived, "dropped_messages": archived, "fits": True}
+    if checkpoint:
+        truncation["checkpoint"] = {"id": f"cp{round_index}"}
+    request = {"messages": [], **({"compact_context": True} if forced else {})}
+    return gcall("bookkeeping", round_index, request = request, truncation = truncation)
+
+
+def steady(round_index, *, captures = None):
+    truncation = {"checkpoint": {"id": "cp"}, "checkpoint_started": False, "fits": True, "dropped_messages": 0}
+    return gcall("bookkeeping", round_index, truncation = truncation, captures = captures)
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.config = validate_config(sample_config())
+        cases, self.answers = smoke_cases(self.config.runtime.seed)
+        self.cases = {c.case_id: c for c in cases}
+
+    def gate(self, cells):
+        evidence = {"cells": cells, "runs": {"constrained_a": {"scope": "constrained_a", "infra_failures": []}},
+                    "oversized": {}, "full": None}
+        return runner.evaluate_gate(evidence, cases = self.cases, answers = self.answers, config = self.config)
+
+    def entry(self, gate, check, scope = "constrained_a"):
+        return next(e for e in gate["entries"] if e["check"] == check and e["scope"] == scope)
+
+    def test_gate_requires_three_natural_checkpoints_excluding_forced(self):
+        forced = gcell("smoke-forced", "native", [reset(0, forced = True)], forced = True)
+        rounds = [reset(0), steady(1), reset(2), steady(3), reset(4, forced = True)]
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds), forced])
+        check = self.entry(gate, "1_three_checkpoints")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["natural_resets"], 2)
+        self.assertEqual(len(check["detail"]["rounds"]), 5)
+        self.assertIs(self.entry(gate, "8_forced_compaction")["forced"], True)
+
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds + [steady(5), reset(6)]), forced])
+        self.assertTrue(self.entry(gate, "1_three_checkpoints")["passed"], self.entry(gate, "1_three_checkpoints"))
+
+        # An evicted filler turn back in a between-resets payload fails, even with enough resets.
+        evicted = self.cases["smoke-three-checkpoints"].source[0]["content"]
+        leaked = steady(5, captures = [{"messages": [{"role": "user", "content": evicted}]}])
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds + [leaked, reset(6)]), forced])
+        check = self.entry(gate, "1_three_checkpoints")
+        self.assertFalse(check["passed"])
+        self.assertTrue(any("evicted" in p for p in check["detail"]["problems"]))
+
+    def test_gate_fails_on_dropped_notice_without_checkpoint(self):
+        notice = gcall("bookkeeping", 3, truncation = {"dropped_messages": 4, "fits": True})
+        rounds = [reset(0), steady(1), reset(2), steady(3), reset(4), notice]
+        gate = self.gate([
+            gcell("smoke-three-checkpoints", "native", rounds),
+            gcell("smoke-recall", "native", [notice]),
+        ])
+        check = self.entry(gate, "native_checkpoint_path")
+        self.assertFalse(check["passed"])
+        self.assertEqual({p["case"] for p in check["detail"]["without_checkpoint"]}, {"smoke-recall", "smoke-three-checkpoints"})
+        self.assertFalse(gate["passed"])
+        # A reset reported without the checkpoint key is not a natural checkpoint either.
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", [reset(0, checkpoint = False), reset(1), reset(2)])])
+        self.assertEqual(self.entry(gate, "1_three_checkpoints")["detail"]["natural_resets"], 2)
+
+    def test_smoke_refuses_forced_compaction_outside_tagged_case(self):
+        forced = gcell("smoke-forced", "native", [reset(0, forced = True)], forced = True)
+        gate = self.gate([forced])
+        self.assertTrue(self.entry(gate, "8_forced_compaction")["passed"])
+        sneaky = gcell("smoke-recall", "native", [reset(0, forced = True)])
+        gate = self.gate([forced, sneaky])
+        check = self.entry(gate, "8_forced_compaction")
+        self.assertFalse(check["passed"])
+        self.assertEqual([v["case"] for v in check["detail"]["forced_outside_tagged_case"]], ["smoke-recall"])
+        # And the replay itself never forces an untagged case.
+        client = FakeStudio(Path(tempfile.gettempdir()) / "unused-capture.jsonl")
+        source, _ = prepare_case(self.cases["smoke-short"], self.config.contexts["constrained_a"], words)
+        replay = NativeReplay(client, self.cases["smoke-short"], self.config.contexts["constrained_a"], self.config,
+                              lambda r: None, source = source, thread_id = "ace-t")
+        replay.observe(0)
+        self.assertNotIn("compact_context", client.payloads[0])
+
+    def test_uncapped_middle_in_a_generation_fails_check_3_but_counting_it_does_not(self):
+        middle = "check 033: subsystem cache-tier nominal"
+        evidence = {"t": {"capped": True, "capped_text": "HEAD\n[cut]\nTAIL", "capped_sha256": "x",
+                          "head_line": "HEAD", "tail_line": "TAIL", "omitted_middle": middle}}
+        tool_request = {"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+                                     {"role": "tool", "tool_call_id": "c1", "content": "HEAD\n[cut]\nTAIL"}],
+                        "studio_tool_history": True}
+        truncation = {"checkpoint": {}, "fits": True, "dropped_messages": 0}
+        native = gcell("smoke-tool", "native", [
+            gcall("count", request = {"messages": [{"role": "user", "content": middle}]}, captures = []),
+            gcall("bookkeeping", 1, request = tool_request, truncation = truncation, captures = [tool_request]),
+        ], tool_evidence = evidence)
+        negative = gcell("smoke-tool-negative", "native", prediction = "That is not available.")
+        check = self.entry(self.gate([native, negative]), "3_inert_tool_history")
+        self.assertTrue(check["passed"], check["detail"])
+        self.assertEqual(check["detail"]["first_tool_payload"], ["structured"])
+        leak = gcall("final", request = {"messages": [{"role": "user", "content": middle}]})
+        native["calls"].append(leak)
+        check = self.entry(self.gate([native, negative]), "3_inert_tool_history")
+        self.assertFalse(check["passed"])
+        self.assertEqual(len(check["detail"]["uncapped_middle_leaks"]), 1)
+
+    def test_short_control_must_show_no_checkpoint_and_nothing_dropped(self):
+        quiet = {"checkpoint": {}, "checkpoint_started": False, "dropped_messages": 0, "fits": True}
+        cells = [gcell("smoke-short", "native", [gcall("bookkeeping", 0, truncation = quiet), gcall("final")]),
+                 gcell("smoke-short", "trim")]
+        self.assertTrue(self.entry(self.gate(cells), "short_control")["passed"])
+        cells[0]["calls"].append(reset(0))
+        check = self.entry(self.gate(cells), "short_control")
+        self.assertFalse(check["passed"])
+        self.assertEqual(len(check["detail"]["problems"]), 1)
+
+    def test_extra_native_captures_are_listed_not_failed(self):
+        native = gcell("smoke-recall", "native", [gcall("bookkeeping", 0, captures = [{"messages": []}] * 3)])
+        baseline = gcell("smoke-recall", "trim", [gcall("final", captures = [{"messages": []}] * 2)])
+        gate = self.gate([native])
+        check = self.entry(gate, "7_captures")
+        self.assertTrue(check["passed"], check)
+        self.assertEqual(check["detail"]["recall_continuations"][0]["extra"], 2)
+        check = self.entry(self.gate([native, baseline]), "7_captures")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["mismatches"][0]["captures"], 2)
+
+    def test_baseline_with_recall_block_or_thread_fails_check_2(self):
+        dirty = gcell("smoke-recall", "trim", [gcall("final", captures = [{"messages": [
+            {"role": "user", "content": "<recalled_conversation>x</recalled_conversation>"}]}])])
+        threaded = gcell("smoke-recall", "summary", [gcall("final", request = {"messages": [], "thread_id": "t"})])
+        check = self.entry(self.gate([gcell("smoke-recall", "native"), dirty, threaded]), "2_recall_and_clean_baselines")
+        self.assertFalse(check["passed"])
+        self.assertEqual(len(check["detail"]["violations"]), 2)
+
+
+class LiveCounterTests(unittest.TestCase):
+    def test_count_text_subtracts_empty_user_message_and_logs_counts(self):
+        studio = FakeStudio(Path(tempfile.gettempdir()) / "unused.jsonl")
+        logged = []
+        counter = runner.LiveCounter(studio, max_tokens = 512, log = logged.append)
+        self.assertEqual(counter.count_text("one two three"), 3)
+        self.assertEqual(counter.count_text("four"), 1)
+        self.assertEqual(len(studio.counted), 3)  # the empty message is counted once
+        self.assertEqual({r["purpose"] for r in logged}, {"count"})
+        tool = [{"role": "tool", "content": "x", "tool_call_id": "c"}]
+        counter.count(tool)
+        self.assertIs(studio.counted[-1]["studio_tool_history"], True)
+        self.assertIs(studio.counted[-1]["enable_thinking"], False)
+        self.assertNotIn("thread_id", studio.counted[-1])
+        runner.LiveCounter(studio, max_tokens = 512, thread_id = "ace-x").count([])
+        self.assertEqual(studio.counted[-1]["thread_id"], "ace-x")
 
 
 if __name__ == "__main__":

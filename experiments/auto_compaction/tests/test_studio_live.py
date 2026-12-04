@@ -1,4 +1,4 @@
-"""Day 1 gate against a real Studio and model. Colab only.
+"""Day 1 and Day 2 gates against a real Studio and model. Colab only.
 
 Needs, in the environment:
   AUTO_COMPACTION_LIVE=1
@@ -12,6 +12,12 @@ constrained sizes (preflight does that). Run with:
 Gate (plan, Day 1): a natural checkpoint, archived evidence recalled from the right thread
 only, and follow-up turns that keep the epoch instead of regrowing or resetting again.
 Everything a test sees is also written under <experiment_dir>/day1_gate/ for the record.
+
+Day 2 (``Day2SmokeTests``): the ``smoke`` command has already run for constrained_a,
+constrained_b and full; these tests read <experiment_dir>/smoke/gate.json (from the config in
+AUTO_COMPACTION_CONFIG) and require every entry to pass. They need no model loaded:
+
+  python -m pytest experiments/auto_compaction/tests/test_studio_live.py -m live -k Day2SmokeTests -v
 """
 
 import json
@@ -228,6 +234,44 @@ class Day1GateTests(unittest.TestCase):
         self.assertNotIn(SECRET, result.text)
         for record in captured:
             self.assertNotIn(SECRET, payload_text(record), "another thread's archive leaked into this one")
+
+
+
+@unittest.skipUnless(LIVE, "set AUTO_COMPACTION_LIVE=1 in Colab after the three smoke runs")
+class Day2SmokeTests(unittest.TestCase):
+    """The Day 2 gate is gate.json itself: every check reads saved evidence, so the test only
+    has to insist that the file is complete and that nothing in it failed."""
+
+    @classmethod
+    def setUpClass(cls):
+        from experiments.auto_compaction.runner import SMOKE_SCOPES
+
+        cls.config = load_config(os.environ["AUTO_COMPACTION_CONFIG"])
+        cls.path = cls.config.experiment_dir / "smoke" / "gate.json"
+        if not cls.path.exists():
+            raise AssertionError(f"{cls.path} is missing: run smoke for {', '.join(SMOKE_SCOPES)} first")
+        cls.gate = json.loads(cls.path.read_text(encoding = "utf-8"))
+        cls.scopes = SMOKE_SCOPES
+
+    def test_every_scope_ran(self):
+        ran = {entry["scope"] for entry in self.gate["entries"] if entry["check"] != "context_ran"}
+        self.assertEqual(ran, set(self.scopes), f"scopes without a smoke run: {set(self.scopes) - ran}")
+
+    def test_every_entry_passes(self):
+        self.assertTrue(self.gate["entries"], "gate.json has no entries")
+        for entry in self.gate["entries"]:
+            with self.subTest(check = entry["check"], scope = entry["scope"]):
+                self.assertTrue(
+                    entry["passed"],
+                    json.dumps({"evidence": entry["evidence"], "detail": entry["detail"]}, indent = 1, default = str)[:4000],
+                )
+        self.assertTrue(self.gate["passed"], self.gate["failed"])
+
+    def test_forced_case_is_tagged_and_not_a_natural_checkpoint(self):
+        forced = [e for e in self.gate["entries"] if e["check"] == "8_forced_compaction" and e.get("forced")]
+        self.assertTrue(forced, "no gate entry carries forced: true")
+        for entry in forced:
+            self.assertIs(entry["detail"]["counted_under_check_1"], False)
 
 
 if __name__ == "__main__":

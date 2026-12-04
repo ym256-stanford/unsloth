@@ -11,13 +11,15 @@ only hook (`studio_server.install_capture_hook`) records payloads without alteri
 
 | Path | What it does | Status |
 | --- | --- | --- |
-| `runner.py` | Config validation and the CLI | Day 1: `validate-config` and `preflight` work; later commands refuse until their day |
+| `runner.py` | Config validation, canonical replay, append-only call logs, durable attempts and resume, the `smoke` gate, and the CLI | Day 1: `validate-config`, `preflight`; Day 2: replay, storage and `smoke`; later commands refuse until their day |
 | `studio_adapter.py` | Auth, load/status checks, threads, streamed completions, saved fit metadata | Day 1 |
 | `studio_server.py` | Isolated loopback Studio launch and the prompt-capture hook | Day 1 |
-| `configs/run.yaml` | Budgets, model, runtime pins, tuning candidates | Day 1 |
-| `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells |
-| `tests/` | Pure CPU tests plus `test_studio_live.py` (the Day 1 gate, Colab only) | Day 1 |
-| `policies.py`, `datasets.py`, `scoring.py`, `report.py`, `configs/*_prompt.txt` | Policies, data, scoring and report | Days 2–6 |
+| `policies.py` | Turn groups, the shared tool-result cap, Trim, Mask and the rolling Summary | Day 2 |
+| `datasets.py` | Cases with gold answers kept apart, case hashes, the smoke fixtures | Day 2 |
+| `configs/run.yaml`, `configs/summary_prompt.txt` | Budgets, model, runtime pins, tuning candidates; the Summary prompt | Day 1; prompt Day 2 |
+| `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells (optional now) and Day 2 smoke cells |
+| `tests/` | Pure CPU tests plus `test_studio_live.py` (Day 1 gate and Day 2 `smoke/gate.json` check, Colab only) | Day 1 and Day 2 |
+| `scoring.py`, `report.py`, further `configs/*_prompt.txt` | Scoring and report | Days 3–6 |
 
 ## Commands
 
@@ -35,6 +37,17 @@ python -m experiments.auto_compaction.runner validate-config --config experiment
 ```
 
 Model work happens only in Colab: open `notebooks/colab.ipynb` and run it top to bottom.
+The Day 2 gate is `smoke` at each scope, against the running Studio:
+
+```bash
+python -m experiments.auto_compaction.runner smoke --config <run config> --context constrained_a --capture-log <capture log>
+python -m experiments.auto_compaction.runner smoke --config <run config> --context constrained_b --capture-log <capture log>
+python -m experiments.auto_compaction.runner smoke --config <run config> --context full --capture-log <capture log>
+```
+
+Each run rebuilds `<experiment_dir>/smoke/gate.json` from all saved evidence and exits non-zero
+if any of its own scope's entries fail. `--resume` skips completed cells (without it, a run
+that would score a cell twice refuses); `--stop-after-case N` stops cleanly after N cells.
 
 ## Rules this workspace keeps
 
