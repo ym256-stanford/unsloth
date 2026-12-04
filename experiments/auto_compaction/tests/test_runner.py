@@ -852,6 +852,7 @@ class ArtifactStoreTests(unittest.TestCase):
         pre.mkdir()
         (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b123"}}))
         (pre / "b.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b123"}}))
+        _clean_environment(self.config)
         path = write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
         data = json.loads(path.read_text())
         self.assertEqual(path, self.config.experiment_dir / "manifest.json")
@@ -922,6 +923,7 @@ class ArtifactStoreTests(unittest.TestCase):
         pre.mkdir()
         (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b1"}}))
         config, _ = self._durable_store()
+        _clean_environment(config)
         path = write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
         durable = self.root / "drive" / config.experiment_id / "manifest.json"
         self.assertTrue(durable.exists())
@@ -1652,6 +1654,69 @@ class DurableRootCheckTests(unittest.TestCase):
     def test_needs_a_configured_destination(self):
         with self.assertRaises(ConfigError):
             runner.check_durable_root(validate_config(sample_config()))
+
+
+
+def _clean_environment(config) -> None:
+    """The environment record a clean preflight leaves (studio_adapter._write_environment)."""
+    config.experiment_dir.mkdir(parents = True, exist_ok = True)
+    pins = {"pinned_release": "b1-mix", "installed_tag": "b1", "problems": []}
+    gpu = {"inventory": [{"name": "NVIDIA L4", "compute_capability": "8.9"}], "problems": []}
+    (config.experiment_dir / "environment.json").write_text(json.dumps({"llama_cpp": {"constrained_a": pins}, "gpu": gpu}))
+
+
+class ManifestEnvironmentTests(unittest.TestCase):
+    """Preflight's environment record and the run manifest are separate files; the manifest
+    keeps only the verified pins that cannot change between sessions."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        raw = sample_config()
+        raw["runtime_root"] = str(Path(tmp.name) / "run")
+        self.config = validate_config(raw)
+        self.pre = self.config.experiment_dir / "preflight"
+        self.pre.mkdir(parents = True)
+        for ctx in ("constrained_a", "constrained_b"):
+            (self.pre / f"{ctx}.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b12858"}}))
+
+    def environment(self, *, driver = "580.82.07", problems = ()):
+        from experiments.auto_compaction import studio_adapter
+
+        pins = {
+            "pinned_release": "b12858-mix-86f7dbf", "installed_tag": "b12858", "latest_tag": "b13000",
+            "prebuilt_stale": True, "prebuilt_info": None, "problems": list(problems),
+        }
+        gpu = {
+            "inventory": [{"name": "NVIDIA L4", "compute_capability": "8.9", "memory_total": "23034 MiB", "driver_version": driver}],
+            "problems": [],
+        }
+        studio_adapter._write_environment(self.config, {"constrained_a": pins, "constrained_b": pins}, gpu)
+
+    def manifest(self):
+        return write_manifest(self.config, commit = "abc", preflight_dir = self.pre, cases = {"c": "h"})
+
+    def test_preflight_then_manifest_does_not_clash(self):
+        self.environment()
+        data = json.loads(self.manifest().read_text())
+        self.assertEqual(
+            data["environment"],
+            {"llama_cpp_release": "b12858-mix-86f7dbf", "gpus": [{"name": "NVIDIA L4", "compute_capability": "8.9"}]},
+        )
+        self.assertTrue((self.config.experiment_dir / "environment.json").exists())
+
+    def test_a_later_session_with_another_driver_still_matches(self):
+        self.environment()
+        self.manifest()
+        self.environment(driver = "590.10")
+        self.manifest()
+
+    def test_the_manifest_needs_a_clean_preflight_environment(self):
+        with self.assertRaises(ValueError):
+            self.manifest()
+        self.environment(problems = ["installed b12966, pinned b12858"])
+        with self.assertRaises(ValueError):
+            self.manifest()
 
 
 if __name__ == "__main__":

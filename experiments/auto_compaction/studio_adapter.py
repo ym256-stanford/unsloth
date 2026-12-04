@@ -1151,7 +1151,7 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
         for problem in problems:
             print(f"  - {problem}", file = sys.stderr)
         failed = failed or bool(problems)
-    _update_manifest(config, manifest_llama, {"inventory": gpus, "problems": gpu_problems})
+    _write_environment(config, manifest_llama, {"inventory": gpus, "problems": gpu_problems})
     return 1 if failed else 0
 
 
@@ -1167,9 +1167,10 @@ def _git_commit(repo_root: Path) -> Optional[str]:
     return out.stdout.strip() or None
 
 
-def _update_manifest(config, llama_by_context: dict, gpu: Optional[dict] = None) -> None:
-    """Merge this preflight's pins into <experiment_dir>/manifest.json (created if absent)."""
-    path = config.experiment_dir / "manifest.json"
+def _write_environment(config, llama_by_context: dict, gpu: Optional[dict] = None) -> None:
+    """Merge this preflight's verified pins into <experiment_dir>/environment.json (created if
+    absent). runner.write_manifest takes the stable part of it into the run manifest."""
+    path = config.experiment_dir / "environment.json"
     manifest = json.loads(path.read_text(encoding = "utf-8")) if path.exists() else {}
     manifest.update(
         {

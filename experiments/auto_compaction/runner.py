@@ -1258,6 +1258,24 @@ class ArtifactStore:
         return path
 
 
+def _verified_environment(config: Config) -> dict:
+    """The part of preflight's environment.json that cannot change between sessions: the
+    verified llama.cpp release and each GPU's model and compute capability (driver and memory
+    stay in environment.json, so a later session's manifest still matches)."""
+    path = config.experiment_dir / "environment.json"
+    if not path.exists():
+        raise ValueError(f"{path} is missing: run preflight first, it records the verified pins")
+    env = json.loads(path.read_text(encoding = "utf-8"))
+    llama = env.get("llama_cpp") or {}
+    gpu = env.get("gpu") or {}
+    problems = [p for entry in llama.values() for p in entry.get("problems") or []] + list(gpu.get("problems") or [])
+    releases = sorted({str(entry.get("pinned_release")) for entry in llama.values()})
+    if problems or len(releases) != 1 or not gpu.get("inventory"):
+        raise ValueError(f"preflight environment is not clean: problems {problems}, releases {releases}")
+    gpus = [{"name": g.get("name"), "compute_capability": g.get("compute_capability")} for g in gpu["inventory"]]
+    return {"llama_cpp_release": releases[0], "gpus": gpus}
+
+
 def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: dict[str, str]) -> Path:
     tags = {}
     for path in sorted(Path(preflight_dir).glob("*.json")):
@@ -1270,8 +1288,10 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
         raise ValueError(f"no preflight reports in {preflight_dir}")
     if len(set(tags.values())) != 1:
         raise ValueError(f"preflight reports disagree on llama_cpp_installed_tag: {tags}")
+    environment = _verified_environment(config)
     manifest = {
         "commit": commit,
+        "environment": environment,
         "model": {
             "repo": config.model.repo,
             "gguf_variant": config.model.gguf_variant,

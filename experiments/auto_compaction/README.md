@@ -63,7 +63,8 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
   come back.
 - One llama.cpp release and one GPU type (`environment` in the config). Greedy output only
   repeats on the same build and GPU. The notebook refuses another GPU and installs the pinned
-  release; preflight checks both against what is on disk and records them in the manifest.
+  release; preflight checks both against what is on disk and records them in `environment.json`,
+  and the run manifest keeps the release and GPU model from it (a clean preflight is required).
 - A failed preflight stops the notebook, and the live tests refuse to run on one. Negative
   controls count only if the control thread really checkpointed and searched its archive.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
