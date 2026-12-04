@@ -102,6 +102,13 @@ def baseline_completion_payload(
     }
 
 
+def unload_payloads(status: dict, *, fallback: str) -> list[dict]:
+    """POST /api/inference/unload bodies. Studio unloads by the ids in status.serving_checkpoints
+    (a local path for a downloaded GGUF); the config repo is the fallback when none are listed."""
+    ids = [i for i in (status.get("serving_checkpoints") or []) if isinstance(i, str) and i]
+    return [{"model_path": i} for i in (ids or [fallback])]
+
+
 # --- verifying what actually loaded -----------------------------------------------------
 
 
@@ -421,8 +428,14 @@ class StudioClient:
     def status(self) -> dict:
         return self.expect("GET", "/api/inference/status")
 
-    def unload(self) -> Any:
-        return self.expect("POST", "/api/inference/unload", {})
+    def unload(self, model_path: str) -> Any:
+        return self.expect("POST", "/api/inference/unload", {"model_path": model_path})
+
+    def unload_all(self, *, fallback: str) -> dict:
+        """Unload everything Studio reports serving, then return the status afterwards."""
+        for body in unload_payloads(self.status(), fallback = fallback):
+            self.unload(body["model_path"])
+        return self.status()
 
     def count_tokens(self, payload: dict) -> Any:
         return self.expect("POST", "/api/inference/chat/count_tokens", payload)

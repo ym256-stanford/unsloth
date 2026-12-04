@@ -13,6 +13,7 @@ from experiments.auto_compaction.studio_adapter import (
     native_completion_payload,
     parse_sse_lines,
     stored_row,
+    unload_payloads,
     verify_loaded_status,
 )
 
@@ -41,6 +42,22 @@ class LoadPayloadTests(unittest.TestCase):
             with self.subTest(value = bad):
                 with self.assertRaises(AdapterError):
                     load_payload("repo", "Q4", context_length = bad)
+
+
+class UnloadPayloadTests(unittest.TestCase):
+    def test_unloads_every_serving_checkpoint_by_its_id(self):
+        status = {"serving_checkpoints": ["/root/.cache/x.gguf", "unsloth/other"], "active_model": "x"}
+        self.assertEqual(
+            unload_payloads(status, fallback = "unsloth/Qwen3.8-27B-GGUF"),
+            [{"model_path": "/root/.cache/x.gguf"}, {"model_path": "unsloth/other"}],
+        )
+
+    def test_falls_back_to_the_config_repo_when_status_lists_none(self):
+        self.assertEqual(
+            unload_payloads({"serving_checkpoints": []}, fallback = "unsloth/Qwen3.8-27B-GGUF"),
+            [{"model_path": "unsloth/Qwen3.8-27B-GGUF"}],
+        )
+        self.assertEqual(unload_payloads({}, fallback = "repo"), [{"model_path": "repo"}])
 
 
 class VerifyStatusTests(unittest.TestCase):
