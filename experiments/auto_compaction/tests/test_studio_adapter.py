@@ -7,7 +7,9 @@ from experiments.auto_compaction.studio_adapter import (
     AdapterError,
     assistant_row,
     baseline_completion_payload,
+    gpu_pin_problems,
     llama_cpp_pins,
+    parse_nvidia_smi,
     llama_server_flag_problems,
     load_payload,
     merge_context_truncation,
@@ -97,40 +99,87 @@ class VerifyStatusTests(unittest.TestCase):
 
 
 class LlamaCppPinsTests(unittest.TestCase):
+    release = "b12858-mix-86f7dbf"
     status = {
         "llama_cpp_installed_tag": "b12858",
-        "llama_cpp_latest_tag": "b12858-mix-86f7dbf",
+        "llama_cpp_latest_tag": "b12966-mix-e49c75f",
         "llama_cpp_prebuilt_stale": False,
     }
+    marker = {
+        "tag": "b12858",
+        "release_tag": "b12858-mix-86f7dbf",
+        "binary_release_tag": "b12858-mix-86f7dbf",
+        "source_commit": "35002c6ef6f78c1014f06f26ee2bd7c20d2389d1",
+        "installed_at_utc": "2026-12-03T23:50:00Z",
+        "runtime_files": {"llama-server": {"sha256": "ab"}},
+    }
 
-    def test_status_tags_and_marker_fields_are_recorded(self):
-        marker = {
-            "release_tag": "b12858-mix-86f7dbf",
-            "upstream_tag": "b12858",
-            "resolved_source_ref": "86f7dbf0",
-            "installed_at_utc": "2026-12-03T23:50:00Z",
-            "runtime_files": [{"path": "llama-server", "sha256": "ab"}],
-            "unrelated": 1,
-        }
-        pins = llama_cpp_pins(self.status, marker)
+    def test_matching_release_is_recorded_without_problems(self):
+        pins = llama_cpp_pins(self.status, self.marker, release = self.release)
+        self.assertEqual(pins["pinned_release"], self.release)
         self.assertEqual(pins["installed_tag"], "b12858")
-        self.assertEqual(pins["latest_tag"], "b12858-mix-86f7dbf")
-        self.assertIs(pins["prebuilt_stale"], False)
-        self.assertEqual(pins["prebuilt_info"]["release_tag"], "b12858-mix-86f7dbf")
-        self.assertEqual(pins["prebuilt_info"]["runtime_files"], [{"path": "llama-server", "sha256": "ab"}])
+        self.assertEqual(pins["latest_tag"], "b12966-mix-e49c75f")
+        self.assertEqual(pins["prebuilt_info"]["runtime_files"], {"llama-server": {"sha256": "ab"}})
         self.assertEqual(pins["problems"], [])
 
+    def test_stale_is_recorded_but_expected_once_pinned(self):
+        # Studio flags any build >= 3 days behind the newest release; a pin gets there by design.
+        pins = llama_cpp_pins({**self.status, "llama_cpp_prebuilt_stale": True}, self.marker, release = self.release)
+        self.assertIs(pins["prebuilt_stale"], True)
+        self.assertEqual(pins["problems"], [])
+
+    def test_a_different_installed_release_is_a_problem(self):
+        newer = {**self.marker, "tag": "b12966", "release_tag": "b12966-mix-e49c75f", "binary_release_tag": "b12966-mix-e49c75f"}
+        pins = llama_cpp_pins({**self.status, "llama_cpp_installed_tag": "b12966"}, newer, release = self.release)
+        joined = "\n".join(pins["problems"])
+        self.assertIn("b12966-mix-e49c75f", joined)
+        self.assertIn(self.release, joined)
+        self.assertIn("llama_cpp_installed_tag", joined)
+
+    def test_a_mismatched_binary_release_is_a_problem(self):
+        mixed = {**self.marker, "binary_release_tag": "b12966-mix-e49c75f"}
+        pins = llama_cpp_pins(self.status, mixed, release = self.release)
+        self.assertTrue(any("binary_release_tag" in p for p in pins["problems"]))
+
     def test_missing_marker_or_tag_is_a_problem(self):
-        pins = llama_cpp_pins({}, None)
+        pins = llama_cpp_pins({}, None, release = self.release)
         self.assertIsNone(pins["installed_tag"])
         self.assertIsNone(pins["prebuilt_info"])
         joined = "\n".join(pins["problems"])
         self.assertIn("llama_cpp_installed_tag", joined)
         self.assertIn("UNSLOTH_PREBUILT_INFO.json", joined)
 
-    def test_stale_prebuilt_is_a_problem(self):
-        pins = llama_cpp_pins({**self.status, "llama_cpp_prebuilt_stale": True}, {"release_tag": "x"})
-        self.assertTrue(any("stale" in p for p in pins["problems"]))
+
+NVIDIA_SMI_A100 = "NVIDIA A100-SXM4-40GB, 8.0, 40960 MiB, 580.82.07\n"
+NVIDIA_SMI_L4 = "NVIDIA L4, 8.9, 23034 MiB, 580.82.07\n"
+
+
+class GpuPinTests(unittest.TestCase):
+    def test_parses_nvidia_smi_csv(self):
+        self.assertEqual(
+            parse_nvidia_smi(NVIDIA_SMI_A100),
+            [{"name": "NVIDIA A100-SXM4-40GB", "compute_capability": "8.0", "memory_total": "40960 MiB", "driver_version": "580.82.07"}],
+        )
+        self.assertEqual(parse_nvidia_smi("\n"), [])
+
+    def test_one_matching_gpu_passes(self):
+        gpus = parse_nvidia_smi(NVIDIA_SMI_A100)
+        self.assertEqual(gpu_pin_problems(gpus, name = "A100", compute_capability = "8.0"), [])
+
+    def test_a_different_gpu_is_refused(self):
+        problems = gpu_pin_problems(parse_nvidia_smi(NVIDIA_SMI_L4), name = "A100", compute_capability = "8.0")
+        joined = "\n".join(problems)
+        self.assertIn("NVIDIA L4", joined)
+        self.assertIn("8.9", joined)
+
+    def test_same_name_different_capability_is_refused(self):
+        odd = parse_nvidia_smi("NVIDIA A100 MIG, 9.0, 1 MiB, 1\n")
+        self.assertTrue(gpu_pin_problems(odd, name = "A100", compute_capability = "8.0"))
+
+    def test_needs_exactly_one_gpu(self):
+        self.assertTrue(gpu_pin_problems([], name = "A100", compute_capability = "8.0"))
+        two = parse_nvidia_smi(NVIDIA_SMI_A100 * 2)
+        self.assertTrue(any("exactly one" in p for p in gpu_pin_problems(two, name = "A100", compute_capability = "8.0")))
 
 
 class LlamaServerFlagTests(unittest.TestCase):

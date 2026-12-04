@@ -45,6 +45,9 @@ Model work happens only in Colab: open `notebooks/colab.ipynb` and run it top to
 - Explicit context sizes only. Auto, 0 or anything Studio would resize is rejected.
 - One slot, speculative decoding off, thinking off, context shift off, all checked against
   what actually loaded (status and the llama-server command line), not just what was asked for.
+- One llama.cpp release and one GPU type (`environment` in the config). Greedy output only
+  repeats on the same build and GPU. The notebook refuses another GPU and installs the pinned
+  release; preflight checks both against what is on disk and records them in the manifest.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
 - Studio's home, database, archive and credentials live under the experiment directory. Never
   under `~/.unsloth/studio`.

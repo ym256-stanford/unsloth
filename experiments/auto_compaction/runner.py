@@ -22,6 +22,9 @@ CONSTRAINED = ("constrained_a", "constrained_b")
 MIN_TOOL_RESULT_CAP = 32
 _SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _TRIM_K = ("one_group", "half_evictable")
+# An unslothai/llama.cpp release name: upstream build bNNNN plus the fork's mix commit.
+_LLAMA_RELEASE = re.compile(r"^(b[0-9]+)-mix-[0-9a-f]{7,40}$")
+_COMPUTE_CAPABILITY = re.compile(r"^[0-9]+\.[0-9]+$")
 
 
 class ConfigError(ValueError):
@@ -76,6 +79,19 @@ class ModelConfig:
 
 
 @dataclass(frozen = True)
+class EnvironmentConfig:
+    """What greedy decoding is only repeatable on: one llama.cpp release and one GPU type."""
+
+    llama_cpp_release: str
+    gpu_name: str
+    gpu_compute_capability: str
+
+    @property
+    def llama_cpp_tag(self) -> str:
+        return _LLAMA_RELEASE.match(self.llama_cpp_release).group(1)
+
+
+@dataclass(frozen = True)
 class Config:
     experiment_id: str
     runtime_root: Path
@@ -87,6 +103,7 @@ class Config:
     policies: tuple[str, ...]
     tuning: TuningConfig
     studio: StudioConfig
+    environment: EnvironmentConfig
 
     @property
     def experiment_dir(self) -> Path:
@@ -181,6 +198,7 @@ def validate_config(raw: Any) -> Config:
             "policies",
             "tuning",
             "studio",
+            "environment",
         ),
     )
 
@@ -308,6 +326,26 @@ def validate_config(raw: Any) -> Config:
         raise ConfigError("studio.home_dir must stay inside the experiment directory")
     studio = StudioConfig(host, port, home)
 
+    env_raw = _section(
+        top["environment"], "environment", ("llama_cpp_release", "gpu_name", "gpu_compute_capability")
+    )
+    release = env_raw["llama_cpp_release"]
+    if not isinstance(release, str) or not _LLAMA_RELEASE.match(release):
+        raise ConfigError(
+            "environment.llama_cpp_release must name one unslothai/llama.cpp release "
+            f"like b12858-mix-86f7dbf, not a floating tag; got {release!r}"
+        )
+    gpu_name = env_raw["gpu_name"]
+    if not isinstance(gpu_name, str) or not gpu_name.strip():
+        raise ConfigError("environment.gpu_name must be a non-empty string matched against nvidia-smi")
+    capability = env_raw["gpu_compute_capability"]
+    if not isinstance(capability, str) or not _COMPUTE_CAPABILITY.match(capability):
+        raise ConfigError(
+            "environment.gpu_compute_capability must be a quoted string like \"8.0\"; "
+            f"got {capability!r}"
+        )
+    environment = EnvironmentConfig(release, gpu_name.strip(), capability)
+
     return Config(
         experiment_id = experiment_id,
         runtime_root = runtime_root,
@@ -319,6 +357,7 @@ def validate_config(raw: Any) -> Config:
         policies = tuple(policies),
         tuning = tuning,
         studio = studio,
+        environment = environment,
     )
 
 
@@ -358,6 +397,10 @@ def _describe(config: Config) -> str:
     lines.append(f"full: context {full}")
     lines.append(f"policies: {', '.join(config.policies)}")
     lines.append(f"studio home: {config.studio.home}")
+    env = config.environment
+    lines.append(
+        f"pins: llama.cpp {env.llama_cpp_release}, GPU {env.gpu_name} (compute {env.gpu_compute_capability})"
+    )
     return "\n".join(lines)
 
 

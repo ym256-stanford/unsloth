@@ -58,6 +58,11 @@ def sample_config() -> dict:
             "trim_k": ["one_group", "half_evictable"],
         },
         "studio": {"host": "127.0.0.1", "port": 8888, "home_dir": "studio_home"},
+        "environment": {
+            "llama_cpp_release": "b12858-mix-86f7dbf",
+            "gpu_name": "A100",
+            "gpu_compute_capability": "8.0",
+        },
     }
 
 
@@ -217,6 +222,49 @@ class RejectedConfigTests(unittest.TestCase):
         raw = sample_config()
         del raw["contexts"]["constrained_b"]
         self.assertRejected(raw, "constrained_b")
+        raw = sample_config()
+        del raw["environment"]
+        self.assertRejected(raw, "environment")
+
+
+class EnvironmentPinTests(unittest.TestCase):
+    def assertRejected(self, raw: dict, fragment: str):
+        with self.assertRaises(ConfigError) as caught:
+            validate_config(raw)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_pins_are_exposed_with_the_upstream_tag(self):
+        env = validate_config(sample_config()).environment
+        self.assertEqual(env.llama_cpp_release, "b12858-mix-86f7dbf")
+        self.assertEqual(env.llama_cpp_tag, "b12858")
+        self.assertEqual(env.gpu_name, "A100")
+        self.assertEqual(env.gpu_compute_capability, "8.0")
+
+    def test_rejects_a_floating_or_malformed_release(self):
+        for bad in ("latest", "master", "b12858", "b12858-mix-", "b12858-mix-XYZ", "", None, 12858):
+            raw = sample_config()
+            raw["environment"]["llama_cpp_release"] = bad
+            with self.subTest(release = bad):
+                self.assertRejected(raw, "environment.llama_cpp_release")
+
+    def test_rejects_unquoted_or_malformed_compute_capability(self):
+        for bad in (8.0, 8, "8", "sm_80", "", None):
+            raw = sample_config()
+            raw["environment"]["gpu_compute_capability"] = bad
+            with self.subTest(cc = bad):
+                self.assertRejected(raw, "environment.gpu_compute_capability")
+
+    def test_rejects_an_empty_gpu_name(self):
+        for bad in ("", "  ", None, 100):
+            raw = sample_config()
+            raw["environment"]["gpu_name"] = bad
+            with self.subTest(name = bad):
+                self.assertRejected(raw, "environment.gpu_name")
+
+    def test_rejects_unknown_environment_keys(self):
+        raw = sample_config()
+        raw["environment"]["llama_cpp_tag"] = "b12858"
+        self.assertRejected(raw, "llama_cpp_tag")
 
 
 class CliTests(unittest.TestCase):

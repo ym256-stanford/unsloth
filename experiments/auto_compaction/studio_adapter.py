@@ -163,27 +163,83 @@ def llama_server_flag_problems(cmd: list[str], *, context_length: int) -> list[s
     return problems
 
 
-def llama_cpp_pins(status: dict, prebuilt_info: Optional[dict]) -> dict:
-    """The llama.cpp build for the manifest: Studio's freshness tags from status plus the whole
-    UNSLOTH_PREBUILT_INFO.json install marker, which names the exact release and file hashes.
-    installed_tag is the upstream build (bNNNN); latest_tag is the newest fork release that
-    packages it (bNNNN-mix-<sha>), so only the marker says which release is on disk."""
+def llama_cpp_pins(status: dict, prebuilt_info: Optional[dict], *, release: str) -> dict:
+    """The llama.cpp build for the manifest, checked against the config's pinned release.
+    status gives Studio's view (installed_tag is the upstream build bNNNN; latest_tag is the
+    newest published release; prebuilt_stale means >= 3 days behind it, which a pin reaches by
+    design and so is recorded, not refused). UNSLOTH_PREBUILT_INFO.json names the exact
+    release, source commit and file hashes on disk."""
     problems = []
+    tag = release.split("-mix-", 1)[0]
     installed = status.get("llama_cpp_installed_tag")
     if not installed:
         problems.append("llama_cpp_installed_tag: missing from status")
-    if status.get("llama_cpp_prebuilt_stale") is True:
-        problems.append("llama.cpp prebuilt is stale: a newer release packages this build")
+    elif installed != tag:
+        problems.append(f"llama_cpp_installed_tag is {installed}, pinned build is {tag}")
     if not isinstance(prebuilt_info, dict):
         problems.append("UNSLOTH_PREBUILT_INFO.json: not found next to llama-server")
         prebuilt_info = None
+    else:
+        for key in ("release_tag", "binary_release_tag"):
+            value = prebuilt_info.get(key)
+            if key == "release_tag" or value is not None:
+                if value != release:
+                    problems.append(f"installed {key} is {value}, pinned release is {release}")
     return {
+        "pinned_release": release,
         "installed_tag": installed,
         "latest_tag": status.get("llama_cpp_latest_tag"),
         "prebuilt_stale": status.get("llama_cpp_prebuilt_stale"),
         "prebuilt_info": copy.deepcopy(prebuilt_info),
         "problems": problems,
     }
+
+
+_NVIDIA_SMI_FIELDS = ("name", "compute_capability", "memory_total", "driver_version")
+_NVIDIA_SMI_QUERY = "name,compute_cap,memory.total,driver_version"
+
+
+def parse_nvidia_smi(text: str) -> list[dict]:
+    """Rows of ``nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version
+    --format=csv,noheader``."""
+    gpus = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        values = [value.strip() for value in line.split(",")]
+        gpus.append(dict(zip(_NVIDIA_SMI_FIELDS, values)))
+    return gpus
+
+
+def gpu_inventory() -> list[dict]:
+    """The GPUs this process can see (Colab). Empty when nvidia-smi is missing or fails."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={_NVIDIA_SMI_QUERY}", "--format=csv,noheader"],
+            capture_output = True,
+            text = True,
+            timeout = 30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_nvidia_smi(out.stdout) if out.returncode == 0 else []
+
+
+def gpu_pin_problems(gpus: list[dict], *, name: str, compute_capability: str) -> list[str]:
+    """Exactly one GPU, its name containing ``name`` and its compute capability exact."""
+    if len(gpus) != 1:
+        return [f"expected exactly one GPU, found {len(gpus)}: {[g.get('name') for g in gpus]}"]
+    gpu = gpus[0]
+    problems = []
+    if name not in (gpu.get("name") or ""):
+        problems.append(f"GPU is {gpu.get('name')}, pinned GPU is {name}")
+    if gpu.get("compute_capability") != compute_capability:
+        problems.append(
+            f"GPU compute capability is {gpu.get('compute_capability')}, pinned is {compute_capability}"
+        )
+    return problems
 
 
 def read_prebuilt_info(llama_server_path: str) -> Optional[dict]:
@@ -656,6 +712,9 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
     evidence_dir.mkdir(parents = True, exist_ok = True)
     failed = False
     manifest_llama: dict = {}
+    env = config.environment
+    gpus = gpu_inventory()
+    gpu_problems = gpu_pin_problems(gpus, name = env.gpu_name, compute_capability = env.gpu_compute_capability)
     names = [only] if only else list(config.contexts)
     for name in names:
         ctx = config.contexts[name]
@@ -672,14 +731,15 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
         else:
             problems += llama_server_flag_problems(cmdlines[0], context_length = ctx.context_length)
         prebuilt = read_prebuilt_info(cmdlines[0][0]) if len(cmdlines) == 1 else None
-        pins = llama_cpp_pins(status, prebuilt)
-        problems += pins["problems"]
+        pins = llama_cpp_pins(status, prebuilt, release = env.llama_cpp_release)
+        problems += pins["problems"] + gpu_problems
         manifest_llama.setdefault(name, pins)
         record = {
             "context": name,
             "load_seconds": round(load_seconds, 1),
             "load_reply": load_reply,
             "status": status,
+            "gpus": gpus,
             "llama_server_cmdlines": cmdlines,
             "problems": problems,
         }
@@ -689,7 +749,7 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
         for problem in problems:
             print(f"  - {problem}", file = sys.stderr)
         failed = failed or bool(problems)
-    _update_manifest(config, manifest_llama)
+    _update_manifest(config, manifest_llama, {"inventory": gpus, "problems": gpu_problems})
     return 1 if failed else 0
 
 
@@ -705,7 +765,7 @@ def _git_commit(repo_root: Path) -> Optional[str]:
     return out.stdout.strip() or None
 
 
-def _update_manifest(config, llama_by_context: dict) -> None:
+def _update_manifest(config, llama_by_context: dict, gpu: Optional[dict] = None) -> None:
     """Merge this preflight's pins into <experiment_dir>/manifest.json (created if absent)."""
     path = config.experiment_dir / "manifest.json"
     manifest = json.loads(path.read_text(encoding = "utf-8")) if path.exists() else {}
@@ -718,7 +778,14 @@ def _update_manifest(config, llama_by_context: dict) -> None:
                 "gguf_variant": config.model.gguf_variant,
                 "revision": config.model.revision,
             },
+            "pins": {
+                "llama_cpp_release": config.environment.llama_cpp_release,
+                "gpu_name": config.environment.gpu_name,
+                "gpu_compute_capability": config.environment.gpu_compute_capability,
+            },
         }
     )
+    if gpu is not None:
+        manifest["gpu"] = gpu
     manifest.setdefault("llama_cpp", {}).update(llama_by_context)
     path.write_text(json.dumps(manifest, indent = 2, default = str), encoding = "utf-8")
