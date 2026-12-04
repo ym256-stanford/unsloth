@@ -1,6 +1,7 @@
 """Config validation and CLI skeleton. Pure: no Studio, model or network."""
 
 import copy
+import dataclasses
 import io
 import json
 import os
@@ -12,7 +13,22 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from experiments.auto_compaction import runner
-from experiments.auto_compaction.runner import ConfigError, studio_prompt_budget, validate_config
+from experiments.auto_compaction.datasets import Case, smoke_cases
+from experiments.auto_compaction.runner import (
+    ConfigError,
+    ContextConfig,
+    FullReplay,
+    NativeReplay,
+    OfflineReplay,
+    derive_full_context,
+    full_margin,
+    full_reuse_key,
+    prepare_case,
+    replay_tuning,
+    studio_prompt_budget,
+    validate_config,
+)
+from experiments.auto_compaction.studio_adapter import StreamResult
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -285,6 +301,307 @@ class OfflineImportTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "")
+
+
+# --- replay -----------------------------------------------------------------------------
+
+
+def words(text: str) -> int:
+    return len(text.split())
+
+
+def count_messages(messages: list[dict]) -> int:
+    return sum(words(str(m.get("content") or "")) + 4 for m in messages)
+
+
+def msg(mid: str, role: str, content: str, index: int, **extra) -> dict:
+    return {"id": mid, "role": role, "content": content, "created_at": 1000 + index, **extra}
+
+
+def toy_case(*, tools: bool = True) -> Case:
+    call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": json.dumps({"q": "pears"})}}
+    middle = [
+        msg("a1", "assistant", "", 3, tool_calls = [call]),
+        msg("t1", "tool", "pears result " + "word " * 30, 4, tool_call_id = "c1", name = "lookup"),
+    ] if tools else [msg("a1", "assistant", "pears " + "word " * 30, 3)]
+    source = [
+        msg("u0", "user", "first question about apples please", 0),
+        msg("a0", "assistant", "apples are red and sweet fruit", 1),
+        msg("u1", "user", "now run the tool for pears", 2),
+        *middle,
+        msg("a1b", "assistant", "the tool says pears are green", 5),
+        msg("u2", "user", "last question about plums", 6),
+        msg("a2", "assistant", "plums are purple", 7),
+    ]
+    rounds = tuple(i for i, m in enumerate(source) if m["role"] == "user")
+    return Case("toy", "smoke", "dev", ("toy",), "sys rules", tuple(source), rounds, "what about pears")
+
+
+def as_wire(messages) -> list[dict]:
+    return [{k: v for k, v in m.items() if k not in ("id", "created_at")} for m in messages]
+
+
+def system_wire(case: Case) -> list[dict]:
+    return [{"role": "system", "content": case.system}]
+
+
+def ctx_with(budget: int, cap: int = 384) -> ContextConfig:
+    return ContextConfig("constrained_a", 2048, 512, budget, cap)
+
+
+class FakeClient:
+    """Records every Studio call; streams back scripted results (then a default)."""
+
+    def __init__(self, results = ()):
+        self.results = list(results)
+        self.threads: list[str] = []
+        self.puts: list[list[dict]] = []
+        self.payloads: list[dict] = []
+
+    def create_thread(self, thread_id, *, model_id, gguf_variant, title):
+        self.threads.append(thread_id)
+        return {"id": thread_id}
+
+    def put_messages(self, thread_id, rows):
+        self.puts.append(copy.deepcopy(rows))
+        return rows
+
+    def stream_completion(self, payload, **kw):
+        self.payloads.append(copy.deepcopy(payload))
+        if self.results:
+            return self.results.pop(0)
+        return StreamResult(text = f"generated-{len(self.payloads)}", done = True)
+
+
+class ReplayTestBase(unittest.TestCase):
+    def setUp(self):
+        self.config = validate_config(sample_config())
+        self.records: list[dict] = []
+
+    def native(self, case, client, ctx = None, **kw):
+        source, _ = prepare_case(case, ctx or ctx_with(1536), words)
+        return NativeReplay(
+            client, case, ctx or ctx_with(1536), self.config, self.records.append,
+            source = source, thread_id = "ace-toy", **kw,
+        )
+
+    def offline(self, case, policy, budget, generate):
+        ctx = ctx_with(budget)
+        source, _ = prepare_case(case, ctx, words)
+        return OfflineReplay(
+            case, ctx, policy, count_messages, generate, self.records.append, self.config.tuning,
+            source = source, count_text = words, runtime = self.config.runtime, summary_prompt = "Summarize.",
+        )
+
+
+class PrepareCaseTests(unittest.TestCase):
+    def test_prepare_case_caps_tool_results_once_and_returns_originals(self):
+        case = toy_case()
+        source, originals = prepare_case(case, ctx_with(1536, cap = 10), words)
+        tool = next(m for m in source if m["role"] == "tool")
+        self.assertLessEqual(words(tool["content"]), 10)
+        self.assertTrue(originals["t1"].capped)
+        self.assertEqual(case, toy_case())
+        self.assertEqual([m["id"] for m in source], [m["id"] for m in case.source])
+
+    def test_replay_tuning_takes_first_candidates(self):
+        tuning = validate_config(sample_config()).tuning
+        chosen = replay_tuning(tuning)
+        self.assertEqual(
+            (chosen.allocation, chosen.threshold, chosen.recent, chosen.k_mode),
+            (256, 0.75, 1, "one_group"),
+        )
+
+
+class NativeReplayTests(ReplayTestBase):
+    def test_native_round_sends_full_branch_and_discards_bookkeeping(self):
+        case = toy_case(tools = False)
+        client = FakeClient()
+        replay = self.native(case, client)
+        for index in range(len(case.rounds)):
+            replay.observe(index)
+        answer = replay.answer(case.probe)
+
+        self.assertEqual(client.threads, ["ace-toy"])
+        self.assertEqual(len(client.payloads), len(case.rounds) + 1)
+        for index, payload in enumerate(client.payloads[:-1]):
+            expected = system_wire(case) + as_wire(case.source[: case.rounds[index] + 1])
+            self.assertEqual(payload["messages"], expected)
+            self.assertEqual(payload["thread_id"], "ace-toy")
+            self.assertEqual(payload["context_policy"], "checkpoint")
+            self.assertEqual(payload["max_tokens"], 512)
+            self.assertNotIn("studio_tool_history", payload)
+            self.assertNotIn("compact_context", payload)
+        for payload in client.payloads:
+            self.assertNotIn("generated-", json.dumps(payload["messages"]))
+        final = client.payloads[-1]
+        self.assertEqual(final["messages"], system_wire(case) + as_wire(case.source) + [{"role": "user", "content": case.probe}])
+        self.assertEqual(final["user_message_id"], client.puts[-1][-1]["id"])
+        self.assertEqual(answer, f"generated-{len(client.payloads)}")
+
+        # Saved rows are the scripted continuation, never the generated text.
+        saved = client.puts[-1]
+        self.assertNotIn("generated-", json.dumps(saved))
+        self.assertEqual(saved[0]["role"], "system")
+        purposes = [r["purpose"] for r in self.records]
+        self.assertEqual(purposes, ["bookkeeping"] * len(case.rounds) + ["final"])
+        for record in self.records:
+            for key in ("round", "request", "output", "usage", "context_truncation", "error", "elapsed_s"):
+                self.assertIn(key, record)
+        self.assertEqual(self.records[0]["output"], "generated-1")
+        self.assertEqual(self.records[0]["usage"], "unknown")
+        self.assertEqual(self.records[0]["request"], client.payloads[0])
+
+    def test_native_round_carries_epoch_when_studio_reports_none(self):
+        case = toy_case(tools = False)
+        fit = {"fits": True, "checkpoint_started": True, "dropped_messages": 2, "boundary_messages": 2}
+        client = FakeClient([StreamResult(text = "x", context_truncation = fit), StreamResult(text = "y")])
+        positions = iter(range(0, 100, 3))
+        replay = self.native(case, client, capture_position = lambda: next(positions))
+        replay.observe(0)
+        replay.observe(1)
+        rows = client.puts[-1]
+        assistant = [r for r in rows if r["role"] == "assistant"]
+        first, second = (a["metadata"]["custom"]["contextTruncation"] for a in assistant[:1] + assistant[-1:])
+        self.assertEqual(first, fit)
+        self.assertIs(second["checkpoint_started"], False)
+        self.assertIs(second["fits"], True)
+        self.assertEqual(second["boundary_messages"], 2)
+        self.assertEqual([r["carried"] for r in self.records], [False, True])
+        self.assertEqual(self.records[0]["context_truncation"], fit)
+        self.assertIsNone(self.records[1]["context_truncation"])
+        self.assertEqual(self.records[1]["saved_truncation"], second)
+        self.assertEqual(self.records[0]["capture"], {"start": 0, "end": 3})
+        self.assertEqual([r["round"] for r in replay.round_records], [0, 1])
+        self.assertTrue(replay.round_records[1]["carried"])
+        # The round-0 continuation was saved with its own fit and is not rewritten.
+        self.assertEqual(client.puts[1][-1]["metadata"]["custom"]["contextTruncation"], fit)
+
+    def test_native_tool_history_sets_flag_and_saves_one_tool_row(self):
+        case = toy_case()
+        client = FakeClient()
+        replay = self.native(case, client)
+        for index in range(len(case.rounds)):
+            replay.observe(index)
+        replay.answer(case.probe)
+        flags = [p.get("studio_tool_history") for p in client.payloads]
+        self.assertEqual(flags, [None, None, True, True])
+        loop = [r for r in client.puts[-1] if any(p["type"] == "tool-call" for p in r["content"])]
+        self.assertEqual(len(loop), 1)
+        self.assertEqual(loop[0]["metadata"]["custom"]["generationStatus"], "completed")
+
+    def test_rounds_must_be_observed_in_order_before_answer(self):
+        case = toy_case(tools = False)
+        replay = self.native(case, FakeClient())
+        with self.assertRaises(ValueError):
+            replay.observe(1)
+        with self.assertRaises(ValueError):
+            replay.answer(case.probe)
+
+    def test_forced_compaction_only_in_tagged_case(self):
+        case = dataclasses.replace(toy_case(tools = False), tags = ("smoke-forced",))
+        client = FakeClient()
+        replay = self.native(case, client)
+        replay.observe(0)
+        self.assertIs(client.payloads[0]["compact_context"], True)
+
+
+class OfflineReplayTests(ReplayTestBase):
+    def test_offline_replay_generates_only_on_answer(self):
+        for policy in ("trim", "mask"):
+            with self.subTest(policy = policy):
+                self.records.clear()
+                calls = []
+                generate = lambda payload: calls.append(payload) or StreamResult(text = "final answer")
+                case = toy_case()
+                replay = self.offline(case, policy, 40, generate)
+                for index in range(len(case.rounds)):
+                    replay.observe(index)
+                self.assertEqual(calls, [])
+                self.assertTrue(self.records)
+                self.assertEqual({r["purpose"] for r in self.records}, {"count"})
+                self.assertEqual(replay.round_records[-1]["evicted_groups"], 2)
+                self.assertEqual(replay.answer(case.probe), "final answer")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(self.records[-1]["purpose"], "final")
+                self.assertEqual(calls[0]["messages"][-1], {"role": "user", "content": case.probe})
+                self.assertNotIn("first question about apples", json.dumps(calls[0]))
+
+    def test_baselines_never_send_thread_or_native_fields(self):
+        sent = []
+        generate = lambda payload: sent.append(payload) or StreamResult(text = "short text")
+        for policy in ("trim", "mask", "summary"):
+            case = toy_case()
+            replay = self.offline(case, policy, 120, generate)
+            for index in range(len(case.rounds)):
+                replay.observe(index)
+            replay.answer(case.probe)
+        client = FakeClient()
+        source, _ = prepare_case(toy_case(), ctx_with(1536), words)
+        full = FullReplay(client, toy_case(), self.config, self.records.append, source = source)
+        for index in range(len(toy_case().rounds)):
+            full.observe(index)
+        full.answer(toy_case().probe)
+        sent += client.payloads
+        self.assertTrue(any(r["purpose"] == "summary" for r in self.records))
+        self.assertGreaterEqual(len(sent), 5)
+        for payload in sent:
+            for key in ("thread_id", "session_id", "context_policy", "compact_context", "user_message_id"):
+                self.assertNotIn(key, payload)
+            self.assertEqual(payload["context_overflow"], "error")
+            self.assertIs(payload["enable_tools"], False)
+            has_tools = any(m["role"] == "tool" for m in payload["messages"])
+            self.assertEqual(payload.get("studio_tool_history", False), has_tools)
+            for message in payload["messages"]:
+                self.assertNotIn("id", message)
+                self.assertNotIn("created_at", message)
+
+    def test_full_sends_whole_capped_source_once(self):
+        case = toy_case()
+        client = FakeClient()
+        source, _ = prepare_case(case, ctx_with(1536, cap = 10), words)
+        full = FullReplay(client, case, self.config, self.records.append, source = source)
+        for index in range(len(case.rounds)):
+            full.observe(index)
+        self.assertEqual(client.payloads, [])
+        full.answer(case.probe)
+        self.assertEqual(len(client.payloads), 1)
+        payload = client.payloads[0]
+        self.assertEqual(payload["messages"], system_wire(case) + as_wire(source) + [{"role": "user", "content": case.probe}])
+        self.assertEqual(payload["max_tokens"], self.config.full.max_output_tokens)
+        self.assertIs(payload["studio_tool_history"], True)
+        self.assertEqual(self.records[-1]["purpose"], "final")
+
+
+class FullContextTests(unittest.TestCase):
+    def test_derive_full_context_rounds_up_with_margin(self):
+        self.assertEqual(derive_full_context(9000, 512), 10240)
+        self.assertEqual(full_margin(9000), 450)
+        self.assertEqual(full_margin(1000), 256)
+        self.assertEqual(derive_full_context(1000, 512), 2048)
+        self.assertEqual(derive_full_context(256, 512), 1024)
+
+    def test_full_result_reused_only_for_tool_free_cases(self):
+        cases, _ = smoke_cases(3407)
+        done: dict[str, str] = {}
+        cells: dict[str, dict] = {}
+        for context in runner.CONSTRAINED:
+            for case in cases:
+                cell = f"{case.case_id}/{context}/full"
+                key = full_reuse_key(case)
+                if key is not None and key in done:
+                    cells[cell] = {"reused_from": done[key]}
+                else:
+                    cells[cell] = {"ran": True}
+                    if key is not None:
+                        done[key] = cell
+        self.assertIsNone(full_reuse_key(next(c for c in cases if c.case_id == "smoke-tool")))
+        self.assertEqual(cells["smoke-tool/constrained_b/full"], {"ran": True})
+        self.assertEqual(
+            cells["smoke-recall/constrained_b/full"], {"reused_from": "smoke-recall/constrained_a/full"}
+        )
+        for case in cases:
+            self.assertEqual(cells[f"{case.case_id}/constrained_a/full"], {"ran": True})
 
 
 if __name__ == "__main__":

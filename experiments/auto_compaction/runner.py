@@ -2,7 +2,8 @@
 
 Offline: imports nothing from Studio, torch or YAML at module load. Day 1 implements
 ``validate-config`` and ``preflight``; the later commands exist so the notebook's cell
-order is fixed now, and they refuse to run until their day lands.
+order is fixed now, and they refuse to run until their day lands. Day 2 adds canonical
+replay: every policy sees the same capped scripted source, round by round.
 """
 
 from __future__ import annotations
@@ -10,11 +11,38 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Protocol, Sequence
+
+# Standard library only, like this module.
+from experiments.auto_compaction.datasets import Case
+from experiments.auto_compaction.policies import (
+    CappedText,
+    Counter,
+    MaskState,
+    SummaryState,
+    TextCounter,
+    TrimState,
+    cap_source,
+    mask_fit,
+    split_prefix,
+    summary_fit,
+    trim_fit,
+)
+from experiments.auto_compaction.studio_adapter import (
+    StreamResult,
+    baseline_completion_payload,
+    fit_metadata,
+    has_tool_history,
+    native_completion_payload,
+    stored_rows,
+    wire_messages,
+)
 
 POLICIES = ("native", "trim", "mask", "summary", "full")
 CONSTRAINED = ("constrained_a", "constrained_b")
@@ -335,6 +363,427 @@ def load_config(path: str | Path) -> Config:
             raise ConfigError("PyYAML is needed to read a .yaml config; use .json here") from exc
         raw = yaml.safe_load(text)
     return validate_config(raw)
+
+
+# --- canonical replay -------------------------------------------------------------------
+
+CallLog = Callable[[dict], None]
+"""Receives one call-record dict per Studio call (or counted message list)."""
+
+
+class ReplayError(RuntimeError):
+    """A replay call Studio answered with an error; ``record`` is the logged call."""
+
+    def __init__(self, message: str, record: dict):
+        super().__init__(message)
+        self.record = record
+
+
+class PolicyRunner(Protocol):
+    def observe(self, round_index: int) -> None: ...
+
+    def answer(self, probe: str) -> str: ...
+
+
+@dataclass(frozen = True)
+class ReplayTuning:
+    allocation: int
+    threshold: float
+    recent: int
+    k_mode: str
+
+
+def replay_tuning(tuning: TuningConfig) -> ReplayTuning:
+    """The one place a replay picks its tuning: Day 2 smoke takes the first candidate of each
+    pair (ruling R6); Day 3 swaps in the tuned winner here."""
+    return ReplayTuning(
+        allocation = tuning.summary_allocations[0],
+        threshold = tuning.summary_thresholds[0],
+        recent = tuning.recent_turns[0],
+        k_mode = tuning.trim_k[0],
+    )
+
+
+def prepare_case(
+    case: Case, ctx: ContextConfig, count_text: TextCounter
+) -> tuple[list[dict], dict[str, CappedText]]:
+    """Cap the scripted tool results once per (case, context). Every policy, Full included,
+    replays the returned messages; the originals are kept for the record, never sent."""
+    return cap_source(list(case.source), ctx.tool_result_cap, count_text)
+
+
+def full_margin(longest_prompt_tokens: int) -> int:
+    """Headroom over the longest measured prompt for template drift: max(256, 5%)."""
+    return max(256, math.ceil(0.05 * longest_prompt_tokens))
+
+
+def derive_full_context(longest_prompt_tokens: int, max_output: int) -> int:
+    """Full's window: longest prompt + output + margin, rounded up to a multiple of 1,024."""
+    total = longest_prompt_tokens + max_output + full_margin(longest_prompt_tokens)
+    return -(-total // 1024) * 1024
+
+
+def full_reuse_key(case: Case) -> Optional[str]:
+    """Key under which one Full result serves every context cell, or None. Only tool-free
+    cases share one: the tool cap differs per context, so a tool case's capped source does."""
+    if any(m.get("role") == "tool" for m in case.source):
+        return None
+    return f"{case.case_id}/full"
+
+
+def _wire(messages: list[dict]) -> list[dict]:
+    """Canonical -> wire: drop the harness's ``id`` and ``created_at``."""
+    return [{k: v for k, v in m.items() if k not in ("id", "created_at")} for m in messages]
+
+
+def _with_system(case: Case, source: list[dict]) -> list[dict]:
+    if not case.system:
+        return list(source)
+    first = source[0]["created_at"] if source else 0
+    return [{"id": "system", "role": "system", "content": case.system, "created_at": first - 1000}, *source]
+
+
+def _probe_message(probe: str, messages: list[dict]) -> dict:
+    last = messages[-1]["created_at"] if messages else 0
+    return {"id": "probe", "role": "user", "content": probe, "created_at": last + 1000}
+
+
+def _call_record(purpose: str, round_index: Optional[int], request: dict, result: StreamResult, elapsed: float) -> dict:
+    return {
+        "purpose": purpose,
+        "round": round_index,
+        "request": request,
+        "output": result.text,
+        "usage": result.usage if result.usage is not None else "unknown",
+        "finish_reason": result.finish_reason,
+        "context_truncation": result.context_truncation,
+        "error": result.error,
+        "elapsed_s": round(elapsed, 3),
+    }
+
+
+def _timed(stream: Callable[[dict], StreamResult], payload: dict) -> tuple[StreamResult, float]:
+    started = time.monotonic()
+    result = stream(payload)
+    return result, time.monotonic() - started
+
+
+class _Rounds:
+    """Shared round bookkeeping: rounds are observed once each, in order, then answered."""
+
+    def __init__(self, case: Case, source: list[dict]):
+        if len(source) != len(case.source):
+            raise ValueError("source must be the case's capped source, message for message")
+        self.case = case
+        self.source = list(source)
+        self.next_round = 0
+        self.answered = False
+        self.round_records: list[dict] = []
+
+    def _start_round(self, round_index: int) -> int:
+        if round_index != self.next_round or round_index >= len(self.case.rounds):
+            raise ValueError(f"expected round {self.next_round}, got {round_index}")
+        end = self.case.rounds[round_index] + 1
+        if self.source[end - 1].get("role") != "user":
+            raise ValueError(f"round {round_index} does not point at a user message")
+        return end
+
+    def _check_answerable(self) -> None:
+        if self.answered:
+            raise ValueError("a replay answers once")
+        self.answered = True
+        if self.next_round != len(self.case.rounds):
+            raise ValueError(f"answer before all rounds: {self.next_round} of {len(self.case.rounds)} observed")
+
+    def _continuation_end(self, round_index: int) -> int:
+        rounds = self.case.rounds
+        return rounds[round_index + 1] if round_index + 1 < len(rounds) else len(self.source)
+
+
+class NativeReplay(_Rounds):
+    """Studio's checkpoint compaction on a saved thread, replaying the scripted source.
+
+    Each round saves the rows through the round's user message, sends the whole visible
+    branch, logs the generated text as bookkeeping (it is discarded, never saved), and then
+    saves the scripted continuation with the fit Studio reported, or the carried epoch.
+    """
+
+    def __init__(
+        self,
+        client,
+        case: Case,
+        ctx: ContextConfig,
+        config: Config,
+        log: CallLog,
+        *,
+        source: list[dict],
+        thread_id: str,
+        capture_position: Optional[Callable[[], int]] = None,
+    ):
+        super().__init__(case, source)
+        self.client = client
+        self.ctx = ctx
+        self.config = config
+        self.log = log
+        self.thread_id = thread_id
+        self.capture_position = capture_position
+        self.messages = _with_system(case, self.source)
+        self.offset = len(self.messages) - len(self.source)
+        self.rows: list[dict] = []
+        self.saved = 0  # canonical messages covered by self.rows
+        self.previous: Optional[dict] = None  # last saved contextTruncation
+        self.created = False
+
+    def _ensure_thread(self) -> None:
+        if not self.created:
+            self.client.create_thread(
+                self.thread_id,
+                model_id = self.config.model.repo,
+                gguf_variant = self.config.model.gguf_variant,
+                title = f"{self.case.case_id} {self.ctx.name}",
+            )
+            self.created = True
+
+    def _save_through(self, end: int, *, fit: Optional[dict] = None, use_fit: bool = False) -> bool:
+        """Append rows for messages[saved:end]; with ``use_fit``, give the assistant rows the
+        fit metadata. Returns whether the epoch was carried."""
+        parent = self.rows[-1]["id"] if self.rows else None
+        new = stored_rows(self.thread_id, self.messages[self.saved : end], parent_id = parent)
+        carried = False
+        if use_fit and any(row["role"] == "assistant" for row in new):
+            custom, carried = fit_metadata(fit, self.previous)
+            for row in new:
+                if row["role"] == "assistant":
+                    row["metadata"] = {"custom": json.loads(json.dumps(custom))}
+            self.previous = custom.get("contextTruncation")
+        self.rows += new
+        self.saved = end
+        self.client.put_messages(self.thread_id, self.rows)
+        return carried
+
+    def _generate(self, purpose: str, round_index: Optional[int], *, force: bool) -> tuple[StreamResult, dict]:
+        messages = wire_messages(self.rows)
+        payload = native_completion_payload(
+            messages,
+            thread_id = self.thread_id,
+            user_message_id = self.rows[-1]["id"],
+            max_tokens = self.ctx.max_output_tokens,
+            seed = self.config.runtime.seed,
+            temperature = self.config.runtime.temperature,
+            force_compaction = force,
+            smoke_tag = "smoke-forced" if force else None,
+            studio_tool_history = has_tool_history(messages),
+        )
+        start = self.capture_position() if self.capture_position else None
+        result, elapsed = _timed(self.client.stream_completion, payload)
+        end = self.capture_position() if self.capture_position else None
+        record = _call_record(purpose, round_index, payload, result, elapsed)
+        record["capture"] = {"start": start, "end": end}
+        return result, record
+
+    def observe(self, round_index: int) -> None:
+        end = self._start_round(round_index) + self.offset
+        self._ensure_thread()
+        self._save_through(end)
+        # Forced compaction exists only for the case tagged for it, on its observation rounds.
+        result, record = self._generate("bookkeeping", round_index, force = "smoke-forced" in self.case.tags)
+        if result.error:
+            self.log(record)
+            raise ReplayError(f"native round {round_index} failed: {result.error}", record)
+        carried = self._save_through(
+            self._continuation_end(round_index) + self.offset, fit = result.context_truncation, use_fit = True
+        )
+        record["carried"] = carried
+        record["saved_truncation"] = self.previous
+        self.log(record)
+        self.round_records.append(
+            {
+                "round": round_index,
+                "reported_truncation": result.context_truncation,
+                "saved_truncation": self.previous,
+                "carried": carried,
+                "capture": record["capture"],
+            }
+        )
+        self.next_round += 1
+
+    def answer(self, probe: str) -> str:
+        self._check_answerable()
+        self._ensure_thread()
+        self.messages.append(_probe_message(probe, self.messages))
+        self._save_through(len(self.messages))
+        result, record = self._generate("final", None, force = False)
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"native answer failed: {result.error}", record)
+        return result.text
+
+
+class OfflineReplay(_Rounds):
+    """Trim, Mask or Summary over the same capped source, with persistent state.
+
+    Rounds only fit (count calls, evictions, summary calls); the one answer generation is a
+    baseline completion: overflow is an error, no thread, no tools. ``CannotFit`` from a fit
+    propagates with the state as it stood, for the caller to record as ``cannot_fit``.
+    """
+
+    def __init__(
+        self,
+        case: Case,
+        ctx: ContextConfig,
+        policy: str,
+        count: Counter,
+        generate: Callable[[dict], StreamResult],
+        log: CallLog,
+        tuning: TuningConfig,
+        *,
+        source: list[dict],
+        count_text: TextCounter,
+        runtime: RuntimeConfig,
+        summary_prompt: Optional[str] = None,
+    ):
+        super().__init__(case, source)
+        if policy not in ("trim", "mask", "summary"):
+            raise ValueError(f"OfflineReplay runs trim, mask or summary, not {policy!r}")
+        if policy == "summary" and not summary_prompt:
+            raise ValueError("summary needs its prompt template")
+        self.ctx = ctx
+        self.policy = policy
+        self.count = count
+        self.count_text = count_text
+        self.generate = generate
+        self.log = log
+        self.runtime = runtime
+        self.summary_prompt = summary_prompt
+        self.tuning = replay_tuning(tuning)
+        self.state: Any = {
+            "trim": TrimState,
+            "mask": lambda: MaskState(masked_ids = set(), trim = TrimState()),
+            "summary": SummaryState,
+        }[policy]()
+        self.messages = _with_system(case, self.source)
+        self.offset = len(self.messages) - len(self.source)
+        self.round: Optional[int] = None
+
+    def _counted(self, messages: list[dict]) -> int:
+        started = time.monotonic()
+        tokens = self.count(messages)
+        self.log(
+            {
+                "purpose": "count",
+                "round": self.round,
+                "request": {"messages": _wire(messages)},
+                "output": "",
+                "tokens": tokens,
+                "usage": "unknown",
+                "context_truncation": None,
+                "error": None,
+                "elapsed_s": round(time.monotonic() - started, 3),
+            }
+        )
+        return tokens
+
+    def _summarize(self, request: list[dict], max_tokens: int) -> tuple[str, dict]:
+        payload = baseline_completion_payload(
+            request, max_tokens = max_tokens, seed = self.runtime.seed, temperature = self.runtime.temperature
+        )
+        result, elapsed = _timed(self.generate, payload)
+        record = _call_record("summary", self.round, payload, result, elapsed)
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"summary call failed: {result.error}", record)
+        return result.text, record
+
+    def _fit(self, messages: list[dict]) -> list[dict]:
+        prefix, groups = split_prefix(messages)
+        budget = self.ctx.prompt_budget
+        t = self.tuning
+        if self.policy == "trim":
+            return trim_fit(prefix, groups, self.state, budget = budget, count = self._counted, k_mode = t.k_mode)
+        if self.policy == "mask":
+            return mask_fit(
+                prefix, groups, self.state, budget = budget, count = self._counted, keep_recent = t.recent, k_mode = t.k_mode
+            )
+        return summary_fit(
+            prefix,
+            groups,
+            self.state,
+            budget = budget,
+            count = self._counted,
+            count_text = self.count_text,
+            summarize = self._summarize,
+            prompt_template = self.summary_prompt,
+            allocation = t.allocation,
+            threshold = t.threshold,
+            recent = t.recent,
+        )
+
+    def _state_record(self) -> dict:
+        state = self.state
+        if self.policy == "trim":
+            return {"evicted_groups": state.evicted_groups}
+        if self.policy == "mask":
+            return {"evicted_groups": state.trim.evicted_groups, "masked_ids": sorted(state.masked_ids)}
+        return {"evicted_groups": state.consumed_groups, "summary_calls": len(state.calls)}
+
+    def observe(self, round_index: int) -> None:
+        end = self._start_round(round_index) + self.offset
+        self.round = round_index
+        fitted = self._fit(self.messages[:end])
+        self.round_records.append({"round": round_index, "prompt_messages": len(fitted), **self._state_record()})
+        self.next_round += 1
+
+    def answer(self, probe: str) -> str:
+        self._check_answerable()
+        self.round = None
+        messages = self.messages + [_probe_message(probe, self.messages)]
+        wire = _wire(self._fit(messages))
+        payload = baseline_completion_payload(
+            wire,
+            max_tokens = self.ctx.max_output_tokens,
+            seed = self.runtime.seed,
+            temperature = self.runtime.temperature,
+            studio_tool_history = has_tool_history(wire),
+        )
+        result, elapsed = _timed(self.generate, payload)
+        record = _call_record("final", None, payload, result, elapsed)
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"{self.policy} answer failed: {result.error}", record)
+        return result.text
+
+
+class FullReplay(_Rounds):
+    """No compaction: the whole capped source plus the probe in one baseline completion, on a
+    model loaded at ``derive_full_context``. Rounds are no-ops."""
+
+    def __init__(self, client, case: Case, config: Config, log: CallLog, *, source: list[dict]):
+        super().__init__(case, source)
+        self.client = client
+        self.config = config
+        self.log = log
+
+    def observe(self, round_index: int) -> None:
+        self._start_round(round_index)
+        self.next_round += 1
+
+    def answer(self, probe: str) -> str:
+        self._check_answerable()
+        messages = _with_system(self.case, self.source)
+        wire = _wire(messages + [_probe_message(probe, messages)])
+        payload = baseline_completion_payload(
+            wire,
+            max_tokens = self.config.full.max_output_tokens,
+            seed = self.config.runtime.seed,
+            temperature = self.config.runtime.temperature,
+            studio_tool_history = has_tool_history(wire),
+        )
+        result, elapsed = _timed(self.client.stream_completion, payload)
+        record = _call_record("final", None, payload, result, elapsed)
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"full answer failed: {result.error}", record)
+        return result.text
 
 
 # --- CLI --------------------------------------------------------------------------------

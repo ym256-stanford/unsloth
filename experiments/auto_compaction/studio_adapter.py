@@ -57,8 +57,12 @@ def native_completion_payload(
     temperature: float = 0.0,
     force_compaction: bool = False,
     smoke_tag: Optional[str] = None,
+    studio_tool_history: bool = False,
 ) -> dict:
-    """Native: Studio's checkpoint compaction on a saved thread, everything else at defaults."""
+    """Native: Studio's checkpoint compaction on a saved thread, everything else at defaults.
+
+    ``studio_tool_history`` marks tool messages as Studio's own saved history; without it a
+    request carrying tool messages is read as a client tool contract and skips compaction."""
     if not thread_id:
         raise AdapterError("Native needs a saved thread_id; without one Studio cannot archive")
     if force_compaction and not smoke_tag:
@@ -81,14 +85,24 @@ def native_completion_payload(
         payload["user_message_id"] = user_message_id
     if force_compaction:
         payload["compact_context"] = True
+    if studio_tool_history:
+        payload["studio_tool_history"] = True
     return payload
 
 
 def baseline_completion_payload(
-    messages: list[dict], *, max_tokens: int = 512, seed: int = 3407, temperature: float = 0.0
+    messages: list[dict],
+    *,
+    max_tokens: int = 512,
+    seed: int = 3407,
+    temperature: float = 0.0,
+    studio_tool_history: bool = False,
 ) -> dict:
-    """Trim/Mask/Summary/Full: overflow is an error and no thread, tools or retrieval ride along."""
-    return {
+    """Trim/Mask/Summary/Full: overflow is an error and no thread, tools or retrieval ride along.
+
+    ``studio_tool_history`` keeps tool turns on the same rendering path Native uses, so the
+    baselines differ from Native only in how they compact."""
+    payload = {
         "model": "default",
         "messages": messages,
         "stream": True,
@@ -100,6 +114,14 @@ def baseline_completion_payload(
         "enable_tools": False,
         "context_overflow": "error",
     }
+    if studio_tool_history:
+        payload["studio_tool_history"] = True
+    return payload
+
+
+def has_tool_history(messages: list[dict]) -> bool:
+    """True if any message is a tool result or carries tool calls (canonical or wire form)."""
+    return any(m.get("role") == "tool" or m.get("tool_calls") for m in messages)
 
 
 def unload_payloads(status: dict, *, fallback: str) -> list[dict]:
@@ -272,8 +294,8 @@ def stored_row(
     created_at: int,
     metadata: Optional[dict] = None,
 ) -> dict:
-    """A Studio chat_history ChatMessage for a plain text turn. Tool turns land with the
-    inert-tool-history check, once their stored shape is proven against a live Studio."""
+    """A Studio chat_history ChatMessage for a plain text turn. Tool loops go through
+    ``stored_rows``, which folds them into one assistant row as Studio stores them."""
     if role not in ("system", "user", "assistant"):
         raise AdapterError(f"unsupported stored role {role!r}")
     return {
@@ -287,18 +309,9 @@ def stored_row(
     }
 
 
-def assistant_row(
-    thread_id: str,
-    message_id: str,
-    text: str,
-    *,
-    parent_id: Optional[str],
-    created_at: int,
-    truncation: Optional[dict],
-    previous: Optional[dict],
-) -> tuple[dict, bool]:
-    """The scripted assistant row saved after a Native request, plus whether the epoch was
-    carried forward by the harness.
+def fit_metadata(truncation: Optional[dict], previous: Optional[dict]) -> tuple[dict, bool]:
+    """``metadata.custom`` for a scripted assistant row saved after a Native request, plus
+    whether the epoch was carried forward by the harness.
 
     Studio reads the epoch from the newest assistant row, and a completed row with no
     contextTruncation ends it. A request that reported no fit therefore re-saves the previous
@@ -315,6 +328,21 @@ def assistant_row(
         kept.pop("manual", None)
         custom["contextTruncation"] = kept
         carried = True
+    return custom, carried
+
+
+def assistant_row(
+    thread_id: str,
+    message_id: str,
+    text: str,
+    *,
+    parent_id: Optional[str],
+    created_at: int,
+    truncation: Optional[dict],
+    previous: Optional[dict],
+) -> tuple[dict, bool]:
+    """A plain scripted assistant row with ``fit_metadata``, plus whether the epoch was carried."""
+    custom, carried = fit_metadata(truncation, previous)
     row = stored_row(
         thread_id,
         message_id,
@@ -327,16 +355,154 @@ def assistant_row(
     return row, carried
 
 
+def row_id(thread_id: str, message_id: str) -> str:
+    """Row ids are namespaced by thread: one case is replayed into several threads (contexts,
+    attempts), and a canonical id alone would collide across them."""
+    return f"{thread_id}-{message_id}"
+
+
+def _tool_part(call: dict, result: dict) -> dict:
+    function = call.get("function") or {}
+    arguments = function.get("arguments")
+    if not isinstance(arguments, str):
+        raise AdapterError(f"tool call {call.get('id')!r} arguments must be a JSON string")
+    content = result.get("content")
+    if not isinstance(content, str) or not content:
+        # Studio swaps an empty result for a sentinel, which would not round-trip.
+        raise AdapterError(f"tool result {result.get('id')!r} content must be a non-empty string")
+    return {
+        "type": "tool-call",
+        "toolCallId": call["id"],
+        "toolName": function.get("name"),
+        "args": json.loads(arguments),
+        "argsText": arguments,
+        "result": content,
+        "provenance": {"source": "local"},
+    }
+
+
+def _tool_loop_parts(messages: list[dict], start: int) -> tuple[list[dict], int]:
+    """Parts for the tool loop starting at ``messages[start]`` and the index just past it.
+
+    One call per assistant message, each followed at once by its result: Studio replays every
+    completed local call as its own round, so any other shape would not round-trip.
+    """
+    parts: list[dict] = []
+    i = start
+    while i < len(messages) and messages[i].get("role") == "assistant":
+        message = messages[i]
+        if message.get("content"):
+            parts.append({"type": "text", "text": message["content"]})
+        calls = message.get("tool_calls") or []
+        if not calls:
+            return parts, i + 1
+        if len(calls) != 1:
+            raise AdapterError(
+                f"assistant message {message.get('id')!r} has {len(calls)} tool calls; Studio "
+                "replays each completed local call as its own round, so use one per message"
+            )
+        result = messages[i + 1] if i + 1 < len(messages) else {}
+        if result.get("role") != "tool" or result.get("tool_call_id") != calls[0].get("id"):
+            raise AdapterError(
+                f"tool call {calls[0].get('id')!r} is not followed by its result; Studio drops "
+                "calls without one"
+            )
+        parts.append(_tool_part(calls[0], result))
+        i += 2
+    return parts, i
+
+
+def stored_rows(thread_id: str, messages: list[dict], *, parent_id: Optional[str] = None) -> list[dict]:
+    """Canonical messages -> Studio rows, as Studio itself stores them.
+
+    An assistant message with ``tool_calls``, its ``tool`` results and the next assistant text
+    become ONE assistant row whose parts are the calls (results inline) and texts in order.
+    Parents follow row order from ``parent_id``; ids (namespaced by ``row_id``) and createdAt
+    come from the first canonical message of each row. Inputs are not mutated.
+    """
+    rows: list[dict] = []
+    parent = parent_id
+    i = 0
+    while i < len(messages):
+        message = messages[i]
+        role = message.get("role")
+        if role == "tool":
+            raise AdapterError(f"tool message {message.get('id')!r} has no preceding tool call")
+        if role == "assistant" and message.get("tool_calls"):
+            parts, i = _tool_loop_parts(messages, i)
+            row = {
+                "id": row_id(thread_id, message["id"]),
+                "threadId": thread_id,
+                "parentId": parent,
+                "role": "assistant",
+                "content": parts,
+                "metadata": None,
+                "createdAt": message["created_at"],
+            }
+        else:
+            content = message.get("content")
+            if not isinstance(content, str):
+                raise AdapterError(f"message {message.get('id')!r} content must be a string")
+            row = stored_row(
+                thread_id,
+                row_id(thread_id, message["id"]),
+                role,
+                content,
+                parent_id = parent,
+                created_at = message["created_at"],
+            )
+            i += 1
+        rows.append(row)
+        parent = row["id"]
+    return rows
+
+
+def _wire_call(part: dict) -> tuple[dict, dict]:
+    call = {
+        "id": part.get("toolCallId"),
+        "type": "function",
+        "function": {"name": part.get("toolName"), "arguments": part.get("argsText")},
+    }
+    result = {
+        "role": "tool",
+        "tool_call_id": part.get("toolCallId"),
+        "name": part.get("toolName"),
+        "content": part.get("result"),
+    }
+    return call, result
+
+
 def wire_messages(rows: list[dict]) -> list[dict]:
-    """Saved rows -> OpenAI chat messages, in order."""
+    """Saved rows -> OpenAI chat messages, in order.
+
+    Tool-call parts replay like Studio's archive (conversation_archive._as_wire): parts in
+    order, each completed local call flushed as an assistant ``tool_calls`` message (with any
+    text pending before it) followed by its ``tool`` result; trailing text is its own message.
+    """
     out = []
     for row in rows:
         content = row.get("content")
-        if isinstance(content, list):
-            content = "".join(
-                str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("type") == "text"
-            )
-        out.append({"role": row["role"], "content": content or ""})
+        parts = content if isinstance(content, list) else None
+        if not parts or not any(isinstance(p, dict) and p.get("type") == "tool-call" for p in parts):
+            if parts is not None:
+                content = "".join(
+                    str(part.get("text") or "") for part in parts if isinstance(part, dict) and part.get("type") == "text"
+                )
+            out.append({"role": row["role"], "content": content or ""})
+            continue
+        pending_text: list[str] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                pending_text.append(str(part.get("text") or ""))
+            elif part.get("type") == "tool-call":
+                call, result = _wire_call(part)
+                out.append({"role": row["role"], "content": "".join(pending_text), "tool_calls": [call]})
+                out.append(result)
+                pending_text = []
+        if pending_text:
+            out.append({"role": row["role"], "content": "".join(pending_text)})
     return out
 
 

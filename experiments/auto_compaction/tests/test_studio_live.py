@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 from experiments.auto_compaction import studio_adapter as sa
+from experiments.auto_compaction.datasets import filler_turn
 from experiments.auto_compaction.runner import load_config
 
 try:  # register as live for `-m "not live"`; plain unittest just skips without the env var
@@ -33,27 +34,6 @@ except ImportError:  # pragma: no cover
 
 LIVE = os.environ.get("AUTO_COMPACTION_LIVE") == "1"
 SECRET = "ORCHID-7341"
-TOPICS = [
-    "the history of lighthouse keeping on rocky northern coasts",
-    "how sourdough starters behave in cold kitchens",
-    "the migration routes of arctic terns",
-    "why medieval cathedrals took generations to build",
-    "the chemistry of rust on old iron bridges",
-    "how glaciers carve valleys over thousands of years",
-    "the economics of small fishing harbours",
-    "how violin makers choose and season spruce",
-]
-
-
-def filler_turn(index: int) -> tuple[str, str]:
-    """Deterministic, fact-free scripted turn pair of roughly 300 tokens."""
-    topic = TOPICS[index % len(TOPICS)]
-    user = f"Part {index + 1}: tell me a few general things about {topic}. Keep it descriptive."
-    sentence = (
-        f"Regarding {topic}, people often notice slow changes that build up over many seasons, "
-        "shaped by weather, materials, patience and the habits of the communities involved. "
-    )
-    return user, sentence * 6
 
 
 def captured_since(log: Path, start: int) -> list[dict]:
