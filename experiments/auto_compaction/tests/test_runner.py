@@ -1138,9 +1138,9 @@ class GateTests(unittest.TestCase):
         cases, self.answers = smoke_cases(self.config.runtime.seed)
         self.cases = {c.case_id: c for c in cases}
 
-    def gate(self, cells):
-        evidence = {"cells": cells, "runs": {"constrained_a": {"scope": "constrained_a", "infra_failures": []}},
-                    "oversized": {}, "full": None}
+    def gate(self, cells, *, oversized = None, full = None, scopes = ("constrained_a",)):
+        evidence = {"cells": cells, "runs": {scope: {"scope": scope, "infra_failures": []} for scope in scopes},
+                    "oversized": {"constrained_a": oversized} if oversized else {}, "full": full}
         return runner.evaluate_gate(evidence, cases = self.cases, answers = self.answers, config = self.config)
 
     def entry(self, gate, check, scope = "constrained_a"):
@@ -1230,6 +1230,115 @@ class GateTests(unittest.TestCase):
         check = self.entry(self.gate(cells), "short_control")
         self.assertFalse(check["passed"])
         self.assertEqual(len(check["detail"]["problems"]), 1)
+
+    # --- failing evidence for every check (fix round 1) ---
+
+    def tool_cell(self, policy, content = "CAPPED", *, evidence_sha = None):
+        import hashlib
+
+        request = {"messages": [{"role": "tool", "tool_call_id": "c1", "content": content}]}
+        sha = evidence_sha or hashlib.sha256(b"CAPPED").hexdigest()
+        return gcell("smoke-tool", policy, [gcall("count", request = request, captures = [])],
+                     tool_evidence = {"t": {"capped_sha256": sha}})
+
+    def test_check_4_fails_on_differing_or_missing_tool_text(self):
+        policies = ("native", "trim", "mask", "summary")
+        good = [self.tool_cell(p) for p in policies]
+        self.assertTrue(self.entry(self.gate(good), "4_same_capped_tool_text")["passed"])
+        differing = [self.tool_cell(p) for p in policies[:3]] + [self.tool_cell("summary", "OTHER")]
+        check = self.entry(self.gate(differing), "4_same_capped_tool_text")
+        self.assertFalse(check["passed"])
+        self.assertIn("differs", " ".join(check["detail"]["problems"]))
+        missing = good[:3] + [gcell("smoke-tool", "summary", [gcall("count", captures = [])])]
+        check = self.entry(self.gate(missing), "4_same_capped_tool_text")
+        self.assertFalse(check["passed"])
+        self.assertIn("summary", " ".join(check["detail"]["problems"]))
+
+    def oversized(self, **kw):
+        record = {"request": {"context_overflow": "error", "messages": []}, "output": "", "captures": [],
+                  "error": {"http_status": 400, "message": "prompt exceeds the context window"},
+                  "counted_tokens": 6000, "prompt_budget": 1536, "path": "/x/oversized.json"}
+        record.update(kw)
+        return self.entry(self.gate([], oversized = record), "5_oversized_baseline_errors")
+
+    def test_check_5_requires_a_context_error_on_a_counted_oversized_request(self):
+        self.assertTrue(self.oversized()["passed"])
+        self.assertFalse(self.oversized(error = None, output = "a truncated answer")["passed"])
+        self.assertFalse(self.oversized(output = "partial text")["passed"])
+        self.assertFalse(self.oversized(error = {"http_status": 422, "detail": "bad field"})["passed"])
+        self.assertFalse(self.oversized(error = {"http_status": 503, "message": "context busy"})["passed"])
+        check = self.oversized(counted_tokens = 1000)
+        self.assertFalse(check["passed"])
+        self.assertIn("budget", " ".join(check["detail"]["problems"]))
+
+    def summary_cell(self, calls):
+        rows = []
+        for index, tokens, matched, error in calls:
+            messages = [{"role": "user", "content": f"chunk {index}"}]
+            counted = messages if matched else [{"role": "user", "content": "something else"}]
+            rows.append(gcall("count", request = {"messages": counted}, captures = []))
+            rows[-1]["tokens"] = tokens
+            rows.append(gcall("summary", index, request = {"messages": messages}, error = error))
+        return gcell("smoke-recall", "summary", rows)
+
+    def test_check_6_fails_with_few_over_budget_or_unmatched_summary_calls(self):
+        check6 = lambda calls: self.entry(self.gate([self.summary_cell(calls)]), "6_summary_calls")
+        self.assertTrue(check6([(0, 900, True, None), (1, 1500, True, None)])["passed"])
+        self.assertFalse(check6([(0, 900, True, None)])["passed"])
+        over = check6([(0, 900, True, None), (1, 1600, True, None)])
+        self.assertFalse(over["passed"])
+        self.assertEqual([c["ok"] for c in over["detail"]["calls"]], [True, False])
+        unmatched = check6([(0, 900, True, None), (1, 900, False, None)])
+        self.assertFalse(unmatched["passed"])
+        self.assertIsNone(unmatched["detail"]["calls"][1]["counted_tokens"])
+        self.assertFalse(check6([(0, 900, True, None), (1, 900, True, {"message": "x"})])["passed"])
+
+    def test_check_3_negative_control_must_not_recall_the_tool_evidence(self):
+        needles = self.answers["smoke-tool"].expected.split("\n")
+        tool_request = {"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+                                     {"role": "tool", "tool_call_id": "c1", "content": "HEAD\nTAIL"}],
+                        "studio_tool_history": True}
+        evidence = {"t": {"capped": True, "capped_text": "HEAD\nTAIL", "capped_sha256": "x",
+                          "head_line": "HEAD", "tail_line": "TAIL", "omitted_middle": "MIDDLE-0000"}}
+        native = gcell("smoke-tool", "native", [gcall("bookkeeping", 1, request = tool_request,
+                       truncation = {"checkpoint": {}, "fits": True}, captures = [tool_request])],
+                       tool_evidence = evidence)
+        check3 = lambda negative: self.entry(self.gate([native, negative]), "3_inert_tool_history")
+        self.assertTrue(check3(gcell("smoke-tool-negative", "native", prediction = "Not available."))["passed"])
+        recalled = gcell("smoke-tool-negative", "native", score = False, prediction = f"It was {needles[0]}.")
+        self.assertFalse(check3(recalled)["passed"])
+        leaked = gcell("smoke-tool-negative", "native", [gcall("final", captures = [
+            {"messages": [{"role": "user", "content": f"<recalled_conversation>{needles[1]}</recalled_conversation>"}]}])],
+            prediction = "Not available.")
+        check = check3(leaked)
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["negative_control"]["evidence_in_payloads"], [needles[1]])
+
+    def test_check_7_fails_without_a_capture_range(self):
+        row = gcall("final")
+        row["capture"] = {"start": None, "end": None}
+        check = self.entry(self.gate([gcell("smoke-recall", "trim", [row])]), "7_captures")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["mismatches"][0]["problem"], "no capture range recorded")
+
+    def test_full_load_fails_on_wrong_size_or_problems(self):
+        load = {"longest_tokens": 9000, "context_length": 10240, "problems": [], "path": "/x/load.json"}
+        entry = lambda l: self.entry(self.gate([], full = l, scopes = ("full",)), "full_load", "full")
+        self.assertTrue(entry(load)["passed"])
+        self.assertFalse(entry({**load, "context_length": 8192})["passed"])
+        self.assertFalse(entry({**load, "problems": ["-c: expected 10240, got '8192'"]})["passed"])
+        self.assertFalse(entry(None)["passed"])
+
+    def test_cells_check_fails_when_studio_rejects_what_the_harness_counted_as_fitting(self):
+        rejected = gcell("smoke-short", "trim", status = "cannot_fit",
+                         cannot_fit = {"reason": "studio_context_error", "error": {"message": "context"}})
+        honest = gcell("smoke-recall", "trim", status = "cannot_fit", cannot_fit = {"reason": "newest_group_over_budget"})
+        check = self.entry(self.gate([honest]), "cells")
+        self.assertNotIn("smoke-recall/constrained_a/trim", check["detail"]["not_ok"])
+        check = self.entry(self.gate([honest, rejected]), "cells")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["count_disagreements"][0]["cell"], "smoke-short/constrained_a/trim")
+        self.assertIn(rejected["dir"], check["detail"]["count_disagreements"][0]["evidence"])
 
     def test_extra_native_captures_are_listed_not_failed(self):
         native = gcell("smoke-recall", "native", [gcall("bookkeeping", 0, captures = [{"messages": []}] * 3)])

@@ -1872,11 +1872,22 @@ def _check_cells(scope: str, cells: list[dict], expected) -> dict:
         else:
             statuses[f"{case_id}/{context}/{policy}"] = "incomplete" if cell and cell.get("dir") else "missing"
     bad = {key: value for key, value in statuses.items() if value not in GOOD_STATUSES}
+    # A baseline the harness counted as fitting but Studio refused for context: the harness count
+    # and Studio disagree, which blocks the configuration (ruling R23). Status stays cannot_fit.
+    disagreements = [
+        {"cell": f"{c['case']}/{c['context']}/{c['policy']}", "evidence": c.get("dir"),
+         "error": _result(c)["cannot_fit"].get("error")}
+        for c in cells
+        if isinstance(_result(c).get("cannot_fit"), dict) and _result(c)["cannot_fit"].get("reason") == "studio_context_error"
+    ]
     reuse = {
         f"{c['case']}/{c['context']}": _result(c).get("reuse_failure")
         for c in cells if _result(c).get("reuse_failure")
     }
-    return _entry("cells", scope, not bad, [c.get("dir") for c in cells], {"statuses": statuses, "not_ok": bad, "reuse_failures": reuse})
+    return _entry(
+        "cells", scope, not bad and not disagreements, [c.get("dir") for c in cells],
+        {"statuses": statuses, "not_ok": bad, "count_disagreements": disagreements, "reuse_failures": reuse},
+    )
 
 
 def _check_checkpoints(scope: str, cells: list[dict], case: Case) -> dict:
@@ -2075,12 +2086,20 @@ def _check_oversized(scope: str, record: Optional[dict], ctx: ContextConfig) -> 
     if not record:
         return _entry("5_oversized_baseline_errors", scope, False, [], {"problems": ["no oversized probe recorded"]})
     output = record.get("output") or ""
-    passed = bool(record.get("error")) and not output.strip()
+    counted = record.get("counted_tokens")
+    problems = []
+    if not (_is_count(counted) and counted > ctx.prompt_budget):
+        problems.append(f"probe counted {counted} tokens, not past the {ctx.prompt_budget}-token budget")
+    if output.strip():
+        problems.append(f"Studio returned {len(output)} characters of text instead of refusing")
+    kind = classify_studio_error(record.get("error"), record.get("request")) if record.get("error") else None
+    if kind != "cannot_fit":
+        problems.append(f"expected a context error, got {kind or 'no error'}: {record.get('error')}")
     detail = {
-        "counted_tokens": record.get("counted_tokens"), "prompt_budget": ctx.prompt_budget,
-        "error": record.get("error"), "output_chars": len(output),
+        "counted_tokens": counted, "prompt_budget": ctx.prompt_budget, "error": record.get("error"),
+        "error_class": kind, "output_chars": len(output), "problems": problems,
     }
-    return _entry("5_oversized_baseline_errors", scope, passed, [record.get("path")], detail)
+    return _entry("5_oversized_baseline_errors", scope, not problems, [record.get("path")], detail)
 
 
 def _check_summary_calls(scope: str, cells: list[dict], ctx: ContextConfig) -> dict:
