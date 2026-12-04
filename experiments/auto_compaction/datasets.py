@@ -31,6 +31,7 @@ TOPICS = [
 # pair; 250 is a deliberate under-estimate so "past N x budget" still holds if it is lower.
 TOKENS_PER_FILLER_PAIR = 250
 SMOKE_PROMPT_BUDGET = 1536  # constrained_a: 2,048 context, 512 output
+SMOKE_B_PROMPT_BUDGET = 3584  # constrained_b: 4,096 context, 512 output
 SMOKE_TOOL_CAP = 384  # constrained_a tool_result_cap
 CHARS_PER_TOKEN = 4  # rough English estimate, used only to size the tool report
 _CREATED_AT = 1_767_225_600_000  # 2026-01-01T00:00:00Z, fixed so hashes are stable
@@ -133,9 +134,9 @@ class _Script:
         return Case(case_id, "smoke", "dev", ("smoke", *tags), SYSTEM, tuple(self.messages), rounds, probe)
 
 
-def _pairs(multiple: float) -> int:
-    """Filler pairs whose estimated size is past ``multiple`` x the 2,048 prompt budget."""
-    return math.floor(multiple * SMOKE_PROMPT_BUDGET / TOKENS_PER_FILLER_PAIR) + 1
+def _pairs(multiple: float, budget: int = SMOKE_PROMPT_BUDGET) -> int:
+    """Filler pairs whose estimated size is past ``multiple`` x ``budget`` (default: 2,048's)."""
+    return math.floor(multiple * budget / TOKENS_PER_FILLER_PAIR) + 1
 
 
 _SUBSYSTEMS = ("cooling-loop", "disk-array", "network-edge", "scheduler", "cache-tier", "power-rail")
@@ -178,7 +179,8 @@ def smoke_cases(seed: int) -> tuple[list[Case], dict[str, Answer]]:
     _, reply = filler_turn(0, topics)
     recall.add("user", "Please look up the vault code for the archive room and tell me what it is.")
     recall.add("assistant", f"I checked the records: the vault code for the archive room is {secret}. " + reply)
-    recall.filler(1, _pairs(2) - 1)
+    # Past 2x the 4,096 budget, so recall (and Summary) is a real test at both sizes.
+    recall.filler(1, _pairs(2, SMOKE_B_PROMPT_BUDGET) - 1)
     cases.append(
         recall.case(
             "smoke-recall", ("recall",), "What was the vault code for the archive room that you found earlier?"
@@ -191,7 +193,8 @@ def smoke_cases(seed: int) -> tuple[list[Case], dict[str, Answer]]:
     cases.append(three.case("smoke-three-checkpoints", ("checkpoints",), SHORT_PROBE))
     answers["smoke-three-checkpoints"] = Answer("smoke-three-checkpoints", "", "nonempty")
 
-    tool_filler = _pairs(1)
+    # Filler alone past 2x the 4,096 budget: the checkpoint path is exercised at both sizes.
+    tool_filler = _pairs(2, SMOKE_B_PROMPT_BUDGET)
     tool = _Script(topics)
     tool.add("user", "Please run the diagnostics tool on build server b7 and keep its report for later.")
     call = {

@@ -1011,6 +1011,78 @@ class SmokeRunTests(unittest.TestCase):
         self.assertEqual(result["reused_from"], "constrained_a")
 
 
+class ErrorClassificationTests(unittest.TestCase):
+    """Ruling R21: what a Studio error does to a cell."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = _smoke_config(self.root)
+        self.capture = self.root / "captured_payloads.jsonl"
+        self.cases = {c.case_id: c for c in smoke_cases(self.config.runtime.seed)[0]}
+
+    def studio(self, error):
+        studio = FakeStudio(self.capture)
+        original = studio.stream_completion
+
+        def stream(payload, **kw):
+            failure = error(payload) if error else None
+            return StreamResult(error = failure, done = True) if failure else original(payload, **kw)
+
+        studio.stream_completion = stream
+        return studio
+
+    def run_cell(self, studio, case_id, policy):
+        run = runner.SmokeRun(self.config, studio, capture_log = self.capture,
+                              cmdlines = lambda: FAKE_CMDLINE(studio.context_length))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            ok = run._run_cell(self.cases[case_id], self.config.contexts["constrained_a"], policy)
+        cell = self.config.experiment_dir / "cases" / case_id / "constrained_a" / policy
+        return run, ok, cell
+
+    def status(self, cell, attempt = 1):
+        return json.loads((cell / f"attempt-{attempt}" / "result.json").read_text())["status"]
+
+    def test_classifier(self):
+        baseline = {"context_overflow": "error", "messages": []}
+        native = {"context_overflow": "truncate_oldest", "thread_id": "t", "messages": []}
+        classify = runner.classify_studio_error
+        self.assertEqual(classify({"http_status": 503, "message": "busy"}, baseline), "infrastructure")
+        self.assertEqual(classify({"http_status": 500}, native), "infrastructure")
+        self.assertEqual(classify({"http_status": 400, "message": "Prompt exceeds the context window"}, baseline), "cannot_fit")
+        self.assertEqual(classify({"message": "context length exceeded"}, baseline), "cannot_fit")
+        self.assertEqual(classify({"http_status": 422, "detail": "unknown field"}, baseline), "invalid_protocol")
+        self.assertEqual(classify({"http_status": 400, "message": "context too long"}, native), "invalid_protocol")
+        self.assertEqual(classify({"message": "generation stopped"}, native), "failed")
+
+    def test_http_5xx_leaves_attempt_incomplete_and_resume_retries(self):
+        studio = self.studio(lambda payload: {"http_status": 503, "message": "backend restarting"})
+        run, ok, cell = self.run_cell(studio, "smoke-short", "native")
+        self.assertFalse(ok)
+        self.assertEqual(run.failures[0]["case"], "smoke-short")
+        self.assertFalse((cell / "attempt-1" / "complete.json").exists())
+        self.assertFalse((cell / "attempt-1" / "result.json").exists())
+        _, ok, _ = self.run_cell(self.studio(None), "smoke-short", "native")
+        self.assertTrue(ok)
+        self.assertTrue((cell / "attempt-1" / "interrupted.json").exists())
+        self.assertEqual(self.status(cell, 2), "completed")
+
+    def test_baseline_context_error_is_cannot_fit(self):
+        error = lambda p: {"http_status": 400, "message": "request exceeds the context length"} if p["context_overflow"] == "error" else None
+        _, ok, cell = self.run_cell(self.studio(error), "smoke-short", "trim")
+        self.assertTrue(ok)
+        self.assertEqual(self.status(cell), "cannot_fit")
+
+    def test_other_4xx_is_invalid_protocol(self):
+        error = lambda p: {"http_status": 422, "detail": "messages.0.role: unexpected value"}
+        _, ok, cell = self.run_cell(self.studio(error), "smoke-short", "trim")
+        self.assertTrue(ok)
+        self.assertEqual(self.status(cell), "invalid_protocol")
+        _, ok, cell = self.run_cell(self.studio(error), "smoke-recall", "native")
+        self.assertEqual(self.status(cell), "invalid_protocol")
+
+
 class SmokeCliTests(unittest.TestCase):
     def test_smoke_cli_no_longer_says_not_implemented(self):
         with tempfile.TemporaryDirectory() as tmp:

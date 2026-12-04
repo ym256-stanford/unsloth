@@ -5,6 +5,7 @@ import json
 import unittest
 
 from experiments.auto_compaction.datasets import (
+    SMOKE_B_PROMPT_BUDGET,
     SMOKE_PROMPT_BUDGET,
     TOKENS_PER_FILLER_PAIR,
     Answer,
@@ -84,9 +85,13 @@ class SmokeCaseTests(unittest.TestCase):
             if case_id != "smoke-forced":
                 self.assertNotIn("smoke-forced", case.tags)
         estimate = lambda c: pairs(c) * TOKENS_PER_FILLER_PAIR
-        self.assertGreater(estimate(cases["smoke-recall"]), 2 * SMOKE_PROMPT_BUDGET)
+        # Recall, tool and its negative control overflow constrained_b too (ruling R20): >= 2 x 3,584
+        # by the deliberately low filler estimate alone, the tool case not counting its tool result.
+        self.assertEqual(SMOKE_B_PROMPT_BUDGET, 3584)
+        self.assertGreaterEqual(estimate(cases["smoke-recall"]), 2 * SMOKE_B_PROMPT_BUDGET)
+        self.assertGreaterEqual((pairs(cases["smoke-tool"]) - 1) * TOKENS_PER_FILLER_PAIR, 2 * SMOKE_B_PROMPT_BUDGET)
+        self.assertGreaterEqual(estimate(cases["smoke-tool-negative"]), 2 * SMOKE_B_PROMPT_BUDGET)
         self.assertGreater(estimate(cases["smoke-three-checkpoints"]), 4.5 * SMOKE_PROMPT_BUDGET)
-        self.assertGreater(estimate(cases["smoke-tool-negative"]), SMOKE_PROMPT_BUDGET)
         tool_cases = [c for c in cases.values() if any(m["role"] == "tool" for m in c.source)]
         self.assertEqual([c.case_id for c in tool_cases], ["smoke-tool"])
 

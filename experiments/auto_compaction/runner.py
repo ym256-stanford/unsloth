@@ -1350,6 +1350,35 @@ def _dropped_without_checkpoint(truncation: Optional[dict]) -> bool:
     return _int0(t.get("dropped_messages")) > 0 and "checkpoint" not in t
 
 
+_CONTEXT_ERROR = re.compile(r"context|overflow|too long|exceed|too many tokens", re.I)
+
+
+class StudioUnavailable(RuntimeError):
+    """Studio answered a call with a 5xx: infrastructure, so the attempt stays incomplete."""
+
+
+def classify_studio_error(error: Any, request: Optional[dict]) -> str:
+    """What a Studio-answered error does to a cell (ruling R21).
+
+    ``infrastructure`` (HTTP >= 500: leave the attempt incomplete, resume retries it);
+    ``cannot_fit`` (a context or overflow error on a baseline, which asked for exactly that
+    error instead of truncation); ``invalid_protocol`` (any other 4xx: the harness sent a request
+    Studio rejects); ``failed`` (an error with no HTTP status, e.g. mid-stream, not a context error).
+    """
+    detail = error if isinstance(error, dict) else {"message": str(error)}
+    status = detail.get("http_status")
+    status = status if _is_count(status) else None
+    baseline = (request or {}).get("context_overflow") == "error"
+    contextual = bool(_CONTEXT_ERROR.search(_canonical({k: v for k, v in detail.items() if k != "http_status"})))
+    if status is not None and status >= 500:
+        return "infrastructure"
+    if baseline and contextual and (status is None or 400 <= status < 500):
+        return "cannot_fit"
+    if status is not None and 400 <= status < 500:
+        return "invalid_protocol"
+    return "failed"
+
+
 def _int0(value: Any) -> int:
     return value if _is_count(value) else 0
 
@@ -1474,9 +1503,14 @@ class SmokeRun:
             status = "cannot_fit"
             result["cannot_fit"] = {"message": str(exc), **exc.detail}
         except ReplayError as exc:
-            status = "failed"
+            status = classify_studio_error(exc.record.get("error"), exc.record.get("request"))
+            if status == "infrastructure":
+                self._infra({**where, "attempt": attempt.number}, StudioUnavailable(f"{exc}"))
+                return False
             result["error"] = exc.record.get("error")
             result["failed_call"] = {"purpose": exc.record.get("purpose"), "round": exc.record.get("round")}
+            if status == "cannot_fit":
+                result["cannot_fit"] = {"reason": "studio_context_error", "error": exc.record.get("error")}
         except Exception as exc:  # noqa: BLE001 - infrastructure: leave incomplete, continue
             self._infra({**where, "attempt": attempt.number}, exc)
             return False
