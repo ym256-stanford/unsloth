@@ -11,8 +11,11 @@ from experiments.auto_compaction.policies import (
     split_prefix,
     MASK_PLACEHOLDER,
     MaskState,
+    SummaryState,
     TrimState,
     mask_fit,
+    summary_fit,
+    summary_request,
     trim_fit,
 )
 
@@ -286,6 +289,174 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(out, expected)
         self.assertEqual(state.masked_ids, set())
         self.assertEqual(state.trim.evicted_groups, 2)
+
+
+TEMPLATE = "T1 T2 T3"
+
+
+def uniq_transcript(n: int):
+    """System prompt plus n groups of (user, assistant) with unique leading words."""
+    messages = [msg("system", "s s", "sys")]
+    for i in range(n):
+        messages.append(msg("user", f"q{i} a a a a", f"u{i}"))
+        messages.append(msg("assistant", f"r{i} b b b b", f"a{i}"))
+    return split_prefix(messages)
+
+
+class FakeSummarizer:
+    def __init__(self, text = None):
+        self.requests: list[list[dict]] = []
+        self.allocations: list[int] = []
+        self.text = text
+
+    def __call__(self, request, allocation):
+        self.requests.append(request)
+        self.allocations.append(allocation)
+        text = self.text if self.text is not None else "S" + str(len(self.requests))
+        return text, {"n": len(self.requests)}
+
+    def group_ids(self, i: int) -> list[int]:
+        import re
+
+        return [int(x) for x in re.findall(r"user: q(\d+)", self.requests[i][1]["content"])]
+
+
+def run_summary(prefix, groups, state, summarize, *, budget = 60, threshold = 0.8, recent = 2, allocation = 8):
+    return summary_fit(
+        prefix,
+        groups,
+        state,
+        budget = budget,
+        count = count_words,
+        count_text = words,
+        summarize = summarize,
+        prompt_template = TEMPLATE,
+        allocation = allocation,
+        threshold = threshold,
+        recent = recent,
+    )
+
+
+class SummaryTests(unittest.TestCase):
+    def test_summary_not_called_under_threshold(self):
+        prefix, groups = uniq_transcript(2)
+        fake = FakeSummarizer()
+        state = SummaryState()
+        out = run_summary(prefix, groups, state, fake)
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(ids(out), ["sys", "u0", "a0", "u1", "a1"])
+        self.assertEqual(state.consumed_groups, 0)
+
+    def test_each_evicted_group_is_summarized_exactly_once_across_rounds(self):
+        fake = FakeSummarizer()
+        state = SummaryState()
+        for n in (6, 10, 14):
+            prefix, groups = uniq_transcript(n)
+            out = run_summary(prefix, groups, state, fake)
+            self.assertLessEqual(count_words(out), 60)
+        seen = [g for i in range(len(fake.requests)) for g in fake.group_ids(i)]
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertEqual(sorted(seen), list(range(12)))
+        self.assertEqual(state.consumed_groups, 12)
+        self.assertEqual(len(state.calls), 3)
+        self.assertEqual([m.get("id") for m in out[2:]], ["u12", "a12", "u13", "a13"])
+        self.assertEqual(out[1]["content"], "Summary of earlier conversation:\nS3")
+
+    def test_summary_never_sees_forgotten_source(self):
+        fake = FakeSummarizer()
+        state = SummaryState()
+        for n in (6, 10):
+            prefix, groups = uniq_transcript(n)
+            run_summary(prefix, groups, state, fake)
+        second = fake.requests[1][1]["content"]
+        self.assertIn("S1", second)
+        self.assertNotIn("q0", second)
+        self.assertNotIn("r3", second)
+
+    def test_summary_request_fits_budget_and_chunks_are_chronological(self):
+        prefix, groups = uniq_transcript(5)
+        fake = FakeSummarizer()
+        state = SummaryState()
+        run_summary(prefix, groups, state, fake, budget = 33, threshold = 0.5, recent = 1)
+        self.assertEqual(len(fake.requests), 2)
+        for request in fake.requests:
+            self.assertLessEqual(count_words(request), 33)
+        self.assertEqual(fake.group_ids(0), [0, 1])
+        self.assertEqual(fake.group_ids(1), [2, 3])
+        self.assertEqual(fake.allocations, [8, 8])
+        self.assertEqual(state.consumed_groups, 4)
+
+    def test_summary_over_allocation_is_cannot_fit(self):
+        prefix, groups = uniq_transcript(6)
+        fake = FakeSummarizer(text = "word " * 20)
+        state = SummaryState()
+        with self.assertRaises(CannotFit) as caught:
+            run_summary(prefix, groups, state, fake, allocation = 5)
+        self.assertEqual(caught.exception.detail["reason"], "summary_over_allocation")
+        self.assertEqual(caught.exception.detail["allocation"], 5)
+        self.assertEqual(caught.exception.detail["tokens"], 20)
+
+    def test_unfit_atomic_group_for_summary_is_cannot_fit(self):
+        messages = [msg("system", "s", "sys")]
+        for i in range(3):
+            messages += [msg("user", f"q{i} " + "a " * 40, f"u{i}"), msg("assistant", "ok", f"a{i}")]
+        prefix, groups = split_prefix(messages)
+        fake = FakeSummarizer()
+        state = SummaryState()
+        with self.assertRaises(CannotFit) as caught:
+            run_summary(prefix, groups, state, fake, budget = 30, threshold = 0.5, recent = 1)
+        detail = caught.exception.detail
+        self.assertEqual(detail["reason"], "group_too_large_for_summary")
+        self.assertEqual(detail["group_index"], 0)
+        self.assertEqual(detail["budget"], 30)
+        self.assertGreater(detail["tokens"], 30)
+        self.assertEqual(fake.requests, [])
+        self.assertEqual(state.consumed_groups, 0)
+
+    def test_over_budget_after_summary_evicts_more_then_newest_group_cannot_fit(self):
+        prefix, groups = uniq_transcript(4)
+        fake = FakeSummarizer()
+        state = SummaryState()
+        out = run_summary(prefix, groups, state, fake, budget = 30, threshold = 1.0, recent = 3)
+        self.assertLessEqual(count_words(out), 30)
+        self.assertGreater(state.consumed_groups, 1)
+        messages = [msg("system", "s s", "sys")]
+        for i in range(2):
+            messages += [msg("user", f"q{i} a a a a", f"u{i}"), msg("assistant", "r b", f"a{i}")]
+        messages += [msg("user", "q2 " + "a " * 40, "u2"), msg("assistant", "ok", "a2")]
+        prefix, groups = split_prefix(messages)
+        with self.assertRaises(CannotFit) as caught:
+            run_summary(prefix, groups, SummaryState(), FakeSummarizer(), budget = 30, threshold = 0.1, recent = 1)
+        self.assertEqual(caught.exception.detail["reason"], "newest_group_over_budget")
+        self.assertEqual(caught.exception.detail["group_index"], 2)
+
+    def test_summary_does_not_mutate_inputs(self):
+        prefix, groups = uniq_transcript(6)
+        before = copy.deepcopy((prefix, groups))
+        run_summary(prefix, groups, SummaryState(), FakeSummarizer())
+        self.assertEqual((prefix, groups), before)
+
+    def test_summary_request_renders_tool_calls_and_results(self):
+        chunk = [
+            msg("user", "hi", "u"),
+            msg(
+                "assistant",
+                "",
+                "c",
+                tool_calls = [{"id": "t1", "function": {"name": "f", "arguments": "{\"x\": 1}"}}],
+            ),
+            msg("tool", "out", "r", tool_call_id = "t1", name = "f"),
+            msg("assistant", "done", "a"),
+        ]
+        request = summary_request("PROMPT", "", chunk)
+        self.assertEqual(request[0], {"role": "system", "content": "PROMPT"})
+        self.assertEqual(request[1]["role"], "user")
+        body = request[1]["content"]
+        self.assertIn("<previous_summary>\n\n</previous_summary>", body)
+        self.assertIn(
+            "<new_turns>\nuser: hi\ntool_call f({\"x\": 1})\ntool_result f: out\nassistant: done\n</new_turns>",
+            body,
+        )
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ real tokenizer is used in the run and a fake one in tests.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 Counter = Callable[[list[dict]], int]
@@ -231,3 +232,146 @@ def mask_fit(
         state.masked_ids.add(candidates.pop(0))
         masked = _apply_masks(groups, state.masked_ids)
     return trim_fit(prefix, masked, state.trim, budget = budget, count = count, k_mode = k_mode)
+
+
+Summarize = Callable[[list[dict], int], tuple[str, dict]]
+"""(request messages, max_tokens) -> (summary text, call record)."""
+
+SUMMARY_HEADER = "Summary of earlier conversation:\n"
+
+
+@dataclass
+class SummaryState:
+    """Rolling summary text; ``consumed_groups`` groups are summarized and never return."""
+
+    text: str = ""
+    consumed_groups: int = 0
+    calls: list[dict] = field(default_factory = list)
+
+
+def _render_message(message: dict) -> list[str]:
+    role = message.get("role")
+    content = message.get("content") or ""
+    if role == "tool":
+        name = message.get("name") or message.get("tool_call_id") or ""
+        return [f"tool_result {name}: {content}"]
+    lines: list[str] = []
+    calls = message.get("tool_calls") or []
+    if content or not calls:
+        lines.append(f"{role}: {content}")
+    for call in calls:
+        function = call.get("function") or {}
+        name = function.get("name") or call.get("name") or ""
+        arguments = function.get("arguments", call.get("arguments", ""))
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments, sort_keys = True)
+        lines.append(f"tool_call {name}({arguments})")
+    return lines
+
+
+def summary_request(prompt_template: str, previous: str, chunk: list[dict]) -> list[dict]:
+    """System message with the fixed prompt, then one user message with summary and turns."""
+    turns = "\n".join(line for message in chunk for line in _render_message(message))
+    body = (
+        f"<previous_summary>\n{previous}\n</previous_summary>\n"
+        f"<new_turns>\n{turns}\n</new_turns>"
+    )
+    return [
+        {"role": "system", "content": prompt_template},
+        {"role": "user", "content": body},
+    ]
+
+
+def _summary_block(text: str) -> list[dict]:
+    return [{"role": "system", "content": SUMMARY_HEADER + text}] if text else []
+
+
+def summary_fit(
+    prefix: list[dict],
+    groups: list[Group],
+    state: SummaryState,
+    *,
+    budget: int,
+    count: Counter,
+    count_text: TextCounter,
+    summarize: Summarize,
+    prompt_template: str,
+    allocation: int,
+    threshold: float,
+    recent: int,
+) -> list[dict]:
+    """Bounded rolling summary of evicted turns plus the newest complete groups.
+
+    ``state.consumed_groups`` is the number of oldest groups already summarized; they
+    never reappear verbatim. If prefix + summary block + live groups is over
+    ``threshold * budget``, every live group except the newest ``recent`` is summarized in
+    chronological chunks of complete groups, each chunk's request (previous summary +
+    chunk + instructions) counting at most ``budget``. A group whose request alone does
+    not fit raises CannotFit (``group_too_large_for_summary``); a summary over
+    ``allocation`` raises ``summary_over_allocation``. If the result is still over
+    ``budget``, the oldest retained groups are summarized too, down to the newest group;
+    if that group alone does not fit, CannotFit (``newest_group_over_budget``).
+
+    Inputs are never mutated. ``state`` is updated as each chunk is consumed, so a
+    CannotFit raised later leaves the earlier consumed chunks recorded.
+    """
+
+    def build() -> list[dict]:
+        return list(prefix) + _summary_block(state.text) + _flatten(groups[state.consumed_groups :])
+
+    def consume(target: int) -> None:
+        while state.consumed_groups < target:
+            chunk: list[Group] = []
+            for group in groups[state.consumed_groups : target]:
+                request = summary_request(
+                    prompt_template, state.text, _flatten(chunk + [group])
+                )
+                tokens = count(request)
+                if tokens <= budget:
+                    chunk.append(group)
+                    continue
+                if not chunk:
+                    raise CannotFit(
+                        "group does not fit a summary request",
+                        {
+                            "reason": "group_too_large_for_summary",
+                            "group_index": group.index,
+                            "tokens": tokens,
+                            "budget": budget,
+                        },
+                    )
+                break
+            request = summary_request(prompt_template, state.text, _flatten(chunk))
+            text, record = summarize(request, allocation)
+            state.text = text
+            state.calls.append(record)
+            state.consumed_groups += len(chunk)
+            used = count_text(text)
+            if used > allocation:
+                raise CannotFit(
+                    "summary is over its token allocation",
+                    {"reason": "summary_over_allocation", "tokens": used, "allocation": allocation},
+                )
+
+    messages = build()
+    if count(messages) <= threshold * budget:
+        return messages
+    live = len(groups) - state.consumed_groups
+    consume(len(groups) - min(recent, live))
+    while True:
+        messages = build()
+        tokens = count(messages)
+        if tokens <= budget:
+            return messages
+        retained = groups[state.consumed_groups :]
+        if len(retained) <= 1:
+            raise CannotFit(
+                "newest group does not fit the budget",
+                {
+                    "reason": "newest_group_over_budget",
+                    "group_index": retained[0].index if retained else None,
+                    "tokens": tokens,
+                    "budget": budget,
+                },
+            )
+        consume(state.consumed_groups + 1)
