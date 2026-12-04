@@ -24,10 +24,13 @@ from experiments.auto_compaction.runner import (
     full_margin,
     full_reuse_key,
     plan_full_runs,
+    ArtifactStore,
+    config_hash,
     prepare_case,
     replay_tuning,
     studio_prompt_budget,
     validate_config,
+    write_manifest,
 )
 from experiments.auto_compaction.studio_adapter import StreamResult
 
@@ -603,6 +606,190 @@ class FullContextTests(unittest.TestCase):
                 plan[(case.case_id, "constrained_b")],
                 {"case_id": case.case_id, "context": "constrained_b", "run": False, "reused_from": "constrained_a"},
             )
+
+
+def _store_config(root: Path, durable: Path | None = None):
+    raw = sample_config()
+    raw["runtime_root"] = str(root / "run")
+    raw["durable_root"] = str(durable) if durable else None
+    return validate_config(raw)
+
+
+def _record(**extra) -> dict:
+    record = {
+        "purpose": "final", "round": None, "request": {"messages": [{"role": "user", "content": "hi"}]},
+        "output": "ok", "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+        "context_truncation": None, "error": None, "elapsed_s": 0.5,
+    }
+    record.update(extra)
+    return record
+
+
+class ArtifactStoreTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = _store_config(self.root)
+        self.store = ArtifactStore(self.config.experiment_dir, None, experiment_id = "exp")
+        self.hashes = {"case_hash": "c1", "config_hash": "g1"}
+
+    def _done(self, store = None, **kw):
+        store = store or self.store
+        return store.is_completed("case-a", "constrained_a", "trim", **{**self.hashes, **kw})
+
+    def test_completed_case_is_skipped_on_resume(self):
+        self._finish()
+        self.assertTrue(self._done())
+        again = ArtifactStore(self.config.experiment_dir, None, experiment_id = "exp")
+        self.assertTrue(self._done(again))
+
+    def test_result_without_completion_manifest_is_not_completed(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        (attempt.dir / "result.json").write_text("{}")
+        self.assertFalse(self._done())
+
+    def _finish(self, store = None):
+        store = store or self.store
+        attempt = store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        attempt.save_state({"k": 1})
+        attempt.complete({"answer": "x"})
+        return attempt
+
+    def test_tampered_file_fails_checksum_and_reruns(self):
+        attempt = self._finish()
+        self.assertTrue(self._done())
+        with open(attempt.dir / "calls.jsonl", "a") as handle:
+            handle.write("{}\n")
+        self.assertFalse(self._done())
+        self.assertEqual(self.store.begin("case-a", "constrained_a", "trim", **self.hashes).number, 2)
+
+    def test_changed_case_or_config_hash_reruns(self):
+        self._finish()
+        self.assertFalse(self._done(case_hash = "other"))
+        self.assertFalse(self._done(config_hash = "other"))
+
+    def test_new_attempt_after_interruption_and_cost_includes_failed_attempt(self):
+        first = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        first.log_call(_record())
+        first.log_call(_record(usage = None, elapsed_s = 1.0))
+        second = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        self.assertEqual((first.number, second.number), (1, 2))
+        self.assertNotEqual(first.thread_id, second.thread_id)
+        self.assertRegex(second.thread_id, r"^ace-case-a-constrained_a-a2-[0-9a-f]{8}$")
+        marker = json.loads((first.dir / "interrupted.json").read_text())
+        self.assertEqual(marker["attempt"], 1)
+        self.assertTrue((first.dir / "calls.jsonl").exists())
+        second.log_call(_record())
+        cost = self.store.cell_cost("case-a", "constrained_a", "trim")
+        self.assertEqual(cost["prompt_tokens"], 20)
+        self.assertEqual(cost["completion_tokens"], 6)
+        self.assertEqual(cost["calls"], 3)
+        self.assertEqual(cost["calls_with_unknown_usage"], 1)
+        self.assertAlmostEqual(cost["elapsed_s"], 2.0)
+        second.complete({"answer": "x"})
+        done = json.loads((second.dir / "result.json").read_text())
+        self.assertEqual(done["cost"]["calls"], 3)
+        self.assertFalse((second.dir / "interrupted.json").exists())
+
+    def test_calls_log_is_append_only_and_has_no_credentials(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        request = {"headers": {"Authorization": "Bearer sk-secret"}, "messages": [], "api_key": "k1",
+                   "nested": [{"HF_TOKEN": "tok-secret", "password": "p"}]}
+        attempt.log_call(_record(request = request, purpose = "count"))
+        first_line = (attempt.dir / "calls.jsonl").read_text()
+        attempt.log_call(_record())
+        text = (attempt.dir / "calls.jsonl").read_text()
+        self.assertTrue(text.startswith(first_line))
+        lines = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual([l["call_id"] for l in lines], ["c0001", "c0002"])
+        self.assertNotIn("request", lines[0])
+        self.assertEqual(lines[0]["case"], "case-a")
+        self.assertEqual(lines[0]["attempt"], 1)
+        self.assertEqual(lines[0]["policy"], "trim")
+        self.assertEqual(lines[0]["context"], "constrained_a")
+        self.assertEqual(lines[0]["experiment"], "exp")
+        saved = (attempt.dir / lines[0]["request_path"]).read_text()
+        self.assertEqual(lines[0]["request_path"], "requests/c0001.json")
+        for secret in ("sk-secret", "k1", "tok-secret", '"p"'):
+            self.assertNotIn(secret, text + saved)
+        self.assertIn("[redacted]", saved)
+        import hashlib
+
+        self.assertEqual(lines[0]["request_sha256"], hashlib.sha256(saved.encode()).hexdigest())
+
+    def test_unknown_usage_is_recorded_as_unknown_not_zero(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record(usage = None))
+        attempt.log_call(_record(usage = "unknown"))
+        rows = [json.loads(l) for l in (attempt.dir / "calls.jsonl").read_text().splitlines()]
+        for row in rows:
+            self.assertEqual(row["usage"], "unknown")
+            self.assertTrue(row["usage_unknown_reason"])
+
+    def test_durable_copy_verified_before_completion(self):
+        durable = self.root / "drive"
+        store = ArtifactStore(self.config.experiment_dir, durable, experiment_id = "exp")
+        attempt = self._finish(store)
+        rel = attempt.dir.relative_to(self.config.experiment_dir)
+        copy = durable / "exp" / rel
+        self.assertTrue((copy / "complete.json").exists())
+        self.assertTrue((copy / "requests" / "c0001.json").exists())
+        self.assertEqual((copy / "complete.json").read_text(), (attempt.dir / "complete.json").read_text())
+        # A corrupted copy must raise and leave no complete.json anywhere.
+        real = runner._copy_attempt
+
+        def corrupt(src, dst):
+            real(src, dst)
+            (dst / "calls.jsonl").write_text("garbage")
+
+        second = store.begin("case-b", "constrained_a", "trim", case_hash = "c2", config_hash = "g1")
+        second.log_call(_record())
+        runner._copy_attempt = corrupt
+        try:
+            with self.assertRaises(RuntimeError):
+                second.complete({"answer": "y"})
+        finally:
+            runner._copy_attempt = real
+        self.assertFalse((second.dir / "complete.json").exists())
+        self.assertFalse((durable / "exp" / second.dir.relative_to(self.config.experiment_dir) / "complete.json").exists())
+        self.assertFalse(store.is_completed("case-b", "constrained_a", "trim", case_hash = "c2", config_hash = "g1"))
+
+    def test_manifest_records_llama_cpp_tag_from_preflight(self):
+        pre = self.root / "pre"
+        pre.mkdir()
+        (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b123"}}))
+        (pre / "b.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b123"}}))
+        path = write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        data = json.loads(path.read_text())
+        self.assertEqual(path, self.config.experiment_dir / "manifest.json")
+        self.assertEqual(data["llama_cpp_installed_tag"], "b123")
+        self.assertEqual(data["commit"], "abc")
+        self.assertEqual(data["seed"], self.config.runtime.seed)
+        self.assertEqual(data["cases"], {"c": "h"})
+        self.assertEqual(data["config_hash"], config_hash(self.config))
+        self.assertEqual(data["model"]["repo"], self.config.model.repo)
+        self.assertEqual(data["full_margin_rule"], "max(256, ceil(0.05 * longest)) then round up to 1024")
+        (pre / "b.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b999"}}))
+        with self.assertRaises(ValueError):
+            write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {})
+        (pre / "b.json").write_text(json.dumps({"status": {}}))
+        with self.assertRaises(ValueError):
+            write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {})
+        empty = self.root / "empty"
+        empty.mkdir()
+        with self.assertRaises(ValueError):
+            write_manifest(self.config, commit = "abc", preflight_dir = empty, cases = {})
+
+    def test_originals_are_saved_outside_studio_home(self):
+        from experiments.auto_compaction.policies import CappedText
+
+        path = self.store.save_originals("case-a", {"t1": CappedText("full", True, 9, 4, 5)})
+        self.assertEqual(path, self.config.experiment_dir / "originals" / "case-a.json")
+        self.assertEqual(json.loads(path.read_text())["t1"]["original_tokens"], 9)
+
 
 if __name__ == "__main__":
     unittest.main()

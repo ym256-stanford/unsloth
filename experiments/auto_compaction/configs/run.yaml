@@ -1,7 +1,7 @@
 # Auto-compaction evaluation run config. Validated by runner.validate_config; unknown keys fail.
 # Budgets follow Studio's own formula: prompt_budget = context - min(max_output, context // 4).
 
-experiment_id: day1-gate
+experiment_id: day2-smoke
 runtime_root: /content/auto-compaction-eval
 # Set to an authorized durable location (normally mounted Drive) before any scored run.
 durable_root: null
