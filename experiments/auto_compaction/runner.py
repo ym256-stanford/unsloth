@@ -2,16 +2,22 @@
 
 Offline: imports nothing from Studio, torch or YAML at module load. Day 1 implements
 ``validate-config`` and ``preflight``; the later commands exist so the notebook's cell
-order is fixed now, and they refuse to run until their day lands.
+order is fixed now, and they refuse to run until their day lands. Day 2 adds per-case
+artifact saving (``CaseStore``) and the check that the durable destination is real.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
+import os
 import re
+import secrets
+import shutil
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Sequence
@@ -396,6 +402,395 @@ def load_config(path: str | Path) -> Config:
             raise ConfigError("PyYAML is needed to read a .yaml config; use .json here") from exc
         raw = yaml.safe_load(text)
     return validate_config(raw)
+
+
+# --- Artifacts: append-only logs, atomic results, durable per-case saves ----------------
+
+TERMINAL_STATUSES = ("completed", "failed", "cannot_fit", "invalid_protocol")
+CASE_CONTEXTS = (*CONSTRAINED, "full")
+_KEY_FIELDS = ("suite", "split", "case_id", "policy", "context")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_ATTEMPT_DIR = re.compile(r"^attempt-([1-9][0-9]*)$")
+
+
+class ArtifactError(RuntimeError):
+    """A save that would lose, duplicate or mislabel a case's record."""
+
+
+def _json_text(obj: Any, *, indent: Optional[int] = None) -> str:
+    # allow_nan=False: NaN and Infinity are not JSON, and a later reader would choke on them.
+    return json.dumps(obj, sort_keys = True, ensure_ascii = False, allow_nan = False, indent = indent)
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # some filesystems (FUSE mounts such as Drive) refuse a directory fsync
+    finally:
+        os.close(fd)
+
+
+def _temp_beside(path: Path) -> Path:
+    return path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
+
+
+def append_jsonl(path: str | Path, record: Any) -> None:
+    """Append one record as one line and fsync it. Earlier lines are never rewritten, and a
+    record that cannot be serialized writes nothing."""
+    line = _json_text(record) + "\n"
+    with open(path, "a", encoding = "utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def write_json_atomic(path: str | Path, obj: Any) -> None:
+    """Replace ``path`` with ``obj`` in one step: readers see the old file or the new one, never
+    half of either, and a failed serialization leaves the old file in place."""
+    path = Path(path)
+    text = _json_text(obj, indent = 2) + "\n"
+    tmp = _temp_beside(path)
+    try:
+        with open(tmp, "x", encoding = "utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok = True)
+        raise
+    _fsync_dir(path.parent)
+
+
+def sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sha256_json(obj: Any) -> str:
+    """Digest of a JSON value that ignores key order: how data and config hashes are made."""
+    text = json.dumps(obj, sort_keys = True, ensure_ascii = False, allow_nan = False, separators = (",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _publish_file(src: Path, dst: Path) -> str:
+    """Copy one file to durable storage and verify it before it takes its name. A file already
+    there must be identical: saved case files are immutable."""
+    digest = sha256_file(src)
+    if dst.exists() or dst.is_symlink():
+        if dst.is_symlink() or not dst.is_file() or sha256_file(dst) != digest:
+            raise ArtifactError(f"{dst} already exists with other content; saved case files are immutable")
+        return digest
+    dst.parent.mkdir(parents = True, exist_ok = True)
+    tmp = _temp_beside(dst)
+    try:
+        with open(src, "rb") as source, open(tmp, "xb") as target:
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+        if sha256_file(tmp) != digest:
+            raise ArtifactError(f"the copy of {src} to {dst} did not verify")
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok = True)
+        raise
+    _fsync_dir(dst.parent)
+    return digest
+
+
+def _publish_tree(src: Path, dst: Path) -> dict[str, str]:
+    """Copy every file under ``src`` to ``dst`` and return {relative path: sha256}. Symlinks
+    are refused before anything is copied, so a link can never carry a credential out."""
+    files = []
+    for dirpath, dirnames, filenames in os.walk(src):
+        for name in (*dirnames, *filenames):
+            if (Path(dirpath) / name).is_symlink():
+                raise ArtifactError(f"{Path(dirpath) / name} is a symlink; case files are copied, never followed")
+        files += [Path(dirpath) / name for name in filenames]
+    return {path.relative_to(src).as_posix(): _publish_file(path, dst / path.relative_to(src)) for path in sorted(files)}
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding = "utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ArtifactError(f"cannot read {path}: {exc}") from exc
+
+
+@dataclass(frozen = True)
+class CaseKey:
+    """One case under one policy at one context size: the unit that completes, resumes and
+    retries. Its fields are path parts, so they must be plain slugs."""
+
+    suite: str
+    split: str
+    case_id: str
+    policy: str
+    context: str
+
+    def __post_init__(self):
+        for name in ("suite", "split", "case_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not _SLUG.match(value):
+                raise ArtifactError(f"case {name} must be a simple slug, got {value!r}")
+        if self.policy not in POLICIES:
+            raise ArtifactError(f"case policy must be one of {POLICIES}, got {self.policy!r}")
+        if self.context not in CASE_CONTEXTS:
+            raise ArtifactError(f"case context must be one of {CASE_CONTEXTS}, got {self.context!r}")
+
+    @property
+    def relpath(self) -> PurePosixPath:
+        return PurePosixPath(self.suite, self.split, self.case_id, self.policy, self.context)
+
+    def fields(self) -> dict[str, str]:
+        return {name: getattr(self, name) for name in _KEY_FIELDS}
+
+
+def _attempt_dirs(case_dir: Path) -> list[tuple[int, Path]]:
+    if not case_dir.is_dir():
+        return []
+    found = []
+    for entry in case_dir.iterdir():
+        match = _ATTEMPT_DIR.match(entry.name)
+        if match and entry.is_dir() and not entry.is_symlink():
+            found.append((int(match.group(1)), entry))
+    return sorted(found)
+
+
+class CaseStore:
+    """Per-case saves. Work is written under ``local_root`` (on /content); a case counts as done
+    only once every file of its attempt is copied to ``durable_root`` (Drive) and verified, and
+    a ``complete.json`` listing their checksums is written there last. Resume trusts durable
+    storage alone, so losing /content loses at most the cases still running."""
+
+    def __init__(
+        self,
+        local_root: str | Path,
+        durable_root: str | Path,
+        *,
+        data_hash: str,
+        config_hash: str,
+        exclude: Sequence[str | Path] = (),
+    ):
+        self.local_root = Path(local_root)
+        self.durable_root = Path(durable_root)
+        if _inside(self.local_root, self.durable_root) or _inside(self.durable_root, self.local_root):
+            raise ArtifactError("the local and durable case roots must not overlap")
+        for path in map(Path, exclude):
+            for root in (self.local_root, self.durable_root):
+                if _inside(path, root) or _inside(root, path):
+                    raise ArtifactError(f"{path} must stay out of case storage (the Studio home holds credentials)")
+        for name, value in (("data_hash", data_hash), ("config_hash", config_hash)):
+            if not isinstance(value, str) or not _SHA256.match(value):
+                raise ArtifactError(f"{name} must be a sha256 hex digest, got {value!r}")
+        self.data_hash = data_hash
+        self.config_hash = config_hash
+
+    @classmethod
+    def from_config(cls, config: "Config", *, data_hash: str, config_hash: str) -> "CaseStore":
+        if config.durable_root is None:
+            raise ConfigError("durable_root is not set; per-case saves need an authorized durable destination")
+        return cls(
+            config.experiment_dir / "cases",
+            config.durable_root / config.experiment_id / "cases",
+            data_hash = data_hash,
+            config_hash = config_hash,
+            exclude = [config.studio.home],
+        )
+
+    def require_mounted(self) -> None:
+        # check_durable_root makes the experiment folder. If it is gone, the mount is too, and a
+        # mkdir would put "saved" files on /content.
+        if not self.durable_root.parent.is_dir():
+            raise ArtifactError(f"{self.durable_root.parent} is missing; is Drive mounted?")
+
+    def completed(self, key: CaseKey) -> Optional[dict]:
+        """The verified completion record for ``key``, or None if it has none. A record whose
+        files changed, or that was made with other data or config, is an error, not a skip. One
+        whose files never all arrived is a save that did not land: not complete, so it reruns."""
+        self.require_mounted()
+        found = []
+        for number, directory in _attempt_dirs(self.durable_root / key.relpath):
+            if (directory / "complete.json").exists():
+                manifest = self._verified(key, number, directory)
+                if manifest is not None:
+                    found.append(manifest)
+        if len(found) > 1:
+            raise ArtifactError(f"{key.relpath} has {len(found)} completed attempts; a case completes once")
+        return found[0] if found else None
+
+    def _verified(self, key: CaseKey, number: int, directory: Path) -> Optional[dict]:
+        manifest = _read_json(directory / "complete.json")
+        where = f"{key.relpath}/attempt-{number}"
+        if not isinstance(manifest, dict) or manifest.get("key") != key.fields() or manifest.get("attempt") != number:
+            raise ArtifactError(f"{where}: complete.json names another case or attempt")
+        if (manifest.get("data_hash"), manifest.get("config_hash")) != (self.data_hash, self.config_hash):
+            raise ArtifactError(
+                f"{where} was made with other data or config; use a new experiment_id rather than mix results"
+            )
+        files = manifest.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ArtifactError(f"{where}: complete.json lists no files")
+        missing = []
+        for name, digest in files.items():
+            rel = PurePosixPath(name)
+            path = directory / rel
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ArtifactError(f"{where}: complete.json lists a path outside its attempt ({name})")
+            if not path.exists() and not path.is_symlink():
+                missing.append(name)  # Drive uploads in the background; a dead VM can leave gaps
+            elif path.is_symlink() or not path.is_file() or sha256_file(path) != digest:
+                raise ArtifactError(f"{where}/{name} changed since it was saved")
+        return None if missing else manifest
+
+    def begin(self, key: CaseKey) -> "CaseAttempt":
+        """Start a fresh attempt. Earlier local attempts that never completed are marked
+        interrupted and kept on durable storage, so their cost still counts."""
+        if self.completed(key) is not None:
+            raise ArtifactError(f"{key.relpath} is already complete; resume must skip it, not score it twice")
+        local_case = self.local_root / key.relpath
+        durable_case = self.durable_root / key.relpath
+        numbers = [n for n, _ in _attempt_dirs(local_case)] + [n for n, _ in _attempt_dirs(durable_case)]
+        for number, directory in _attempt_dirs(local_case):
+            info_path = directory / "attempt.json"
+            if info_path.is_file():
+                info = _read_json(info_path)
+                if info.get("status") == "running":
+                    write_json_atomic(info_path, {**info, "status": "interrupted"})
+            _publish_tree(directory, durable_case / directory.name)
+        number = max(numbers, default = 0) + 1
+        local_dir = local_case / f"attempt-{number}"
+        local_dir.mkdir(parents = True)
+        write_json_atomic(
+            local_dir / "attempt.json",
+            {
+                **key.fields(),
+                "attempt": number,
+                "status": "running",
+                "started_at": time.time(),
+                "data_hash": self.data_hash,
+                "config_hash": self.config_hash,
+            },
+        )
+        return CaseAttempt(self, key, number, local_dir)
+
+
+class CaseAttempt:
+    """One try at a case: append-only calls and events, atomically replaced state and result,
+    and ``finish``, after which the case is complete and its files are final."""
+
+    def __init__(self, store: CaseStore, key: CaseKey, number: int, local_dir: Path):
+        self.store = store
+        self.key = key
+        self.number = number
+        self.local_dir = local_dir
+        self.durable_dir = store.durable_root / key.relpath / local_dir.name
+        self._finished = False
+
+    def _require_open(self) -> None:
+        if self._finished:
+            raise ArtifactError(f"{self.key.relpath}/attempt-{self.number} is finished; its files are final")
+
+    def _stamped(self, record: Any) -> dict:
+        if not isinstance(record, dict):
+            raise ArtifactError("a call or event record must be a JSON object")
+        stamp = {**self.key.fields(), "attempt": self.number}
+        clash = sorted(k for k in stamp if k in record and record[k] != stamp[k])
+        if clash:
+            raise ArtifactError(f"record names another case or attempt ({', '.join(clash)})")
+        return {**record, **stamp}
+
+    def log_call(self, record: dict) -> None:
+        self._require_open()
+        append_jsonl(self.local_dir / "calls.jsonl", self._stamped(record))
+
+    def log_event(self, record: dict) -> None:
+        self._require_open()
+        append_jsonl(self.local_dir / "events.jsonl", self._stamped(record))
+
+    def write_state(self, state: Any) -> None:
+        self._require_open()
+        write_json_atomic(self.local_dir / "state.json", state)
+
+    def write_result(self, result: dict) -> None:
+        self._require_open()
+        write_json_atomic(self.local_dir / "result.json", result)
+
+    def finish(self, status: str) -> dict:
+        """Save the attempt durably and write its completion record last. Only when this returns
+        is the case complete; if it raises, the case is not, and resume will retry it."""
+        self._require_open()
+        if status not in TERMINAL_STATUSES:
+            raise ArtifactError(f"finish needs a terminal status {TERMINAL_STATUSES}, got {status!r}")
+        result_path = self.local_dir / "result.json"
+        if not result_path.is_file():
+            raise ArtifactError("write the result before finishing")
+        result = _read_json(result_path)
+        if not isinstance(result, dict) or result.get("status") != status:
+            raise ArtifactError(f"result.json says {result.get('status') if isinstance(result, dict) else result!r}, not {status!r}")
+        self.store.require_mounted()
+        info_path = self.local_dir / "attempt.json"
+        write_json_atomic(info_path, {**_read_json(info_path), "status": status, "finished_at": time.time()})
+        files = _publish_tree(self.local_dir, self.durable_dir)
+        manifest = {
+            "key": self.key.fields(),
+            "attempt": self.number,
+            "status": status,
+            "data_hash": self.store.data_hash,
+            "config_hash": self.store.config_hash,
+            "files": files,
+            "completed_at": time.time(),
+        }
+        write_json_atomic(self.durable_dir / "complete.json", manifest)
+        self._finished = True
+        return manifest
+
+
+def _existing_ancestor(path: Path) -> Path:
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
+def check_durable_root(config: Config, *, device = None) -> Path:
+    """Prove ``durable_root`` is a mounted, writable disk other than the runtime's and return
+    this experiment's folder on it. Creates at most durable_root's last folder and the
+    experiment folder, so an unmounted Drive fails here instead of becoming a folder on /content."""
+    if config.durable_root is None:
+        raise ConfigError("durable_root is not set; scored runs need an authorized durable destination")
+    device = device or (lambda path: os.stat(path).st_dev)
+    root = config.durable_root
+    if not root.parent.is_dir():
+        raise ConfigError(f"{root.parent} does not exist; is Drive mounted?")
+    if device(root.parent) == device(_existing_ancestor(config.runtime_root)):
+        raise ConfigError(
+            f"{root} is on the same disk as {config.runtime_root}, which is not durable; is Drive mounted?"
+        )
+    root.mkdir(exist_ok = True)
+    target = root / config.experiment_id
+    target.mkdir(exist_ok = True)
+    probe = target / f".write-probe-{os.getpid()}-{secrets.token_hex(4)}"
+    payload = secrets.token_hex(16)
+    try:
+        with open(probe, "x", encoding = "utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if probe.read_text(encoding = "utf-8") != payload:
+            raise ConfigError(f"{target} did not read back what was written")
+    except OSError as exc:
+        raise ConfigError(f"cannot write to {target}: {exc}") from exc
+    finally:
+        probe.unlink(missing_ok = True)
+    return target
 
 
 # --- CLI --------------------------------------------------------------------------------

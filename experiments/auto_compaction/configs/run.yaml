@@ -3,8 +3,11 @@
 
 experiment_id: day1-gate
 runtime_root: /content/auto-compaction-eval
-# Set to an authorized durable location (normally mounted Drive) before any scored run.
-durable_root: null
+# Google Drive, authorized by the user on 2026-12-04. Case records land in
+# <durable_root>/<experiment_id>/cases/, each verified by checksum with complete.json written last.
+# The notebook mounts Drive and runner.check_durable_root refuses /content's own disk.
+# The Studio home (credentials) never goes here.
+durable_root: /content/drive/MyDrive/auto-compaction-eval
 
 model:
   repo: unsloth/Qwen3.8-27B-GGUF

@@ -14,7 +14,7 @@ which posts to llama-server itself. Both write one JSONL with a shared `sequence
 
 | Path | What it does | Status |
 | --- | --- | --- |
-| `runner.py` | Config validation and the CLI | Day 1: `validate-config` and `preflight` work; later commands refuse until their day |
+| `runner.py` | Config validation, the CLI and per-case saves | Day 1: `validate-config` and `preflight`. Day 2: `CaseStore` and `check_durable_root`; later commands refuse until their day |
 | `studio_adapter.py` | Auth, load/status checks, threads, streamed completions, saved fit metadata | Day 1 |
 | `studio_server.py` | Isolated loopback Studio launch and the prompt-capture hooks | Day 1 |
 | `configs/run.yaml` | Budgets, model, runtime pins, tuning candidates | Day 1 |
@@ -54,6 +54,12 @@ Model work happens only in Colab: open `notebooks/colab.ipynb` and run it top to
 - A failed preflight stops the notebook, and the live tests refuse to run on one. Negative
   controls count only if the control thread really checkpointed and searched its archive.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
+- Durable results go to the authorized Drive folder (`durable_root`) only. A case is complete only
+  once its attempt's files are copied there, checksums verified, and a `complete.json` written
+  last. Resume trusts that record alone. A changed file or another data/config hash is an
+  error, not a skip. A save whose files never all reached Drive reruns. An interrupted attempt
+  is kept, its cost counted, and the case restarts as a fresh attempt. Saved files are
+  immutable. Symlinks are refused.
 - Studio's home, database, archive and credentials live under the experiment directory. Never
   under `~/.unsloth/studio`.
 - Weights, data, run artifacts, credentials and notebook outputs stay out of Git (`.gitignore`).
