@@ -9,8 +9,8 @@ durable_root: null
 model:
   repo: unsloth/Qwen3.8-27B-GGUF
   gguf_variant: UD-Q4_K_XL
-  # Pin the exact Hugging Face revision once availability and files are verified in Colab.
-  revision: null
+  # Verified in Colab on Day 1 (files, fit, full GPU offload at 2,048 and 4,096).
+  revision: 4af51b3542f775b0a8e4b310bfb3f17e01c306c9
 
 contexts:
   constrained_a:
