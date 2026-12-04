@@ -1657,6 +1657,35 @@ class DurableRootCheckTests(unittest.TestCase):
 
 
 
+class UnmountedDriveTests(unittest.TestCase):
+    """check_durable_root creates durable_root, so a missing one means Drive is not mounted.
+    No durable write may recreate it on /content's own disk."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        raw = sample_config()
+        raw["runtime_root"] = str(Path(tmp.name) / "run")
+        raw["durable_root"] = str(Path(tmp.name) / "drive" / "auto-compaction-eval")
+        self.config = validate_config(raw)
+
+    def test_a_smoke_record_does_not_recreate_an_unmounted_drive(self):
+        run = runner.SmokeRun(self.config, client = None, capture_log = None)
+        with self.assertRaisesRegex(RuntimeError, "mounted"):
+            run._write("cells/x.json", {"ok": True})
+        self.assertFalse(self.config.durable_root.exists())
+
+    def test_the_manifest_does_not_recreate_an_unmounted_drive(self):
+        pre = self.config.experiment_dir / "preflight"
+        pre.mkdir(parents = True)
+        (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b1"}}))
+        _clean_environment(self.config)
+        with self.assertRaisesRegex(RuntimeError, "mounted"):
+            write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        self.assertFalse(self.config.durable_root.exists())
+        self.assertFalse((self.config.experiment_dir / "manifest.json").exists())
+
+
 def _clean_environment(config) -> None:
     """The environment record a clean preflight leaves (studio_adapter._write_environment)."""
     config.experiment_dir.mkdir(parents = True, exist_ok = True)

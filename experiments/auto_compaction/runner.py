@@ -1049,6 +1049,13 @@ def _attempt_files(directory: Path) -> list[str]:
     )
 
 
+def _require_mounted(durable_root: Optional[Path]) -> None:
+    """check_durable_root creates durable_root. If it is gone, so is the Drive mount, and a
+    durable write would recreate it on /content's own disk. Call before every durable write."""
+    if durable_root is not None and not Path(durable_root).is_dir():
+        raise RuntimeError(f"{durable_root} is missing; is Drive mounted? (check_durable_root creates it)")
+
+
 def _copy_attempt(src: Path, dst: Path) -> None:
     # copytree follows symlinks, so a link could carry a credential file out; refuse them first.
     for path in src.rglob("*"):
@@ -1176,10 +1183,7 @@ class ArtifactStore:
         return self.durable_root / self.experiment_id / local.relative_to(self.experiment_dir)
 
     def require_mounted(self) -> None:
-        """check_durable_root creates durable_root. If it is gone, so is the Drive mount, and a
-        copy would create the folders on /content and look saved."""
-        if self.durable_root is not None and not self.durable_root.is_dir():
-            raise RuntimeError(f"{self.durable_root} is missing; is Drive mounted? (check_durable_root creates it)")
+        _require_mounted(self.durable_root)
 
     def begin(
         self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str, suite: str = ""
@@ -1303,6 +1307,7 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
         "config_hash": config_hash(config),
         "full_margin_rule": FULL_MARGIN_RULE,
     }
+    _require_mounted(config.durable_root)
     path = config.experiment_dir / "manifest.json"
     sides = [path]
     if config.durable_root is not None:
@@ -1573,6 +1578,7 @@ class SmokeRun:
     # bookkeeping
 
     def _write(self, relative: str, obj: Any) -> Path:
+        _require_mounted(self.config.durable_root)
         text = json.dumps(obj, sort_keys = True, indent = 1, default = str, ensure_ascii = False)
         path = self.smoke_dir / relative
         _write_atomic(path, text)
