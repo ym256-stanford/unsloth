@@ -187,6 +187,13 @@ class GpuPinTests(unittest.TestCase):
         odd = parse_nvidia_smi("NVIDIA A100 MIG, 9.0, 1 MiB, 1\n")
         self.assertTrue(gpu_pin_problems(odd, name = "A100", compute_capability = "8.0"))
 
+    def test_name_matches_a_whole_model_not_a_prefix(self):
+        # "L4" must not accept an L40S: same compute capability 8.9, different GPU.
+        l40s = parse_nvidia_smi("NVIDIA L40S, 8.9, 46068 MiB, 580.82.07\n")
+        self.assertTrue(gpu_pin_problems(l40s, name = "L4", compute_capability = "8.9"))
+        self.assertEqual(gpu_pin_problems(parse_nvidia_smi(NVIDIA_SMI_L4), name = "L4", compute_capability = "8.9"), [])
+        self.assertEqual(gpu_pin_problems(parse_nvidia_smi(NVIDIA_SMI_A100), name = "A100", compute_capability = "8.0"), [])
+
     def test_needs_exactly_one_gpu(self):
         self.assertTrue(gpu_pin_problems([], name = "A100", compute_capability = "8.0"))
         two = parse_nvidia_smi(NVIDIA_SMI_A100 * 2)

@@ -54,7 +54,10 @@ studio:
 # sm_89 GPU with b12966 kept every compaction number but changed the model's wording.
 # The notebook passes the release to studio/setup.sh (UNSLOTH_LLAMA_TAG / _RELEASE_TAG) and
 # refuses another GPU before setup; preflight checks both again and records them.
+# L4 for the whole week (user's choice, 2026-12-03; the plan assumed A100). No earlier run used
+# L4 with this release, so the next run is the reference. Risk carried: Full's context is
+# sized on Days 3-4 and must fit the L4's 24 GB next to 15.8 GB of weights.
 environment:
-  llama_cpp_release: b12858-mix-86f7dbf   # what the A100 gate runs 0ac905b and 3c8d522 used
-  gpu_name: A100                          # substring of the nvidia-smi name (40 GB or 80 GB)
-  gpu_compute_capability: "8.0"
+  llama_cpp_release: b12858-mix-86f7dbf   # its cuda13-older bundle lists sm 75/80/86/89
+  gpu_name: L4                            # whole model name in nvidia-smi ("NVIDIA L4", not L40S)
+  gpu_compute_capability: "8.9"

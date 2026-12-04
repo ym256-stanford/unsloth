@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import statistics
 import sys
 import threading
@@ -230,12 +231,14 @@ def gpu_inventory() -> list[dict]:
 
 
 def gpu_pin_problems(gpus: list[dict], *, name: str, compute_capability: str) -> list[str]:
-    """Exactly one GPU, its name containing ``name`` and its compute capability exact."""
+    """Exactly one GPU whose name contains ``name`` as a whole model ("L4" matches "NVIDIA L4",
+    not "NVIDIA L40S"; "A100" matches "NVIDIA A100-SXM4-40GB"), with the exact compute capability."""
     if len(gpus) != 1:
         return [f"expected exactly one GPU, found {len(gpus)}: {[g.get('name') for g in gpus]}"]
     gpu = gpus[0]
     problems = []
-    if name not in (gpu.get("name") or ""):
+    whole = re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])")
+    if not whole.search(gpu.get("name") or ""):
         problems.append(f"GPU is {gpu.get('name')}, pinned GPU is {name}")
     if gpu.get("compute_capability") != compute_capability:
         problems.append(
