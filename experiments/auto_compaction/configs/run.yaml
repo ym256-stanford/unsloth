@@ -1,7 +1,7 @@
 # Auto-compaction evaluation run config. Validated by runner.validate_config; unknown keys fail.
 # Budgets follow Studio's own formula: prompt_budget = context - min(max_output, context // 4).
 
-experiment_id: day1-gate
+experiment_id: day2-smoke
 runtime_root: /content/auto-compaction-eval
 # Google Drive, authorized by the user on 2026-12-04. Case records land in
 # <durable_root>/<experiment_id>/cases/, each verified by checksum with complete.json written last.

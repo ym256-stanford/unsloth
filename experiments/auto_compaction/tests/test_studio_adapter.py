@@ -1,5 +1,6 @@
 """Request builders, SSE parsing and saved-row metadata. Pure: no server, no network."""
 
+import copy
 import json
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from experiments.auto_compaction.studio_adapter import (
     assistant_row,
     baseline_completion_payload,
     gpu_pin_problems,
+    has_tool_history,
     llama_cpp_pins,
     parse_nvidia_smi,
     llama_server_flag_problems,
@@ -24,6 +26,7 @@ from experiments.auto_compaction.studio_adapter import (
     parse_sse_lines,
     preflight_record_problems,
     stored_row,
+    stored_rows,
     summarize_measurements,
     thinking_problems,
     tool_exchange_row,
@@ -32,6 +35,7 @@ from experiments.auto_compaction.studio_adapter import (
     wire_messages,
     unload_payloads,
     verify_loaded_status,
+    wire_messages,
 )
 
 
@@ -813,6 +817,101 @@ class MeasurementRunTests(unittest.TestCase):
     def test_an_empty_record_says_so(self):
         problems = self.summarize([])["problems"]
         self.assertTrue(any("no calls" in p for p in problems))
+
+
+def tool_exchange() -> list[dict]:
+    """Canonical messages: a plain turn, then a two-step local tool loop ending in text."""
+    call = lambda cid, name, args: {
+        "id": cid,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(args)},
+    }
+    return [
+        {"id": "s", "role": "system", "content": "be brief", "created_at": 1},
+        {"id": "u0", "role": "user", "content": "hi", "created_at": 2},
+        {"id": "a0", "role": "assistant", "content": "hello", "created_at": 3},
+        {"id": "u1", "role": "user", "content": "check the build", "created_at": 4},
+        {"id": "a1", "role": "assistant", "content": "", "tool_calls": [call("c1", "diag", {"host": "b7"})], "created_at": 5},
+        {"id": "t1", "role": "tool", "tool_call_id": "c1", "name": "diag", "content": "BUILD-1 ... CHK-9", "created_at": 6},
+        {"id": "a2", "role": "assistant", "content": "one more look", "tool_calls": [call("c2", "logs", {"n": 3})], "created_at": 7},
+        {"id": "t2", "role": "tool", "tool_call_id": "c2", "name": "logs", "content": "ok", "created_at": 8},
+        {"id": "a3", "role": "assistant", "content": "All good.", "created_at": 9},
+        {"id": "u2", "role": "user", "content": "thanks", "created_at": 10},
+    ]
+
+
+def as_wire(messages: list[dict]) -> list[dict]:
+    return [{k: v for k, v in m.items() if k not in ("id", "created_at")} for m in messages]
+
+
+class StoredRowsTests(unittest.TestCase):
+    def test_stored_rows_round_trip_tool_exchange_through_wire_messages(self):
+        messages = tool_exchange()
+        rows = stored_rows("t1", messages)
+        # The whole tool loop is one assistant row; parents follow row order.
+        self.assertEqual([r["role"] for r in rows], ["system", "user", "assistant", "user", "assistant", "user"])
+        self.assertEqual([r["parentId"] for r in rows], [None] + [r["id"] for r in rows[:-1]])
+        loop = rows[4]
+        self.assertEqual(loop["id"], "t1-a1")
+        self.assertEqual(loop["createdAt"], 5)
+        self.assertEqual(
+            [p["type"] for p in loop["content"]], ["tool-call", "text", "tool-call", "text"]
+        )
+        self.assertEqual(wire_messages(rows), as_wire(messages))
+        # Prefixes cut at user messages give the same rows, so rounds can save incrementally.
+        self.assertEqual(stored_rows("t1", messages[:4]), rows[:4])
+        tail = stored_rows("t1", messages[4:], parent_id = rows[3]["id"])
+        self.assertEqual(rows[:4] + tail, rows)
+        self.assertEqual(messages, tool_exchange())
+
+    def test_stored_tool_parts_are_marked_local(self):
+        rows = stored_rows("t1", tool_exchange())
+        first = rows[4]["content"][0]
+        self.assertEqual(
+            first,
+            {
+                "type": "tool-call",
+                "toolCallId": "c1",
+                "toolName": "diag",
+                "args": {"host": "b7"},
+                "argsText": json.dumps({"host": "b7"}),
+                "result": "BUILD-1 ... CHK-9",
+                "provenance": {"source": "local"},
+            },
+        )
+        for part in rows[4]["content"]:
+            if part["type"] == "tool-call":
+                self.assertEqual(part["provenance"], {"source": "local"})
+
+    def test_stored_rows_refuses_shapes_studio_would_replay_differently(self):
+        messages = tool_exchange()
+        two_calls = copy.deepcopy(messages)
+        two_calls[4]["tool_calls"].append(two_calls[6]["tool_calls"][0])
+        missing_result = messages[:5] + messages[9:]
+        for bad in (two_calls, missing_result):
+            with self.subTest(bad = len(bad)):
+                with self.assertRaises(AdapterError):
+                    stored_rows("t1", bad)
+
+    def test_has_tool_history(self):
+        messages = tool_exchange()
+        self.assertTrue(has_tool_history(messages))
+        self.assertTrue(has_tool_history(as_wire(messages)))
+        self.assertFalse(has_tool_history(messages[:4]))
+
+
+class ToolHistoryFlagTests(unittest.TestCase):
+    def test_studio_tool_history_flag_only_when_requested(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        self.assertNotIn("studio_tool_history", native_completion_payload(msgs, thread_id = "t"))
+        self.assertNotIn("studio_tool_history", baseline_completion_payload(msgs))
+        native = native_completion_payload(msgs, thread_id = "t", studio_tool_history = True)
+        baseline = baseline_completion_payload(msgs, studio_tool_history = True)
+        self.assertIs(native["studio_tool_history"], True)
+        self.assertIs(baseline["studio_tool_history"], True)
+        self.assertEqual(baseline["context_overflow"], "error")
+        self.assertIs(baseline["enable_tools"], False)
+        self.assertNotIn("thread_id", baseline)
 
 
 if __name__ == "__main__":

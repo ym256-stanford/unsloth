@@ -2,25 +2,69 @@
 
 Offline: imports nothing from Studio, torch or YAML at module load. Day 1 implements
 ``validate-config`` and ``preflight``; the later commands exist so the notebook's cell
-order is fixed now, and they refuse to run until their day lands. Day 2 adds per-case
-artifact saving (``CaseStore``) and the check that the durable destination is real.
+order is fixed now, and they refuse to run until their day lands. Day 2 adds canonical
+replay (every policy sees the same capped scripted source, round by round), durable
+attempts, and ``smoke``, whose ``smoke/gate.json`` is the Day 2 gate.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
 import shutil
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Protocol, Sequence
+
+# Standard library only, like this module.
+from experiments.auto_compaction.studio_server import generation_records
+from experiments.auto_compaction.datasets import (
+    CHARS_PER_TOKEN,
+    Case,
+    case_hash,
+    check_answer,
+    filler_turn,
+    smoke_cases,
+)
+from experiments.auto_compaction.policies import (
+    CannotFit,
+    CappedText,
+    Counter,
+    MaskState,
+    SummaryState,
+    TextCounter,
+    TrimState,
+    cap_source,
+    mask_fit,
+    split_prefix,
+    summary_fit,
+    trim_fit,
+)
+from experiments.auto_compaction.studio_adapter import (
+    AdapterError,
+    StreamResult,
+    StudioClient,
+    baseline_completion_payload,
+    fit_metadata,
+    has_tool_history,
+    llama_server_flag_problems,
+    load_payload,
+    native_completion_payload,
+    running_llama_server_cmdlines,
+    stored_rows,
+    verify_loaded_status,
+    wire_messages,
+)
 
 POLICIES = ("native", "trim", "mask", "summary", "full")
 CONSTRAINED = ("constrained_a", "constrained_b")
@@ -404,354 +448,479 @@ def load_config(path: str | Path) -> Config:
     return validate_config(raw)
 
 
-# --- Artifacts: append-only logs, atomic results, durable per-case saves ----------------
+# --- canonical replay -------------------------------------------------------------------
 
-TERMINAL_STATUSES = ("completed", "failed", "cannot_fit", "invalid_protocol")
-CASE_CONTEXTS = (*CONSTRAINED, "full")
-_KEY_FIELDS = ("suite", "split", "case_id", "policy", "context")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_ATTEMPT_DIR = re.compile(r"^attempt-([1-9][0-9]*)$")
+CallLog = Callable[[dict], None]
+"""Receives one call-record dict per Studio call (or counted message list)."""
 
 
-class ArtifactError(RuntimeError):
-    """A save that would lose, duplicate or mislabel a case's record."""
+class ReplayError(RuntimeError):
+    """A replay call Studio answered with an error; ``record`` is the logged call."""
+
+    def __init__(self, message: str, record: dict):
+        super().__init__(message)
+        self.record = record
 
 
-def _json_text(obj: Any, *, indent: Optional[int] = None) -> str:
-    # allow_nan=False: NaN and Infinity are not JSON, and a later reader would choke on them.
-    return json.dumps(obj, sort_keys = True, ensure_ascii = False, allow_nan = False, indent = indent)
+class PolicyRunner(Protocol):
+    def observe(self, round_index: int) -> None: ...
 
-
-def _fsync_dir(path: Path) -> None:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass  # some filesystems (FUSE mounts such as Drive) refuse a directory fsync
-    finally:
-        os.close(fd)
-
-
-def _temp_beside(path: Path) -> Path:
-    return path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
-
-
-def append_jsonl(path: str | Path, record: Any) -> None:
-    """Append one record as one line and fsync it. Earlier lines are never rewritten, and a
-    record that cannot be serialized writes nothing."""
-    line = _json_text(record) + "\n"
-    with open(path, "a", encoding = "utf-8") as handle:
-        handle.write(line)
-        handle.flush()
-        os.fsync(handle.fileno())
-
-
-def write_json_atomic(path: str | Path, obj: Any) -> None:
-    """Replace ``path`` with ``obj`` in one step: readers see the old file or the new one, never
-    half of either, and a failed serialization leaves the old file in place."""
-    path = Path(path)
-    text = _json_text(obj, indent = 2) + "\n"
-    tmp = _temp_beside(path)
-    try:
-        with open(tmp, "x", encoding = "utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok = True)
-        raise
-    _fsync_dir(path.parent)
-
-
-def sha256_file(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def sha256_json(obj: Any) -> str:
-    """Digest of a JSON value that ignores key order: how data and config hashes are made."""
-    text = json.dumps(obj, sort_keys = True, ensure_ascii = False, allow_nan = False, separators = (",", ":"))
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _publish_file(src: Path, dst: Path) -> str:
-    """Copy one file to durable storage and verify it before it takes its name. A file already
-    there must be identical: saved case files are immutable."""
-    digest = sha256_file(src)
-    if dst.exists() or dst.is_symlink():
-        if dst.is_symlink() or not dst.is_file() or sha256_file(dst) != digest:
-            raise ArtifactError(f"{dst} already exists with other content; saved case files are immutable")
-        return digest
-    dst.parent.mkdir(parents = True, exist_ok = True)
-    tmp = _temp_beside(dst)
-    try:
-        with open(src, "rb") as source, open(tmp, "xb") as target:
-            shutil.copyfileobj(source, target)
-            target.flush()
-            os.fsync(target.fileno())
-        if sha256_file(tmp) != digest:
-            raise ArtifactError(f"the copy of {src} to {dst} did not verify")
-        os.replace(tmp, dst)
-    except BaseException:
-        tmp.unlink(missing_ok = True)
-        raise
-    _fsync_dir(dst.parent)
-    return digest
-
-
-def _publish_tree(src: Path, dst: Path) -> dict[str, str]:
-    """Copy every file under ``src`` to ``dst`` and return {relative path: sha256}. Symlinks
-    are refused before anything is copied, so a link can never carry a credential out."""
-    files = []
-    for dirpath, dirnames, filenames in os.walk(src):
-        for name in (*dirnames, *filenames):
-            if (Path(dirpath) / name).is_symlink():
-                raise ArtifactError(f"{Path(dirpath) / name} is a symlink; case files are copied, never followed")
-        files += [Path(dirpath) / name for name in filenames]
-    return {path.relative_to(src).as_posix(): _publish_file(path, dst / path.relative_to(src)) for path in sorted(files)}
-
-
-def _read_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding = "utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ArtifactError(f"cannot read {path}: {exc}") from exc
+    def answer(self, probe: str) -> str: ...
 
 
 @dataclass(frozen = True)
-class CaseKey:
-    """One case under one policy at one context size: the unit that completes, resumes and
-    retries. Its fields are path parts, so they must be plain slugs."""
-
-    suite: str
-    split: str
-    case_id: str
-    policy: str
-    context: str
-
-    def __post_init__(self):
-        for name in ("suite", "split", "case_id"):
-            value = getattr(self, name)
-            if not isinstance(value, str) or not _SLUG.match(value):
-                raise ArtifactError(f"case {name} must be a simple slug, got {value!r}")
-        if self.policy not in POLICIES:
-            raise ArtifactError(f"case policy must be one of {POLICIES}, got {self.policy!r}")
-        if self.context not in CASE_CONTEXTS:
-            raise ArtifactError(f"case context must be one of {CASE_CONTEXTS}, got {self.context!r}")
-
-    @property
-    def relpath(self) -> PurePosixPath:
-        return PurePosixPath(self.suite, self.split, self.case_id, self.policy, self.context)
-
-    def fields(self) -> dict[str, str]:
-        return {name: getattr(self, name) for name in _KEY_FIELDS}
+class ReplayTuning:
+    allocation: int
+    threshold: float
+    recent: int
+    k_mode: str
 
 
-def _attempt_dirs(case_dir: Path) -> list[tuple[int, Path]]:
-    if not case_dir.is_dir():
-        return []
-    found = []
-    for entry in case_dir.iterdir():
-        match = _ATTEMPT_DIR.match(entry.name)
-        if match and entry.is_dir() and not entry.is_symlink():
-            found.append((int(match.group(1)), entry))
-    return sorted(found)
+def replay_tuning(tuning: TuningConfig) -> ReplayTuning:
+    """The one place a replay picks its tuning: Day 2 smoke takes the first candidate of each
+    pair (ruling R6); Day 3 swaps in the tuned winner here."""
+    return ReplayTuning(
+        allocation = tuning.summary_allocations[0],
+        threshold = tuning.summary_thresholds[0],
+        recent = tuning.recent_turns[0],
+        k_mode = tuning.trim_k[0],
+    )
 
 
-class CaseStore:
-    """Per-case saves. Work is written under ``local_root`` (on /content); a case counts as done
-    only once every file of its attempt is copied to ``durable_root`` (Drive) and verified, and
-    a ``complete.json`` listing their checksums is written there last. Resume trusts durable
-    storage alone, so losing /content loses at most the cases still running."""
+def prepare_case(
+    case: Case, ctx: ContextConfig, count_text: TextCounter
+) -> tuple[list[dict], dict[str, CappedText]]:
+    """Cap the scripted tool results once per (case, context). Every policy, Full included,
+    replays the returned messages; the originals are kept for the record, never sent."""
+    return cap_source(list(case.source), ctx.tool_result_cap, count_text)
+
+
+def full_margin(longest_prompt_tokens: int) -> int:
+    """Headroom over the longest measured prompt for template drift: max(256, 5%)."""
+    return max(256, math.ceil(0.05 * longest_prompt_tokens))
+
+
+def derive_full_context(longest_prompt_tokens: int, max_output: int) -> int:
+    """Full's window: longest prompt + output + margin, rounded up to a multiple of 1,024."""
+    total = longest_prompt_tokens + max_output + full_margin(longest_prompt_tokens)
+    return -(-total // 1024) * 1024
+
+
+def full_reuse_key(case: Case) -> Optional[str]:
+    """Key under which one Full result serves every context cell, or None. Only tool-free
+    cases share one: the tool cap differs per context, so a tool case's capped source does."""
+    if any(m.get("role") == "tool" for m in case.source):
+        return None
+    return f"{case.case_id}/full"
+
+
+def plan_full_runs(cells: list[tuple[Case, str]]) -> list[dict]:
+    """Decide, in order, which (case, context) Full cells run and which reuse an earlier one.
+
+    A tool-free case runs at its first context and every later cell records
+    ``"reused_from": "<first context>"``; a tool case always runs, since its capped source
+    differs per context.
+    """
+    first: dict[str, str] = {}
+    plan: list[dict] = []
+    for case, context in cells:
+        key = full_reuse_key(case)
+        entry: dict[str, Any] = {"case_id": case.case_id, "context": context}
+        if key is not None and key in first:
+            entry.update(run = False, reused_from = first[key])
+        else:
+            entry["run"] = True
+            if key is not None:
+                first[key] = context
+        plan.append(entry)
+    return plan
+
+
+def _wire(messages: list[dict]) -> list[dict]:
+    """Canonical -> wire: drop the harness's ``id`` and ``created_at``."""
+    return [{k: v for k, v in m.items() if k not in ("id", "created_at")} for m in messages]
+
+
+def _with_system(case: Case, source: list[dict]) -> list[dict]:
+    if not case.system:
+        return list(source)
+    first = source[0]["created_at"] if source else 0
+    return [{"id": "system", "role": "system", "content": case.system, "created_at": first - 1000}, *source]
+
+
+def _probe_message(probe: str, messages: list[dict]) -> dict:
+    last = messages[-1]["created_at"] if messages else 0
+    return {"id": "probe", "role": "user", "content": probe, "created_at": last + 1000}
+
+
+def _call_record(purpose: str, round_index: Optional[int], request: dict, result: StreamResult, elapsed: float) -> dict:
+    return {
+        "purpose": purpose,
+        "round": round_index,
+        "request": request,
+        "output": result.text,
+        "usage": result.usage if result.usage is not None else "unknown",
+        "finish_reason": result.finish_reason,
+        "context_truncation": result.context_truncation,
+        "error": result.error,
+        "elapsed_s": round(elapsed, 3),
+    }
+
+
+CapturePosition = Callable[[], Optional[int]]
+"""Lines in the capture log so far; a call's captures are the lines it added."""
+
+
+def _timed(
+    stream: Callable[[dict], StreamResult], payload: dict, capture_position: Optional[CapturePosition] = None
+) -> tuple[StreamResult, float, dict]:
+    """Run one generation, timing it and noting the capture-log range it produced, so the gate
+    can match every generation to the payloads llama-server actually received."""
+    start = capture_position() if capture_position else None
+    started = time.monotonic()
+    result = stream(payload)
+    elapsed = time.monotonic() - started
+    end = capture_position() if capture_position else None
+    return result, elapsed, {"start": start, "end": end}
+
+
+class _Rounds:
+    """Shared round bookkeeping: rounds are observed once each, in order, then answered."""
+
+    def __init__(self, case: Case, source: list[dict]):
+        if len(source) != len(case.source):
+            raise ValueError("source must be the case's capped source, message for message")
+        self.case = case
+        self.source = list(source)
+        self.next_round = 0
+        self.answered = False
+        self.round_records: list[dict] = []
+
+    def _start_round(self, round_index: int) -> int:
+        if round_index != self.next_round or round_index >= len(self.case.rounds):
+            raise ValueError(f"expected round {self.next_round}, got {round_index}")
+        end = self.case.rounds[round_index] + 1
+        if self.source[end - 1].get("role") != "user":
+            raise ValueError(f"round {round_index} does not point at a user message")
+        return end
+
+    def _check_answerable(self) -> None:
+        if self.answered:
+            raise ValueError("a replay answers once")
+        self.answered = True
+        if self.next_round != len(self.case.rounds):
+            raise ValueError(f"answer before all rounds: {self.next_round} of {len(self.case.rounds)} observed")
+
+    def _continuation_end(self, round_index: int) -> int:
+        rounds = self.case.rounds
+        return rounds[round_index + 1] if round_index + 1 < len(rounds) else len(self.source)
+
+
+class NativeReplay(_Rounds):
+    """Studio's checkpoint compaction on a saved thread, replaying the scripted source.
+
+    Each round saves the rows through the round's user message, sends the whole visible
+    branch, logs the generated text as bookkeeping (it is discarded, never saved), and then
+    saves the scripted continuation with the fit Studio reported, or the carried epoch.
+    """
 
     def __init__(
         self,
-        local_root: str | Path,
-        durable_root: str | Path,
+        client,
+        case: Case,
+        ctx: ContextConfig,
+        config: Config,
+        log: CallLog,
         *,
-        data_hash: str,
-        config_hash: str,
-        exclude: Sequence[str | Path] = (),
+        source: list[dict],
+        thread_id: str,
+        capture_position: Optional[CapturePosition] = None,
     ):
-        self.local_root = Path(local_root)
-        self.durable_root = Path(durable_root)
-        if _inside(self.local_root, self.durable_root) or _inside(self.durable_root, self.local_root):
-            raise ArtifactError("the local and durable case roots must not overlap")
-        for path in map(Path, exclude):
-            for root in (self.local_root, self.durable_root):
-                if _inside(path, root) or _inside(root, path):
-                    raise ArtifactError(f"{path} must stay out of case storage (the Studio home holds credentials)")
-        for name, value in (("data_hash", data_hash), ("config_hash", config_hash)):
-            if not isinstance(value, str) or not _SHA256.match(value):
-                raise ArtifactError(f"{name} must be a sha256 hex digest, got {value!r}")
-        self.data_hash = data_hash
-        self.config_hash = config_hash
+        super().__init__(case, source)
+        self.client = client
+        self.ctx = ctx
+        self.config = config
+        self.log = log
+        self.thread_id = thread_id
+        self.capture_position = capture_position
+        self.messages = _with_system(case, self.source)
+        self.offset = len(self.messages) - len(self.source)
+        self.rows: list[dict] = []
+        self.saved = 0  # canonical messages covered by self.rows
+        self.previous: Optional[dict] = None  # last saved contextTruncation
+        self.created = False
 
-    @classmethod
-    def from_config(cls, config: "Config", *, data_hash: str, config_hash: str) -> "CaseStore":
-        if config.durable_root is None:
-            raise ConfigError("durable_root is not set; per-case saves need an authorized durable destination")
-        return cls(
-            config.experiment_dir / "cases",
-            config.durable_root / config.experiment_id / "cases",
-            data_hash = data_hash,
-            config_hash = config_hash,
-            exclude = [config.studio.home],
-        )
-
-    def require_mounted(self) -> None:
-        # check_durable_root makes the experiment folder. If it is gone, the mount is too, and a
-        # mkdir would put "saved" files on /content.
-        if not self.durable_root.parent.is_dir():
-            raise ArtifactError(f"{self.durable_root.parent} is missing; is Drive mounted?")
-
-    def completed(self, key: CaseKey) -> Optional[dict]:
-        """The verified completion record for ``key``, or None if it has none. A record whose
-        files changed, or that was made with other data or config, is an error, not a skip. One
-        whose files never all arrived is a save that did not land: not complete, so it reruns."""
-        self.require_mounted()
-        found = []
-        for number, directory in _attempt_dirs(self.durable_root / key.relpath):
-            if (directory / "complete.json").exists():
-                manifest = self._verified(key, number, directory)
-                if manifest is not None:
-                    found.append(manifest)
-        if len(found) > 1:
-            raise ArtifactError(f"{key.relpath} has {len(found)} completed attempts; a case completes once")
-        return found[0] if found else None
-
-    def _verified(self, key: CaseKey, number: int, directory: Path) -> Optional[dict]:
-        manifest = _read_json(directory / "complete.json")
-        where = f"{key.relpath}/attempt-{number}"
-        if not isinstance(manifest, dict) or manifest.get("key") != key.fields() or manifest.get("attempt") != number:
-            raise ArtifactError(f"{where}: complete.json names another case or attempt")
-        if (manifest.get("data_hash"), manifest.get("config_hash")) != (self.data_hash, self.config_hash):
-            raise ArtifactError(
-                f"{where} was made with other data or config; use a new experiment_id rather than mix results"
+    def _ensure_thread(self) -> None:
+        if not self.created:
+            self.client.create_thread(
+                self.thread_id,
+                model_id = self.config.model.repo,
+                gguf_variant = self.config.model.gguf_variant,
+                title = f"{self.case.case_id} {self.ctx.name}",
             )
-        files = manifest.get("files")
-        if not isinstance(files, dict) or not files:
-            raise ArtifactError(f"{where}: complete.json lists no files")
-        missing = []
-        for name, digest in files.items():
-            rel = PurePosixPath(name)
-            path = directory / rel
-            if rel.is_absolute() or ".." in rel.parts:
-                raise ArtifactError(f"{where}: complete.json lists a path outside its attempt ({name})")
-            if not path.exists() and not path.is_symlink():
-                missing.append(name)  # Drive uploads in the background; a dead VM can leave gaps
-            elif path.is_symlink() or not path.is_file() or sha256_file(path) != digest:
-                raise ArtifactError(f"{where}/{name} changed since it was saved")
-        return None if missing else manifest
+            self.created = True
 
-    def begin(self, key: CaseKey) -> "CaseAttempt":
-        """Start a fresh attempt. Earlier local attempts that never completed are marked
-        interrupted and kept on durable storage, so their cost still counts."""
-        if self.completed(key) is not None:
-            raise ArtifactError(f"{key.relpath} is already complete; resume must skip it, not score it twice")
-        local_case = self.local_root / key.relpath
-        durable_case = self.durable_root / key.relpath
-        numbers = [n for n, _ in _attempt_dirs(local_case)] + [n for n, _ in _attempt_dirs(durable_case)]
-        for number, directory in _attempt_dirs(local_case):
-            info_path = directory / "attempt.json"
-            if info_path.is_file():
-                info = _read_json(info_path)
-                if info.get("status") == "running":
-                    write_json_atomic(info_path, {**info, "status": "interrupted"})
-            _publish_tree(directory, durable_case / directory.name)
-        number = max(numbers, default = 0) + 1
-        local_dir = local_case / f"attempt-{number}"
-        local_dir.mkdir(parents = True)
-        write_json_atomic(
-            local_dir / "attempt.json",
-            {
-                **key.fields(),
-                "attempt": number,
-                "status": "running",
-                "started_at": time.time(),
-                "data_hash": self.data_hash,
-                "config_hash": self.config_hash,
-            },
+    def _save_through(self, end: int, *, fit: Optional[dict] = None, use_fit: bool = False) -> bool:
+        """Append rows for messages[saved:end]; with ``use_fit``, give the assistant rows the
+        fit metadata. Returns whether the epoch was carried."""
+        parent = self.rows[-1]["id"] if self.rows else None
+        new = stored_rows(self.thread_id, self.messages[self.saved : end], parent_id = parent)
+        carried = False
+        if use_fit and any(row["role"] == "assistant" for row in new):
+            custom, carried = fit_metadata(fit, self.previous)
+            for row in new:
+                if row["role"] == "assistant":
+                    row["metadata"] = {"custom": json.loads(json.dumps(custom))}
+            self.previous = custom.get("contextTruncation")
+        self.rows += new
+        self.saved = end
+        self.client.put_messages(self.thread_id, self.rows)
+        return carried
+
+    def _generate(self, purpose: str, round_index: Optional[int], *, force: bool) -> tuple[StreamResult, dict]:
+        messages = wire_messages(self.rows)
+        payload = native_completion_payload(
+            messages,
+            thread_id = self.thread_id,
+            user_message_id = self.rows[-1]["id"],
+            max_tokens = self.ctx.max_output_tokens,
+            seed = self.config.runtime.seed,
+            temperature = self.config.runtime.temperature,
+            force_compaction = force,
+            smoke_tag = "smoke-forced" if force else None,
+            studio_tool_history = has_tool_history(messages),
         )
-        return CaseAttempt(self, key, number, local_dir)
+        result, elapsed, capture = _timed(self.client.stream_completion, payload, self.capture_position)
+        record = _call_record(purpose, round_index, payload, result, elapsed)
+        record["capture"] = capture
+        return result, record
+
+    def observe(self, round_index: int) -> None:
+        end = self._start_round(round_index) + self.offset
+        self._ensure_thread()
+        self._save_through(end)
+        # Forced compaction exists only for the case tagged for it, on its observation rounds.
+        result, record = self._generate("bookkeeping", round_index, force = "smoke-forced" in self.case.tags)
+        if result.error:
+            self.log(record)
+            raise ReplayError(f"native round {round_index} failed: {result.error}", record)
+        carried = self._save_through(
+            self._continuation_end(round_index) + self.offset, fit = result.context_truncation, use_fit = True
+        )
+        record["carried"] = carried
+        record["saved_truncation"] = self.previous
+        self.log(record)
+        self.round_records.append(
+            {
+                "round": round_index,
+                "reported_truncation": result.context_truncation,
+                "saved_truncation": self.previous,
+                "carried": carried,
+                "capture": record["capture"],
+            }
+        )
+        self.next_round += 1
+
+    def answer(self, probe: str) -> str:
+        self._check_answerable()
+        self._ensure_thread()
+        self.messages.append(_probe_message(probe, self.messages))
+        self._save_through(len(self.messages))
+        result, record = self._generate("final", None, force = False)
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"native answer failed: {result.error}", record)
+        return result.text
 
 
-class CaseAttempt:
-    """One try at a case: append-only calls and events, atomically replaced state and result,
-    and ``finish``, after which the case is complete and its files are final."""
+class OfflineReplay(_Rounds):
+    """Trim, Mask or Summary over the same capped source, with persistent state.
 
-    def __init__(self, store: CaseStore, key: CaseKey, number: int, local_dir: Path):
-        self.store = store
-        self.key = key
-        self.number = number
-        self.local_dir = local_dir
-        self.durable_dir = store.durable_root / key.relpath / local_dir.name
-        self._finished = False
+    Rounds only fit (count calls, evictions, summary calls); the one answer generation is a
+    baseline completion: overflow is an error, no thread, no tools. ``CannotFit`` from a fit
+    propagates with the state as it stood, for the caller to record as ``cannot_fit``.
+    """
 
-    def _require_open(self) -> None:
-        if self._finished:
-            raise ArtifactError(f"{self.key.relpath}/attempt-{self.number} is finished; its files are final")
+    def __init__(
+        self,
+        case: Case,
+        ctx: ContextConfig,
+        policy: str,
+        count: Counter,
+        generate: Callable[[dict], StreamResult],
+        log: CallLog,
+        tuning: TuningConfig,
+        *,
+        source: list[dict],
+        count_text: TextCounter,
+        runtime: RuntimeConfig,
+        summary_prompt: Optional[str] = None,
+        capture_position: Optional[CapturePosition] = None,
+    ):
+        super().__init__(case, source)
+        self.capture_position = capture_position
+        if policy not in ("trim", "mask", "summary"):
+            raise ValueError(f"OfflineReplay runs trim, mask or summary, not {policy!r}")
+        if policy == "summary" and not summary_prompt:
+            raise ValueError("summary needs its prompt template")
+        self.ctx = ctx
+        self.policy = policy
+        self.count = count
+        self.count_text = count_text
+        self.generate = generate
+        self.log = log
+        self.runtime = runtime
+        self.summary_prompt = summary_prompt
+        self.tuning = replay_tuning(tuning)
+        self.state: Any = {
+            "trim": TrimState,
+            "mask": lambda: MaskState(masked_ids = set(), trim = TrimState()),
+            "summary": SummaryState,
+        }[policy]()
+        self.messages = _with_system(case, self.source)
+        self.offset = len(self.messages) - len(self.source)
+        self.round: Optional[int] = None
 
-    def _stamped(self, record: Any) -> dict:
-        if not isinstance(record, dict):
-            raise ArtifactError("a call or event record must be a JSON object")
-        stamp = {**self.key.fields(), "attempt": self.number}
-        clash = sorted(k for k in stamp if k in record and record[k] != stamp[k])
-        if clash:
-            raise ArtifactError(f"record names another case or attempt ({', '.join(clash)})")
-        return {**record, **stamp}
+    def _counted(self, messages: list[dict]) -> int:
+        started = time.monotonic()
+        tokens = self.count(messages)
+        self.log(
+            {
+                "purpose": "count",
+                "round": self.round,
+                "request": {"messages": _wire(messages)},
+                "output": "",
+                "tokens": tokens,
+                "usage": "unknown",
+                "context_truncation": None,
+                "error": None,
+                "elapsed_s": round(time.monotonic() - started, 3),
+            }
+        )
+        return tokens
 
-    def log_call(self, record: dict) -> None:
-        self._require_open()
-        append_jsonl(self.local_dir / "calls.jsonl", self._stamped(record))
+    def _summarize(self, request: list[dict], allocation: int) -> tuple[str, dict]:
+        """Generate with the full output allowance, not the allocation: a summary cut at
+        max_tokens would recount as fitting. summary_fit rejects one that overruns (by count, or
+        by a ``length`` stop, which the record's ``finish_reason`` carries)."""
+        payload = baseline_completion_payload(
+            request, max_tokens = self.ctx.max_output_tokens, seed = self.runtime.seed,
+            temperature = self.runtime.temperature,
+        )
+        result, elapsed, capture = _timed(self.generate, payload, self.capture_position)
+        record = _call_record("summary", self.round, payload, result, elapsed)
+        record["capture"] = capture
+        record["allocation"] = allocation
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"summary call failed: {result.error}", record)
+        return result.text, record
 
-    def log_event(self, record: dict) -> None:
-        self._require_open()
-        append_jsonl(self.local_dir / "events.jsonl", self._stamped(record))
+    def _fit(self, messages: list[dict]) -> list[dict]:
+        prefix, groups = split_prefix(messages)
+        budget = self.ctx.prompt_budget
+        t = self.tuning
+        if self.policy == "trim":
+            return trim_fit(prefix, groups, self.state, budget = budget, count = self._counted, k_mode = t.k_mode)
+        if self.policy == "mask":
+            return mask_fit(
+                prefix, groups, self.state, budget = budget, count = self._counted, keep_recent = t.recent, k_mode = t.k_mode
+            )
+        return summary_fit(
+            prefix,
+            groups,
+            self.state,
+            budget = budget,
+            count = self._counted,
+            count_text = self.count_text,
+            summarize = self._summarize,
+            prompt_template = self.summary_prompt,
+            allocation = t.allocation,
+            threshold = t.threshold,
+            recent = t.recent,
+        )
 
-    def write_state(self, state: Any) -> None:
-        self._require_open()
-        write_json_atomic(self.local_dir / "state.json", state)
+    def _state_record(self) -> dict:
+        state = self.state
+        if self.policy == "trim":
+            return {"evicted_groups": state.evicted_groups}
+        if self.policy == "mask":
+            return {"evicted_groups": state.trim.evicted_groups, "masked_ids": sorted(state.masked_ids)}
+        return {"evicted_groups": state.consumed_groups, "summary_calls": len(state.calls)}
 
-    def write_result(self, result: dict) -> None:
-        self._require_open()
-        write_json_atomic(self.local_dir / "result.json", result)
+    def observe(self, round_index: int) -> None:
+        end = self._start_round(round_index) + self.offset
+        self.round = round_index
+        fitted = self._fit(self.messages[:end])
+        self.round_records.append({"round": round_index, "prompt_messages": len(fitted), **self._state_record()})
+        self.next_round += 1
 
-    def finish(self, status: str) -> dict:
-        """Save the attempt durably and write its completion record last. Only when this returns
-        is the case complete; if it raises, the case is not, and resume will retry it."""
-        self._require_open()
-        if status not in TERMINAL_STATUSES:
-            raise ArtifactError(f"finish needs a terminal status {TERMINAL_STATUSES}, got {status!r}")
-        result_path = self.local_dir / "result.json"
-        if not result_path.is_file():
-            raise ArtifactError("write the result before finishing")
-        result = _read_json(result_path)
-        if not isinstance(result, dict) or result.get("status") != status:
-            raise ArtifactError(f"result.json says {result.get('status') if isinstance(result, dict) else result!r}, not {status!r}")
-        self.store.require_mounted()
-        info_path = self.local_dir / "attempt.json"
-        write_json_atomic(info_path, {**_read_json(info_path), "status": status, "finished_at": time.time()})
-        files = _publish_tree(self.local_dir, self.durable_dir)
-        manifest = {
-            "key": self.key.fields(),
-            "attempt": self.number,
-            "status": status,
-            "data_hash": self.store.data_hash,
-            "config_hash": self.store.config_hash,
-            "files": files,
-            "completed_at": time.time(),
-        }
-        write_json_atomic(self.durable_dir / "complete.json", manifest)
-        self._finished = True
-        return manifest
+    def answer(self, probe: str) -> str:
+        self._check_answerable()
+        self.round = None
+        messages = self.messages + [_probe_message(probe, self.messages)]
+        wire = _wire(self._fit(messages))
+        payload = baseline_completion_payload(
+            wire,
+            max_tokens = self.ctx.max_output_tokens,
+            seed = self.runtime.seed,
+            temperature = self.runtime.temperature,
+            studio_tool_history = has_tool_history(wire),
+        )
+        result, elapsed, capture = _timed(self.generate, payload, self.capture_position)
+        record = _call_record("final", None, payload, result, elapsed)
+        record["capture"] = capture
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"{self.policy} answer failed: {result.error}", record)
+        return result.text
+
+
+class FullReplay(_Rounds):
+    """No compaction: the whole capped source plus the probe in one baseline completion, on a
+    model loaded at ``derive_full_context``. Rounds are no-ops."""
+
+    def __init__(
+        self,
+        client,
+        case: Case,
+        config: Config,
+        log: CallLog,
+        *,
+        source: list[dict],
+        capture_position: Optional[CapturePosition] = None,
+    ):
+        super().__init__(case, source)
+        self.capture_position = capture_position
+        self.client = client
+        self.config = config
+        self.log = log
+
+    def observe(self, round_index: int) -> None:
+        self._start_round(round_index)
+        self.next_round += 1
+
+    def answer(self, probe: str) -> str:
+        self._check_answerable()
+        messages = _with_system(self.case, self.source)
+        wire = _wire(messages + [_probe_message(probe, messages)])
+        payload = baseline_completion_payload(
+            wire,
+            max_tokens = self.config.full.max_output_tokens,
+            seed = self.config.runtime.seed,
+            temperature = self.config.runtime.temperature,
+            studio_tool_history = has_tool_history(wire),
+        )
+        result, elapsed, capture = _timed(self.client.stream_completion, payload, self.capture_position)
+        record = _call_record("final", None, payload, result, elapsed)
+        record["capture"] = capture
+        self.log(record)
+        if result.error:
+            raise ReplayError(f"full answer failed: {result.error}", record)
+        return result.text
+
+
+# --- durable destination ----------------------------------------------------------
 
 
 def _existing_ancestor(path: Path) -> Path:
@@ -793,14 +962,1574 @@ def check_durable_root(config: Config, *, device = None) -> Path:
     return target
 
 
+
+
 # --- CLI --------------------------------------------------------------------------------
 
 _LATER = {
     "generate-diagnostics": "Day 3",
-    "smoke": "Day 2",
     "run": "Day 3",
     "freeze": "Day 3",
 }
+
+
+# --- append-only logs, durable results, resume and run manifest ---------------------------
+
+FULL_MARGIN_RULE = "max(256, ceil(0.05 * longest)) then round up to 1024"
+_SECRET_KEYS = ("authorization", "token", "password", "api_key")
+_USAGE_FIELDS = ("prompt_tokens", "completion_tokens")
+_ARTIFACT_MARKERS = ("complete.json", "interrupted.json")
+
+
+def _canonical(obj: Any) -> str:
+    return json.dumps(obj, sort_keys = True, separators = (",", ":"), ensure_ascii = False, default = str)
+
+
+def config_hash(config: Config) -> str:
+    """sha256 of the Config tree as canonical JSON (Paths become strings).
+
+    Location-only fields (runtime_root, durable_root, the Studio home path) are excluded, so
+    resuming from Drive at a different path keeps completed cases valid."""
+    tree = dataclasses.asdict(config)
+    tree.pop("runtime_root", None)
+    tree.pop("durable_root", None)
+    tree["studio"].pop("home", None)
+    return hashlib.sha256(_canonical(tree).encode("utf-8")).hexdigest()
+
+
+def _secret_name(key: Any) -> bool:
+    return any(marker in str(key).lower() for marker in _SECRET_KEYS)
+
+
+def _redact(obj: Any, *, secret: bool = False) -> Any:
+    """Redact string values under secret-named keys. Numbers are counts (``prompt_tokens``),
+    and dicts or lists are recursed into, so usage detail such as ``prompt_tokens_details``
+    survives; strings directly inside a list under a secret key are redacted too."""
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            hidden = _secret_name(key)
+            out[key] = "[redacted]" if hidden and isinstance(value, str) else _redact(value, secret = hidden)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_redact(item, secret = secret) for item in obj]
+    if secret and isinstance(obj, str):
+        return "[redacted]"
+    return obj
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Temp file in the same directory, fsync, then ``os.replace``: readers see all or nothing."""
+    path.parent.mkdir(parents = True, exist_ok = True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding = "utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _attempt_files(directory: Path) -> list[str]:
+    return sorted(
+        path.relative_to(directory).as_posix()
+        for path in directory.rglob("*")
+        if path.is_file() and path.name not in _ARTIFACT_MARKERS and not path.name.endswith(".tmp")
+    )
+
+
+def _copy_attempt(src: Path, dst: Path) -> None:
+    # copytree follows symlinks, so a link could carry a credential file out; refuse them first.
+    for path in src.rglob("*"):
+        if path.is_symlink():
+            raise RuntimeError(f"{path} is a symlink; attempt files are copied, never followed")
+    shutil.copytree(src, dst, dirs_exist_ok = True, ignore = shutil.ignore_patterns(*_ARTIFACT_MARKERS))
+
+
+def _verifies(directory: Path, listed: dict) -> bool:
+    for name, digest in listed.items():
+        path = directory / name
+        if not path.is_file() or _sha256_file(path) != digest:
+            return False
+    return True
+
+
+class Attempt:
+    """One run of a (case, context, policy) cell from its beginning."""
+
+    def __init__(self, store: "ArtifactStore", directory: Path, number: int, identity: dict, hashes: dict):
+        self._store = store
+        self.dir = directory
+        self.number = number
+        self._identity = identity
+        self._hashes = hashes
+        self.thread_id = f"ace-{identity['case']}-{identity['context']}-a{number}-{uuid.uuid4().hex[:8]}"
+        self._calls = 0
+
+    def log_call(self, record: dict) -> str:
+        """Append one call. The request payload goes to its own file; the line keeps its hash."""
+        self._calls += 1
+        call_id = f"c{self._calls:04d}"
+        row = {k: v for k, v in record.items() if k != "request"}
+        identity = {**self._identity, "attempt": self.number, "call_id": call_id}
+        clashes = sorted(k for k, v in identity.items() if k in row and row[k] != v)
+        if clashes:
+            raise ValueError(f"call record overrides identity keys: {clashes}")
+        payload = _redact(record.get("request"))
+        request_text = json.dumps(payload, sort_keys = True, indent = 1, ensure_ascii = False, default = str)
+        request_path = f"requests/{call_id}.json"
+        _write_atomic(self.dir / request_path, request_text)
+        usage = row.get("usage")
+        if not isinstance(usage, dict):
+            row["usage"] = "unknown"
+            row.setdefault("usage_unknown_reason", "no usage reported by the backend for this call")
+        elif not all(_is_count(usage.get(k)) for k in _USAGE_FIELDS):
+            missing = [k for k in _USAGE_FIELDS if not _is_count(usage.get(k))]
+            row.setdefault("usage_unknown_reason", f"usage lacks integer {', '.join(missing)}")
+        row = {**row, **identity}
+        row["request_sha256"] = hashlib.sha256(request_text.encode("utf-8")).hexdigest()
+        row["request_path"] = request_path
+        line = _canonical(_redact(row))
+        with open(self.dir / "calls.jsonl", "a", encoding = "utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return call_id
+
+    def save_state(self, obj: Any) -> None:
+        _write_atomic(self.dir / "state.json", json.dumps(_redact(obj), sort_keys = True, default = str))
+
+    def complete(self, result: dict) -> None:
+        """Durable first, local second; ``complete.json`` exists only after every checksum verified."""
+        result = dict(result)
+        result.setdefault(
+            "cost",
+            self._store.cell_cost(self._identity["case"], self._identity["context"], self._identity["policy"]),
+        )
+        _write_atomic(self.dir / "result.json", json.dumps(_redact(result), sort_keys = True, default = str))
+        files = {name: _sha256_file(self.dir / name) for name in _attempt_files(self.dir)}
+        manifest = json.dumps({"files": files, "attempt": self.number, **self._hashes}, sort_keys = True)
+        durable = self._store.durable_attempt_dir(self.dir)
+        if durable is not None:
+            self._store.require_mounted()
+            if durable.exists():
+                raise RuntimeError(f"durable attempt directory already exists, refusing to overwrite: {durable}")
+            _copy_attempt(self.dir, durable)
+            if not _verifies(durable, files):
+                raise RuntimeError(f"durable copy of {self.dir} failed checksum verification")
+            _write_atomic(durable / "complete.json", manifest)
+        _write_atomic(self.dir / "complete.json", manifest)
+        marker = self.dir / "interrupted.json"
+        if marker.exists():
+            marker.unlink()
+
+
+class ArtifactStore:
+    def __init__(self, experiment_dir: Path, durable_root: Optional[Path], *, experiment_id: Optional[str] = None):
+        self.experiment_dir = Path(experiment_dir)
+        self.durable_root = Path(durable_root) if durable_root else None
+        self.experiment_id = experiment_id or self.experiment_dir.name
+
+    def _cell(self, case_id: str, context: str, policy: str) -> Path:
+        return self.experiment_dir / "cases" / case_id / context / policy
+
+    def _durable_cell(self, case_id: str, context: str, policy: str) -> Optional[Path]:
+        if self.durable_root is None:
+            return None
+        return self.durable_root / self.experiment_id / "cases" / case_id / context / policy
+
+    def _attempts(self, case_id: str, context: str, policy: str, *, local_only: bool = False) -> list[tuple[int, Path]]:
+        """Attempt dirs from both sides; a number present on both sides resolves to the local one."""
+        roots = [self._cell(case_id, context, policy)]
+        durable = None if local_only else self._durable_cell(case_id, context, policy)
+        if durable is not None:
+            roots.append(durable)
+        found: dict[int, Path] = {}
+        for root in roots:
+            for path in root.glob("attempt-*"):
+                suffix = path.name[len("attempt-") :]
+                if path.is_dir() and suffix.isdigit():
+                    found.setdefault(int(suffix), path)
+        return sorted(found.items())
+
+    def _all_attempt_dirs(self, case_id: str, context: str, policy: str) -> list[Path]:
+        paths = [p for _, p in self._attempts(case_id, context, policy)]
+        durable = self._durable_cell(case_id, context, policy)
+        if durable is not None:
+            paths += [p for p in durable.glob("attempt-*") if p.is_dir() and p not in paths]
+        return paths
+
+    def durable_attempt_dir(self, local: Path) -> Optional[Path]:
+        if self.durable_root is None:
+            return None
+        return self.durable_root / self.experiment_id / local.relative_to(self.experiment_dir)
+
+    def require_mounted(self) -> None:
+        """check_durable_root creates durable_root. If it is gone, so is the Drive mount, and a
+        copy would create the folders on /content and look saved."""
+        if self.durable_root is not None and not self.durable_root.is_dir():
+            raise RuntimeError(f"{self.durable_root} is missing; is Drive mounted? (check_durable_root creates it)")
+
+    def begin(
+        self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str, suite: str = ""
+    ) -> Attempt:
+        earlier = self._attempts(case_id, context, policy)
+        number = earlier[-1][0] + 1 if earlier else 1
+        for old, path in self._attempts(case_id, context, policy, local_only = True):
+            if not (path / "complete.json").exists():
+                _write_atomic(path / "interrupted.json", json.dumps({"attempt": old, "marked_at": time.time()}))
+        directory = self._cell(case_id, context, policy) / f"attempt-{number}"
+        (directory / "requests").mkdir(parents = True)
+        identity = {
+            "experiment": self.experiment_id, "suite": suite, "case": case_id,
+            "policy": policy, "context": context,
+        }
+        return Attempt(self, directory, number, identity, {"case_hash": case_hash, "config_hash": config_hash})
+
+    def completed_attempt(
+        self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str
+    ) -> Optional[Path]:
+        """The newest attempt (either side) whose completion manifest matches and verifies."""
+        best: Optional[tuple[int, Path]] = None
+        for path in self._all_attempt_dirs(case_id, context, policy):
+            try:
+                done = json.loads((path / "complete.json").read_text(encoding = "utf-8"))
+                if done["case_hash"] == case_hash and done["config_hash"] == config_hash:
+                    if _verifies(path, done["files"]) and "result.json" in done["files"]:
+                        number = int(done.get("attempt") or 0)
+                        if best is None or number > best[0]:
+                            best = (number, path)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return best[1] if best else None
+
+    def is_completed(self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str) -> bool:
+        return self.completed_attempt(case_id, context, policy, case_hash = case_hash, config_hash = config_hash) is not None
+
+    def cell_cost(self, case_id: str, context: str, policy: str) -> dict:
+        """Cost over every attempt, failed ones included. Unknown usage is counted, never zero."""
+        cost = {
+            "attempts": 0, "calls": 0, "calls_with_unknown_usage": 0, "calls_with_unknown_elapsed": 0,
+            "prompt_tokens": 0, "completion_tokens": 0, "elapsed_s": 0.0,
+        }
+        for _, path in self._attempts(case_id, context, policy):
+            cost["attempts"] += 1
+            log = path / "calls.jsonl"
+            if not log.exists():
+                continue
+            for line in log.read_text(encoding = "utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                cost["calls"] += 1
+                elapsed = row.get("elapsed_s")
+                if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+                    cost["elapsed_s"] += float(elapsed)
+                else:
+                    cost["calls_with_unknown_elapsed"] += 1
+                usage = row.get("usage")
+                usage = usage if isinstance(usage, dict) else {}
+                if not all(_is_count(usage.get(k)) for k in _USAGE_FIELDS):
+                    cost["calls_with_unknown_usage"] += 1
+                for key in _USAGE_FIELDS:
+                    if _is_count(usage.get(key)):
+                        cost[key] += usage[key]
+        return cost
+
+    def save_originals(self, case_id: str, originals: dict[str, CappedText]) -> Path:
+        """Uncapped tool text for the record; lives beside the run, never under the Studio home."""
+        path = self.experiment_dir / "originals" / f"{case_id}.json"
+        text = json.dumps({k: dataclasses.asdict(v) for k, v in originals.items()}, sort_keys = True, indent = 1)
+        _write_atomic(path, text)
+        if self.durable_root is not None:
+            self.require_mounted()
+            _write_atomic(self.durable_root / self.experiment_id / "originals" / f"{case_id}.json", text)
+        return path
+
+
+def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: dict[str, str]) -> Path:
+    tags = {}
+    for path in sorted(Path(preflight_dir).glob("*.json")):
+        status = json.loads(path.read_text(encoding = "utf-8")).get("status")
+        tag = status.get("llama_cpp_installed_tag") if isinstance(status, dict) else None
+        if not tag:
+            raise ValueError(f"{path.name} has no status.llama_cpp_installed_tag")
+        tags[path.name] = tag
+    if not tags:
+        raise ValueError(f"no preflight reports in {preflight_dir}")
+    if len(set(tags.values())) != 1:
+        raise ValueError(f"preflight reports disagree on llama_cpp_installed_tag: {tags}")
+    manifest = {
+        "commit": commit,
+        "model": {
+            "repo": config.model.repo,
+            "gguf_variant": config.model.gguf_variant,
+            "revision": config.model.revision,
+        },
+        "llama_cpp_installed_tag": next(iter(tags.values())),
+        "seed": config.runtime.seed,
+        "cases": dict(cases),
+        "config_hash": config_hash(config),
+        "full_margin_rule": FULL_MARGIN_RULE,
+    }
+    path = config.experiment_dir / "manifest.json"
+    sides = [path]
+    if config.durable_root is not None:
+        sides.append(Path(config.durable_root) / config.experiment_id / "manifest.json")
+    existing = next((json.loads(p.read_text(encoding = "utf-8")) for p in sides if p.exists()), None)
+    if existing is not None:
+        differing = sorted(
+            k for k in set(existing) | set(manifest)
+            if k != "cases" and existing.get(k) != manifest.get(k)
+        )
+        old_cases = existing.get("cases", {})
+        differing += sorted(
+            f"cases.{k}" for k, v in manifest["cases"].items() if k in old_cases and old_cases[k] != v
+        )
+        if differing:
+            raise ValueError(f"manifest already exists and differs in: {', '.join(differing)}")
+        manifest["cases"] = {**old_cases, **manifest["cases"]}
+        if manifest == existing and all(p.exists() for p in sides):
+            return path
+    text = json.dumps(manifest, sort_keys = True, indent = 1)
+    for side in sides:
+        _write_atomic(side, text)
+    return path
+
+
+# --- smoke: the Day 2 gate ----------------------------------------------------------------
+
+# Cells per constrained context, in run order. Native cells lead so an interrupted run's
+# second cell is a Native one (the interrupt cell checks its thread ids differ). Mask runs
+# only on smoke-tool, the one case with source tools. constrained_b repeats the tool cases
+# and the controls, plus recall Native and Summary so check 6 has real Summary calls there.
+SMOKE_MATRIX: dict[str, tuple[tuple[str, str], ...]] = {
+    "constrained_a": (
+        ("smoke-short", "native"),
+        ("smoke-recall", "native"),
+        ("smoke-recall", "trim"),
+        ("smoke-recall", "summary"),
+        ("smoke-short", "trim"),
+        ("smoke-tool", "native"),
+        ("smoke-tool", "trim"),
+        ("smoke-tool", "mask"),
+        ("smoke-tool", "summary"),
+        ("smoke-tool-negative", "native"),
+        ("smoke-forced", "native"),
+        ("smoke-three-checkpoints", "native"),
+    ),
+    "constrained_b": (
+        ("smoke-short", "native"),
+        ("smoke-tool", "native"),
+        ("smoke-tool", "trim"),
+        ("smoke-tool", "mask"),
+        ("smoke-tool", "summary"),
+        ("smoke-tool-negative", "native"),
+        ("smoke-short", "trim"),
+        ("smoke-recall", "native"),
+        ("smoke-recall", "summary"),
+    ),
+}
+SMOKE_SCOPES = (*CONSTRAINED, "full")
+# Forced compaction is a Native mechanism; Full has nothing to force.
+_FULL_SKIPS = ("smoke-forced",)
+GOOD_STATUSES = ("completed", "cannot_fit")
+TERMINAL_STATUSES = ("completed", "failed", "cannot_fit", "invalid_protocol")
+_GENERATIONS = ("bookkeeping", "final", "summary")
+_RECALL_TAG = "<recalled_conversation>"
+_RECALL_BLOCK = re.compile(r"<recalled_conversation>.*?</recalled_conversation>", re.S)
+SUMMARY_PROMPT_PATH = Path(__file__).resolve().parent / "configs" / "summary_prompt.txt"
+
+
+def smoke_cells(config: Config, scope: str) -> list[tuple[str, str, str]]:
+    """``(case_id, context, policy)`` for one ``smoke --context`` scope, configured policies only.
+    Full cells name the constrained context whose capped source they replay."""
+    if scope != "full":
+        return [(case_id, scope, policy) for case_id, policy in SMOKE_MATRIX[scope] if policy in config.policies]
+    if "full" not in config.policies:
+        return []
+    cells: list[tuple[str, str, str]] = []
+    for context in CONSTRAINED:
+        for case_id, _ in SMOKE_MATRIX[context]:
+            cell = (case_id, context, "full")
+            if case_id not in _FULL_SKIPS and cell not in cells:
+                cells.append(cell)
+    return cells
+
+
+class LiveCounter:
+    """Token counts from Studio's own template and tokenizer (``count_tokens``), carrying the
+    thinking, tool-history and thread fields of the request being priced, so a count and the
+    request it prices cannot disagree about framing."""
+
+    BUSY = "generation is in progress"
+    RETRIES = 10
+
+    def __init__(
+        self, client, *, max_tokens: int, thread_id: Optional[str] = None, log: Optional[CallLog] = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.client = client
+        self.sleep = sleep
+        self.max_tokens = max_tokens
+        self.thread_id = thread_id
+        self.log = log
+        self.round: Optional[int] = None
+        self._empty: Optional[int] = None
+
+    def payload(self, messages: list[dict]) -> dict:
+        wire = _wire(messages)
+        body: dict[str, Any] = {"messages": wire, "max_tokens": self.max_tokens, "enable_thinking": False}
+        if has_tool_history(wire):
+            body["studio_tool_history"] = True
+        if self.thread_id:
+            body["thread_id"] = self.thread_id
+        else:
+            body["enable_tools"] = False  # as the baseline payload it prices
+        return body
+
+    def _count_tokens(self, body: dict) -> Any:
+        """Studio refuses to count (503) while a generation runs, e.g. one a killed client left
+        behind; wait for it with exponential backoff (1 s doubling, capped at 15 s), 10 retries."""
+        delay = 1.0
+        for attempt in range(self.RETRIES + 1):
+            try:
+                return self.client.count_tokens(body)
+            except AdapterError as exc:
+                if self.BUSY not in str(exc) or attempt == self.RETRIES:
+                    raise
+                self.sleep(delay)
+                delay = min(15.0, delay * 2)
+
+    def count(self, messages: list[dict], *, log: bool = True) -> int:
+        body = self.payload(messages)
+        started = time.monotonic()
+        reply = self._count_tokens(body)
+        tokens = reply.get("input_tokens") if isinstance(reply, dict) else None
+        if not _is_count(tokens):
+            raise AdapterError(f"count_tokens returned no integer input_tokens: {str(reply)[:300]}")
+        if log and self.log is not None:
+            self.log(
+                {
+                    "purpose": "count", "round": self.round, "request": body, "output": "", "tokens": tokens,
+                    "usage": "unknown", "context_truncation": None, "error": None,
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                }
+            )
+        return tokens
+
+    def count_text(self, text: str) -> int:
+        """Tokens ``text`` adds as message content: count of [user: text] minus [user: ""]."""
+        if self._empty is None:
+            self._empty = self.count([{"role": "user", "content": ""}])
+        return self.count([{"role": "user", "content": text}]) - self._empty
+
+
+class CaptureLog:
+    """Read side of ``studio_server.install_capture_hook``'s JSONL: line i is the i-th payload
+    llama-server received. A call's captures are the lines added while it ran (calls are
+    sequential with one slot)."""
+
+    def __init__(self, path: Optional[Path]):
+        self.path = Path(path) if path else None
+
+    def position(self) -> Optional[int]:
+        if self.path is None:
+            return None
+        if not self.path.exists():
+            return 0
+        with open(self.path, "rb") as handle:
+            return sum(1 for _ in handle)
+
+    def read(self, start: Optional[int], end: Optional[int]) -> list[dict]:
+        if self.path is None or start is None or end is None or end <= start or not self.path.exists():
+            return []
+        rows = []
+        with open(self.path, encoding = "utf-8") as handle:
+            for index, line in enumerate(handle):
+                if index >= end:
+                    break
+                if index >= start:
+                    rows.append(json.loads(line))
+        return rows
+
+
+def _tool_evidence(case: Case, originals: dict[str, CappedText]) -> dict[str, dict]:
+    """What the gate needs to recognise each capped tool result in a payload: the capped text
+    and its hash, its first and last lines (a fold keeps those), and a slice from the centre of
+    the omitted middle, which must never reach Studio."""
+    by_id = {m["id"]: m for m in case.source}
+    out: dict[str, dict] = {}
+    for message_id, capped in originals.items():
+        lines = [line for line in capped.text.split("\n") if line.strip()]
+        entry = {
+            "capped": capped.capped,
+            "original_tokens": capped.original_tokens,
+            "final_tokens": capped.final_tokens,
+            "capped_sha256": hashlib.sha256(capped.text.encode("utf-8")).hexdigest(),
+            "capped_text": capped.text,
+            "head_line": lines[0] if lines else "",
+            "tail_line": lines[-1] if lines else "",
+            "omitted_middle": None,
+        }
+        if capped.capped:
+            original = by_id[message_id]["content"]
+            head = (len(original) - capped.omitted_chars + 1) // 2
+            middle = original[head : head + capped.omitted_chars]
+            centre = len(middle) // 2
+            entry["omitted_middle"] = middle[max(0, centre - 32) : centre + 32]
+        out[message_id] = entry
+    return out
+
+
+def _dropped_without_checkpoint(truncation: Optional[dict]) -> bool:
+    """A dropped-messages notice without the checkpoint key is passthrough truncation, not Native."""
+    t = truncation or {}
+    return _int0(t.get("dropped_messages")) > 0 and "checkpoint" not in t
+
+
+_CONTEXT_ERROR = re.compile(r"context|overflow|too long|exceed|too many tokens", re.I)
+
+
+class StudioUnavailable(RuntimeError):
+    """Studio answered a call with a 5xx: infrastructure, so the attempt stays incomplete."""
+
+
+def classify_studio_error(error: Any, request: Optional[dict]) -> str:
+    """What a Studio-answered error does to a cell (ruling R21).
+
+    ``infrastructure`` (HTTP >= 500: leave the attempt incomplete, resume retries it);
+    ``cannot_fit`` (a context or overflow error on a baseline, which asked for exactly that
+    error instead of truncation); ``invalid_protocol`` (any other 4xx: the harness sent a request
+    Studio rejects); ``failed`` (an error with no HTTP status, e.g. mid-stream, not a context error).
+    """
+    detail = error if isinstance(error, dict) else {"message": str(error)}
+    status = detail.get("http_status")
+    status = status if _is_count(status) else None
+    baseline = (request or {}).get("context_overflow") == "error"
+    contextual = bool(_CONTEXT_ERROR.search(_canonical({k: v for k, v in detail.items() if k != "http_status"})))
+    if status is not None and status >= 500:
+        return "infrastructure"
+    if baseline and contextual and (status is None or 400 <= status < 500):
+        return "cannot_fit"
+    if status is not None and 400 <= status < 500:
+        return "invalid_protocol"
+    return "failed"
+
+
+def _int0(value: Any) -> int:
+    return value if _is_count(value) else 0
+
+
+class SmokeRun:
+    """One ``smoke --context`` invocation: run the scope's cells into the ArtifactStore, then
+    rebuild ``smoke/gate.json`` from everything saved so far (all scopes)."""
+
+    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines = running_llama_server_cmdlines):
+        self.config = config
+        self.client = client
+        self.capture = CaptureLog(capture_log)
+        self.cmdlines = cmdlines
+        self.store = ArtifactStore(config.experiment_dir, config.durable_root, experiment_id = config.experiment_id)
+        cases, self.answers = smoke_cases(config.runtime.seed)
+        self.cases = {case.case_id: case for case in cases}
+        self.config_digest = config_hash(config)
+        self.summary_prompt = SUMMARY_PROMPT_PATH.read_text(encoding = "utf-8")
+        self.smoke_dir = config.experiment_dir / "smoke"
+        self.failures: list[dict] = []
+        self.completed = 0
+
+    # bookkeeping
+
+    def _write(self, relative: str, obj: Any) -> Path:
+        text = json.dumps(obj, sort_keys = True, indent = 1, default = str, ensure_ascii = False)
+        path = self.smoke_dir / relative
+        _write_atomic(path, text)
+        if self.config.durable_root is not None:
+            _write_atomic(Path(self.config.durable_root) / self.config.experiment_id / "smoke" / relative, text)
+        return path
+
+    def _done(self, case: Case, context: str, policy: str) -> bool:
+        return self.store.is_completed(
+            case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest
+        )
+
+    def _logger(self, attempt: Attempt) -> CallLog:
+        """Log the call, then copy the payloads llama-server received for it into the attempt,
+        so the evidence travels with the result (and its checksums) instead of a /content log."""
+
+        def log(record: dict) -> None:
+            call_id = attempt.log_call(record)
+            capture = record.get("capture")
+            rows = self.capture.read(capture.get("start"), capture.get("end")) if isinstance(capture, dict) else []
+            if rows:
+                with open(attempt.dir / "captures.jsonl", "a", encoding = "utf-8") as handle:
+                    for offset, row in enumerate(rows):
+                        handle.write(_canonical({**row, "call_id": call_id, "line": capture["start"] + offset}) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+        return log
+
+    def _infra(self, where: dict, exc: BaseException) -> None:
+        failure = {**where, "error": f"{type(exc).__name__}: {exc}"}
+        self.failures.append(failure)
+        print(f"INFRA FAILURE {failure}", file = sys.stderr, flush = True)
+
+    # cells
+
+    def _replay(self, case, ctx, policy, source, counter, log, attempt):
+        position = self.capture.position
+        if policy == "native":
+            return NativeReplay(
+                self.client, case, ctx, self.config, log,
+                source = source, thread_id = attempt.thread_id, capture_position = position,
+            )
+        if policy == "full":
+            return FullReplay(self.client, case, self.config, log, source = source, capture_position = position)
+        return OfflineReplay(
+            case, ctx, policy, lambda messages: counter.count(messages, log = False), self.client.stream_completion,
+            log, self.config.tuning, source = source, count_text = counter.count_text, runtime = self.config.runtime,
+            summary_prompt = self.summary_prompt, capture_position = position,
+        )
+
+    def _run_cell(self, case: Case, ctx: ContextConfig, policy: str) -> bool:
+        """Run one cell to a terminal status. Returns False (attempt left incomplete, so resume
+        retries it under a new attempt) on an infrastructure exception."""
+        where = {"case": case.case_id, "context": ctx.name, "policy": policy}
+        try:
+            attempt = self.store.begin(
+                case.case_id, ctx.name, policy,
+                case_hash = case_hash(case), config_hash = self.config_digest, suite = case.suite,
+            )
+        except Exception as exc:  # noqa: BLE001 - infrastructure: report and continue
+            self._infra(where, exc)
+            return False
+        log = self._logger(attempt)
+        max_tokens = self.config.full.max_output_tokens if policy == "full" else ctx.max_output_tokens
+        counter = LiveCounter(self.client, max_tokens = max_tokens, log = log)
+        thread_id = attempt.thread_id if policy == "native" else None
+        result: dict[str, Any] = {
+            **where, "attempt": attempt.number, "thread_id": thread_id, "tags": list(case.tags),
+            "forced": "smoke-forced" in case.tags, "tuning": dataclasses.asdict(replay_tuning(self.config.tuning)),
+            "prediction": None, "score": None, "checker": self.answers[case.case_id].checker,
+        }
+        replay = None
+        raw: list[int] = []
+        try:
+            attempt.save_state({**where, "attempt": attempt.number, "thread_id": thread_id})
+            source, originals = prepare_case(case, ctx, counter.count_text)
+            self.store.save_originals(f"{case.case_id}.{ctx.name}", originals)
+            result["tool_evidence"] = _tool_evidence(case, originals)
+            replay = self._replay(case, ctx, policy, source, counter, log, attempt)
+            messages = _with_system(case, source)
+            offset = len(messages) - len(source)
+            for index in range(len(case.rounds)):
+                if policy == "native":
+                    # The uncompacted branch this round sends, priced like a baseline: fixture size.
+                    counter.round = index
+                    raw.append(counter.count(messages[: case.rounds[index] + 1 + offset]))
+                replay.observe(index)
+            if policy == "native":
+                counter.round = None
+                result["source_tokens"] = counter.count(messages + [_probe_message(case.probe, messages)])
+            prediction = replay.answer(case.probe)
+            result["prediction"] = prediction
+            result["score"] = check_answer(self.answers[case.case_id], prediction)
+            status = "completed"
+        except CannotFit as exc:
+            status = "cannot_fit"
+            result["cannot_fit"] = {"message": str(exc), **exc.detail}
+        except ReplayError as exc:
+            status = classify_studio_error(exc.record.get("error"), exc.record.get("request"))
+            if status == "infrastructure":
+                self._infra({**where, "attempt": attempt.number}, StudioUnavailable(f"{exc}"))
+                return False
+            result["error"] = exc.record.get("error")
+            result["failed_call"] = {"purpose": exc.record.get("purpose"), "round": exc.record.get("round")}
+            if status == "cannot_fit":
+                result["cannot_fit"] = {"reason": "studio_context_error", "error": exc.record.get("error")}
+        except Exception as exc:  # noqa: BLE001 - infrastructure: leave incomplete, continue
+            self._infra({**where, "attempt": attempt.number}, exc)
+            return False
+        rounds = [dict(r) for r in (replay.round_records if replay else [])]
+        for record, tokens in zip(rounds, raw):
+            record["raw_tokens"] = tokens
+        result["rounds"] = rounds
+        if policy == "native" and any(_dropped_without_checkpoint(r.get("reported_truncation")) for r in rounds):
+            status = "invalid_protocol"
+        result["status"] = status
+        try:
+            attempt.complete(result)
+        except Exception as exc:  # noqa: BLE001
+            self._infra({**where, "attempt": attempt.number}, exc)
+            return False
+        print(f"{case.case_id} / {ctx.name} / {policy}: {status}, score {result['score']}", flush = True)
+        return True
+
+    def completed_result(self, case: Case, context: str, policy: str) -> Optional[dict]:
+        directory = self.store.completed_attempt(
+            case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest
+        )
+        if directory is None:
+            return None
+        return json.loads((directory / "result.json").read_text(encoding = "utf-8"))
+
+    def _reuse_cell(self, case: Case, context: str, source_context: str) -> bool:
+        """A tool-free case's Full result serves every context; a failed first cell fails the
+        reused ones too, recorded as such rather than silently copied."""
+        where = {"case": case.case_id, "context": context, "policy": "full"}
+        first = self.completed_result(case, source_context, "full")
+        if first is None:
+            self._infra(where, RuntimeError(f"the {source_context} Full cell it reuses has no completed result"))
+            return False
+        status = first.get("status") if first.get("status") in TERMINAL_STATUSES else "failed"
+        result = {
+            **where, "status": status, "reused_from": source_context, "prediction": first.get("prediction"),
+            "score": first.get("score"), "checker": first.get("checker"), "tags": list(case.tags), "forced": False,
+        }
+        if status != "completed":
+            result["status"] = "failed"
+            result["reuse_failure"] = f"the {source_context} Full cell this reuses ended {first.get('status')}"
+        try:
+            attempt = self.store.begin(
+                case.case_id, context, "full",
+                case_hash = case_hash(case), config_hash = self.config_digest, suite = case.suite,
+            )
+            attempt.complete({**result, "attempt": attempt.number})
+        except Exception as exc:  # noqa: BLE001
+            self._infra(where, exc)
+            return False
+        print(f"{case.case_id} / {context} / full: {result['status']} (reused from {source_context})", flush = True)
+        return True
+
+    # scopes
+
+    def _oversized(self, ctx: ContextConfig) -> None:
+        """Check 5's probe: one baseline far past the budget. Studio must refuse it."""
+        parts: list[str] = []
+        while sum(map(len, parts)) < 3 * ctx.context_length * CHARS_PER_TOKEN:
+            parts.append(filler_turn(len(parts))[1])
+        messages = [{"role": "user", "content": "".join(parts) + "\nSummarize everything above."}]
+        tokens = LiveCounter(self.client, max_tokens = ctx.max_output_tokens).count(messages)
+        payload = baseline_completion_payload(
+            messages, max_tokens = ctx.max_output_tokens, seed = self.config.runtime.seed,
+            temperature = self.config.runtime.temperature,
+        )
+        result, elapsed, capture = _timed(self.client.stream_completion, payload, self.capture.position)
+        record = _call_record("oversized", None, payload, result, elapsed)
+        record.update(
+            capture = capture, captures = self.capture.read(capture["start"], capture["end"]),
+            counted_tokens = tokens, prompt_budget = ctx.prompt_budget,
+        )
+        self._write(f"{ctx.name}/oversized.json", record)
+
+    def _cells(self, todo: list[tuple[Case, str, Callable[[], bool], str]], *, resume: bool, stop_after: Optional[int]) -> bool:
+        """Run cells in order; returns whether ``stop_after`` stopped the run early."""
+        for case, context, run, policy in todo:
+            if resume and self._done(case, context, policy):
+                continue
+            if stop_after is not None and self.completed >= stop_after:
+                return True
+            if run():
+                self.completed += 1
+        return False
+
+    def _run_constrained(self, scope: str, cells, record: dict, *, resume: bool, stop_after: Optional[int]) -> Optional[bool]:
+        ctx = self.config.contexts[scope]
+        status = self.client.status()
+        problems = verify_loaded_status(status, context_length = ctx.context_length)
+        record.update(loaded_status = status, status_problems = problems)
+        if problems:
+            print(f"{scope}: the loaded model is not {ctx.context_length} as required; run preflight --context {scope}:", file = sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file = sys.stderr)
+            return None
+        todo = []
+        for case_id, context, policy in cells:
+            case = self.cases[case_id]
+            todo.append((case, context, lambda case = case, policy = policy: self._run_cell(case, ctx, policy), policy))
+        stopped = self._cells(todo, resume = resume, stop_after = stop_after)
+        if not stopped:
+            try:
+                self._oversized(ctx)
+            except Exception as exc:  # noqa: BLE001
+                self._infra({"context": scope, "probe": "oversized"}, exc)
+        return stopped
+
+    def _measure_longest(self, cells) -> list[dict]:
+        log_path = self.smoke_dir / "full" / "longest_counts.jsonl"
+        log_path.parent.mkdir(parents = True, exist_ok = True)
+
+        def log(record: dict) -> None:
+            text = json.dumps(record.get("request"), sort_keys = True, default = str)
+            row = {k: v for k, v in record.items() if k != "request"}
+            row["request_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            with open(log_path, "a", encoding = "utf-8") as handle:
+                handle.write(_canonical(row) + "\n")
+
+        measures = []
+        for case_id, context, _ in cells:
+            case = self.cases[case_id]
+            counter = LiveCounter(self.client, max_tokens = self.config.full.max_output_tokens, log = log)
+            source, _ = prepare_case(case, self.config.contexts[context], counter.count_text)
+            messages = _with_system(case, source)
+            tokens = counter.count(messages + [_probe_message(case.probe, messages)])
+            measures.append({"case": case_id, "context": context, "tokens": tokens})
+        return measures
+
+    def _run_full(self, cells, record: dict, *, resume: bool, stop_after: Optional[int]) -> Optional[bool]:
+        """Count the longest smoke input with the loaded model, load Full at the derived size,
+        verify what ran, then replay the plan_full_runs cells as baselines."""
+        output = self.config.full.max_output_tokens
+        measures = self._measure_longest(cells)
+        longest = max(measures, key = lambda m: m["tokens"])
+        derived = derive_full_context(longest["tokens"], output)
+        size = self.config.full.context_length or derived
+        problems = []
+        if size < longest["tokens"] + output:
+            problems.append(f"full.context_length {size} is below the longest input {longest['tokens']} plus {output} output")
+        started = time.time()
+        reply = self.client.load(load_payload(self.config.model.repo, self.config.model.gguf_variant, context_length = size))
+        load_seconds = time.time() - started
+        status = self.client.status()
+        problems += verify_loaded_status(status, context_length = size)
+        cmdlines = self.cmdlines()
+        if len(cmdlines) != 1:
+            problems.append(f"expected one llama-server process, found {len(cmdlines)}")
+        else:
+            problems += llama_server_flag_problems(cmdlines[0], context_length = size)
+        load = {
+            "longest_tokens": longest["tokens"], "longest_cell": f"{longest['case']}/{longest['context']}",
+            "margin": full_margin(longest["tokens"]), "margin_rule": FULL_MARGIN_RULE,
+            "derived_context_length": derived, "context_length": size, "max_output_tokens": output,
+            "measures": measures, "load_seconds": round(load_seconds, 1), "load_reply": reply,
+            "status": status, "llama_server_cmdlines": cmdlines, "problems": problems,
+        }
+        self._write("full/load.json", load)
+        print(f"full: longest {load['longest_cell']} = {longest['tokens']} tokens, loaded {size}", flush = True)
+        if problems:
+            for problem in problems:
+                print(f"  - {problem}", file = sys.stderr)
+            return False
+        plan = plan_full_runs([(self.cases[case_id], context) for case_id, context, _ in cells])
+        self._write("full/plan.json", plan)
+        todo = []
+        for entry in plan:
+            case, context = self.cases[entry["case_id"]], entry["context"]
+            if entry["run"]:
+                run = lambda case = case, context = context: self._run_cell(case, self.config.contexts[context], "full")
+            else:
+                run = lambda case = case, context = context, src = entry["reused_from"]: self._reuse_cell(case, context, src)
+            todo.append((case, context, run, "full"))
+        return self._cells(todo, resume = resume, stop_after = stop_after)
+
+    def execute(self, scope: str, *, resume: bool = False, stop_after: Optional[int] = None) -> int:
+        cells = smoke_cells(self.config, scope)
+        if not cells:
+            print(f"no {scope} cells: the configured policies leave nothing to run", file = sys.stderr)
+            return 1
+        done = [cell for cell in cells if self._done(self.cases[cell[0]], cell[1], cell[2])]
+        if done and not resume:
+            print(
+                f"{len(done)} {scope} cell(s) already completed (first {'/'.join(done[0])}); pass --resume "
+                "to skip them, or use a new experiment_id. Nothing is scored twice.",
+                file = sys.stderr,
+            )
+            return 2
+        record: dict[str, Any] = {"scope": scope, "started": time.time(), "resume": resume, "stop_after": stop_after}
+        try:
+            if scope == "full":
+                stopped = self._run_full(cells, record, resume = resume, stop_after = stop_after)
+            else:
+                stopped = self._run_constrained(scope, cells, record, resume = resume, stop_after = stop_after)
+        except Exception as exc:  # noqa: BLE001 - e.g. Studio gone before any cell
+            self._infra({"context": scope}, exc)
+            stopped = False
+        if stopped is None:
+            return 1
+        record.update(
+            finished = time.time(), stopped_early = stopped, cells_completed = self.completed,
+            infra_failures = self.failures,
+        )
+        self._write(f"{scope}/run.json", record)
+        gate = evaluate_gate(
+            collect_smoke_evidence(self.config, self.store), cases = self.cases, answers = self.answers,
+            config = self.config,
+        )
+        path = self._write("gate.json", gate)
+        mine = [e for e in gate["entries"] if e["scope"] == scope]
+        for entry in mine:
+            print(f"{'PASS' if entry['passed'] else 'FAIL'} {entry['check']} [{scope}]", flush = True)
+        print(f"gate: {path} ({'all pass' if gate['passed'] else 'not yet all pass: ' + ', '.join(gate['failed'])})")
+        if self.failures:
+            return 1
+        if stopped:
+            print(f"stopped after {self.completed} cell(s) as asked; the gate is partial")
+            return 0
+        return 0 if all(e["passed"] for e in mine) else 1
+
+
+# --- smoke evidence and gate ----------------------------------------------------------------
+
+
+def _read_json(path: Path) -> Optional[Any]:
+    try:
+        return json.loads(path.read_text(encoding = "utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _read_smoke(config: Config, relative: str) -> Optional[dict]:
+    """Local copy first, then the durable one (after a runtime restart only Drive survives)."""
+    sides = [config.experiment_dir / "smoke" / relative]
+    if config.durable_root is not None:
+        sides.append(Path(config.durable_root) / config.experiment_id / "smoke" / relative)
+    for path in sides:
+        data = _read_json(path)
+        if isinstance(data, dict):
+            return {**data, "path": str(path)}
+    return None
+
+
+def _load_calls(directory: Path) -> list[dict]:
+    captures: dict[str, list[dict]] = {}
+    capture_file = directory / "captures.jsonl"
+    if capture_file.exists():
+        for line in capture_file.read_text(encoding = "utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                captures.setdefault(row.get("call_id"), []).append(row)
+    calls = []
+    log = directory / "calls.jsonl"
+    if log.exists():
+        for line in log.read_text(encoding = "utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            row["request"] = _read_json(directory / row["request_path"]) if row.get("request_path") else None
+            # Generation payloads only: the passthrough hook also records /tokenize posts, and
+            # every check reads captures as "what llama-server was asked to generate from".
+            row["captures"] = generation_records(captures.get(row.get("call_id"), []))
+            calls.append(row)
+    return calls
+
+
+def collect_smoke_evidence(config: Config, store: Optional[ArtifactStore] = None) -> dict:
+    """Everything the gate reads, from disk: each cell's completed attempt (or its latest
+    incomplete one), with calls, request bodies and captured payloads, plus run records."""
+    store = store or ArtifactStore(config.experiment_dir, config.durable_root, experiment_id = config.experiment_id)
+    cases = {case.case_id: case for case in smoke_cases(config.runtime.seed)[0]}
+    digest = config_hash(config)
+    cells = []
+    for scope in SMOKE_SCOPES:
+        for case_id, context, policy in smoke_cells(config, scope):
+            directory = store.completed_attempt(
+                case_id, context, policy, case_hash = case_hash(cases[case_id]), config_hash = digest
+            )
+            result = _read_json(directory / "result.json") if directory else None
+            if directory is None:
+                attempts = store._attempts(case_id, context, policy)
+                directory = attempts[-1][1] if attempts else None
+            cells.append(
+                {
+                    "case": case_id, "context": context, "policy": policy, "scope": scope,
+                    "dir": str(directory) if directory else None, "result": result,
+                    "calls": _load_calls(directory) if directory else [],
+                }
+            )
+    runs = {scope: run for scope in SMOKE_SCOPES if (run := _read_smoke(config, f"{scope}/run.json"))}
+    oversized = {name: rec for name in CONSTRAINED if (rec := _read_smoke(config, f"{name}/oversized.json"))}
+    return {"cells": cells, "runs": runs, "oversized": oversized, "full": _read_smoke(config, "full/load.json")}
+
+
+def _entry(check: str, scope: str, passed: bool, evidence: Sequence[Optional[str]], detail: dict) -> dict:
+    return {
+        "check": check, "scope": scope, "passed": bool(passed),
+        "evidence": [str(p) for p in evidence if p], "detail": detail,
+    }
+
+
+def _find(cells: list[dict], case_id: str, policy: str, context: Optional[str] = None) -> Optional[dict]:
+    return next(
+        (c for c in cells if c["case"] == case_id and c["policy"] == policy and (context is None or c["context"] == context)),
+        None,
+    )
+
+
+def _result(cell: Optional[dict]) -> dict:
+    return (cell or {}).get("result") or {}
+
+
+def _calls(cell: Optional[dict], *purposes: str) -> list[dict]:
+    return [row for row in (cell or {}).get("calls") or [] if not purposes or row.get("purpose") in purposes]
+
+
+def _strings(obj: Any):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            yield from _strings(value)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            yield from _strings(value)
+
+
+def _payload_text(payload: Any) -> str:
+    """Every string in a payload, so text checks see message content and rendered prompts alike."""
+    return "\n".join(_strings(payload))
+
+
+def _has_tool(request: Optional[dict]) -> bool:
+    return any(m.get("role") == "tool" for m in (request or {}).get("messages") or [] if isinstance(m, dict))
+
+
+def _fit_summary(truncation: Optional[dict]) -> dict:
+    t = truncation or {}
+    return {
+        "reported": bool(t), "checkpoint": "checkpoint" in t, "checkpoint_started": t.get("checkpoint_started"),
+        "archived_messages": t.get("archived_messages"), "recalled_chunks": t.get("recalled_chunks"),
+        "dropped_messages": t.get("dropped_messages"), "fits": t.get("fits"),
+        "prompt_tokens_before": t.get("prompt_tokens_before"), "prompt_tokens_after": t.get("prompt_tokens_after"),
+    }
+
+
+def _where(cell: dict, row: dict) -> dict:
+    return {
+        "case": cell.get("case"), "context": cell.get("context"), "policy": cell.get("policy"),
+        "purpose": row.get("purpose"), "round": row.get("round"), "call_id": row.get("call_id"),
+    }
+
+
+def _check_cells(scope: str, cells: list[dict], expected) -> dict:
+    statuses = {}
+    for case_id, context, policy in expected:
+        cell = _find(cells, case_id, policy, context)
+        result = _result(cell)
+        if result:
+            statuses[f"{case_id}/{context}/{policy}"] = result.get("status")
+        else:
+            statuses[f"{case_id}/{context}/{policy}"] = "incomplete" if cell and cell.get("dir") else "missing"
+    bad = {key: value for key, value in statuses.items() if value not in GOOD_STATUSES}
+    # A baseline the harness counted as fitting but Studio refused for context: the harness count
+    # and Studio disagree, which blocks the configuration (ruling R23). Status stays cannot_fit.
+    disagreements = [
+        {"cell": f"{c['case']}/{c['context']}/{c['policy']}", "evidence": c.get("dir"),
+         "error": _result(c)["cannot_fit"].get("error")}
+        for c in cells
+        if isinstance(_result(c).get("cannot_fit"), dict) and _result(c)["cannot_fit"].get("reason") == "studio_context_error"
+    ]
+    reuse = {
+        f"{c['case']}/{c['context']}": _result(c).get("reuse_failure")
+        for c in cells if _result(c).get("reuse_failure")
+    }
+    return _entry(
+        "cells", scope, not bad and not disagreements, [c.get("dir") for c in cells],
+        {"statuses": statuses, "not_ok": bad, "count_disagreements": disagreements, "reuse_failures": reuse},
+    )
+
+
+_CARRY_BLOCK = re.compile(r"<carried_forward>(.*?)</carried_forward>", re.S | re.I)
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    return content if isinstance(content, str) else _payload_text(content)
+
+
+def _conversation_view(payload: Any) -> tuple[str, list[str]]:
+    """The payload's conversation text (non-system messages, recall blocks set aside) and the
+    items of Studio's carry block. The carry block is Native's own verbatim record of evicted
+    user turns in the system message (core/inference/checkpoint.py), so evicted text there is by
+    design; only its reappearance in the conversation is regrowth. A payload without a message
+    list (a rendered prompt) falls back to its whole text with both blocks removed."""
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if isinstance(messages, list):
+        system = "\n".join(_message_text(m) for m in messages if isinstance(m, dict) and m.get("role") in ("system", "developer"))
+        rest = "\n".join(_message_text(m) for m in messages if isinstance(m, dict) and m.get("role") not in ("system", "developer"))
+    else:
+        system = rest = _payload_text(payload)
+        rest = _CARRY_BLOCK.sub("", rest)
+    carried = [
+        line.strip() for block in _CARRY_BLOCK.findall(system) for line in block.splitlines()
+        if line.strip().startswith(("-", "*", "\u2022"))
+    ]
+    return _RECALL_BLOCK.sub("", rest), carried
+
+
+def _check_checkpoints(scope: str, cells: list[dict], case: Case) -> dict:
+    """Check 1: >= 3 natural resets; between resets no new reset and no evicted turn back in the
+    conversation of the final captured payload.
+
+    The evicted span is derived from each natural reset's own final payload: every source user
+    turn older than the oldest one still in its conversation (or than the round's own turn) is
+    gone. ``archived_messages`` is per request, not cumulative, so it cannot size the span."""
+    cell = _find(cells, case.case_id, "native")
+    raw = {r.get("round"): r.get("raw_tokens") for r in _result(cell).get("rounds") or []}
+    users = [(i, m["content"]) for i, m in enumerate(case.source) if m.get("role") == "user"]
+    rounds, problems = [], []
+    resets, boundary = 0, 0  # boundary: source index before which every user turn is evicted
+    for row in sorted(_calls(cell, "bookkeeping"), key = lambda r: r.get("round") or 0):
+        t = row.get("context_truncation") or {}
+        index = row.get("round")
+        forced = bool((row.get("request") or {}).get("compact_context"))
+        archived = _int0(t.get("archived_messages"))
+        natural = t.get("checkpoint_started") is True and archived > 0 and "checkpoint" in t and not forced
+        captures = row.get("captures") or []
+        conversation, carried = _conversation_view(captures[-1].get("payload")) if captures else ("", [])
+        info = {
+            "round": index, "raw_tokens": raw.get(index), "forced": forced, "natural_reset": natural,
+            "carried_forward_items": len(carried), **_fit_summary(t),
+        }
+        rounds.append(info)
+        if forced:
+            continue  # never counted, never judged here: check 8 owns forced compaction
+        if natural:
+            resets += 1
+            own = case.rounds[index] if isinstance(index, int) and 0 <= index < len(case.rounds) else 0
+            present = [i for i, text in users if text in conversation]
+            boundary = max(boundary, min(present + [own]))
+            info["evicted_user_turns"] = sum(1 for i, _ in users if i < boundary)
+            continue
+        if not resets:
+            continue
+        if t.get("checkpoint_started") is True:
+            problems.append(f"round {index}: checkpoint_started without a natural reset ({_fit_summary(t)})")
+        if not captures:
+            problems.append(f"round {index}: no captured payload")
+            continue
+        evicted = [text for i, text in users if i < boundary]
+        info["evicted_user_turns"] = len(evicted)
+        leaked = [text[:48] for text in evicted if text in conversation]
+        if leaked:
+            problems.append(f"round {index}: evicted turns back in the conversation: {leaked}")
+    if not _result(cell):
+        problems.insert(0, f"{case.case_id} native has no completed result")
+    if resets < 3:
+        problems.append(f"{resets} natural checkpoint(s), need 3; see raw_tokens per round (fixture may be under-sized)")
+    return _entry("1_three_checkpoints", scope, not problems, [(cell or {}).get("dir")],
+                  {"natural_resets": resets, "rounds": rounds, "problems": problems})
+
+
+def _check_recall_and_baselines(scope: str, cells: list[dict], pairs: set, oversized: Optional[dict]) -> dict:
+    """Check 2: Native recalls the planted fact; no baseline call carries a thread or ever has a
+    recalled block in what llama-server received."""
+    problems, violations = [], []
+    detail: dict[str, Any] = {}
+    recall = None
+    if ("smoke-recall", "native") in pairs:
+        recall = _find(cells, "smoke-recall", "native")
+        result = _result(recall)
+        detail["recall"] = {k: result.get(k) for k in ("status", "score", "prediction")}
+        if result.get("status") != "completed" or result.get("score") is not True:
+            problems.append("Native did not recall the planted fact")
+    baselines = [c for c in cells if c["policy"] != "native"]
+    rows = [(c, row) for c in baselines for row in c.get("calls") or []]
+    if oversized:
+        rows.append(({"case": "oversized-probe", "context": scope, "policy": "baseline"}, oversized))
+    for cell, row in rows:
+        request = row.get("request") or {}
+        for key in ("thread_id", "session_id"):
+            if key in request:
+                violations.append({**_where(cell, row), "problem": f"request carried {key}"})
+        for capture in row.get("captures") or []:
+            if _RECALL_TAG in _payload_text(capture.get("payload")):
+                violations.append({**_where(cell, row), "problem": f"captured payload holds {_RECALL_TAG}"})
+    detail.update(baseline_calls_checked = len(rows), violations = violations, problems = problems)
+    evidence = [c.get("dir") for c in [recall, *baselines] if c] + [(oversized or {}).get("path")]
+    return _entry("2_recall_and_clean_baselines", scope, not problems and not violations, evidence, detail)
+
+
+def _structured_tool(payload: Any, capped: str) -> bool:
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    seen: set = set()
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            seen.add(call.get("id"))
+        if message.get("role") == "tool" and message.get("content") == capped and message.get("tool_call_id") in seen:
+            return True
+    return False
+
+
+def _tool_mode(captures: list[dict], evidence: dict) -> Optional[str]:
+    """How the capped tool text reached llama-server: as a call/result pair, verbatim in a
+    rendered prompt, or folded (Studio keeps first and last lines); None if absent."""
+    payloads = [c.get("payload") for c in captures]
+    if any(_structured_tool(p, evidence["capped_text"]) for p in payloads):
+        return "structured"
+    texts = [_payload_text(p) for p in payloads]
+    if any(evidence["capped_text"] in t for t in texts):
+        return "verbatim"
+    if evidence["head_line"] and any(evidence["head_line"] in t and evidence["tail_line"] in t for t in texts):
+        return "fold"
+    return None
+
+
+def _check_tool_history(scope: str, cells: list[dict], answers: dict) -> dict:
+    """Check 3: inert tool history on the checkpoint path, the cap respected everywhere, and a
+    different thread unable to recall the tool evidence."""
+    cell = _find(cells, "smoke-tool", "native")
+    negative = _find(cells, "smoke-tool-negative", "native")
+    evidence = list((_result(cell).get("tool_evidence") or {}).values())
+    problems: list[str] = []
+    if not _result(cell):
+        problems.append("smoke-tool native has no completed result")
+    if evidence and not all(e.get("capped") for e in evidence):
+        problems.append("the tool result was not capped: the fixture must exceed the cap")
+    generations = _calls(cell, *_GENERATIONS)
+    with_tool = [row for row in generations if _has_tool(row.get("request"))]
+    if not with_tool:
+        problems.append("no Native generation carried the tool exchange")
+    flagless = [row.get("round") for row in with_tool if (row.get("request") or {}).get("studio_tool_history") is not True]
+    if flagless:
+        problems.append(f"Native requests without studio_tool_history: true (rounds {flagless})")
+    modes = [_tool_mode(with_tool[0].get("captures") or [], e) for e in evidence] if with_tool else []
+    if with_tool and (not modes or None in modes):
+        problems.append(f"first captured payload with the tool lacks the capped tool text ({modes})")
+    middles = [e["omitted_middle"] for e in evidence if e.get("omitted_middle")]
+    # count_tokens must see the original to cap it; what matters is that no generation request
+    # and nothing llama-server received ever holds the omitted middle.
+    leaks = []
+    for c in cells:
+        for row in _calls(c, *_GENERATIONS):
+            texts = [_payload_text(row.get("request"))] + [_payload_text(x.get("payload")) for x in row.get("captures") or []]
+            if any(m in t for m in middles for t in texts):
+                leaks.append(_where(c, row))
+    if leaks:
+        problems.append(f"the uncapped middle reached Studio in {len(leaks)} call(s)")
+    reported = [row.get("context_truncation") for row in generations if row.get("context_truncation")]
+    passthrough = [t for t in reported if "checkpoint" not in t]
+    if not reported:
+        problems.append("Studio reported no context_truncation for smoke-tool, so the checkpoint path is not shown")
+    if passthrough:
+        problems.append(f"{len(passthrough)} truncation report(s) without the checkpoint key (passthrough)")
+    needles = [n for n in answers["smoke-tool"].expected.split("\n") if n]
+    negative_result = _result(negative)
+    seen = sorted(
+        {
+            n for row in negative.get("calls") or [] for x in row.get("captures") or []
+            for n in needles if n in _payload_text(x.get("payload"))
+        }
+    ) if negative else []
+    if (
+        negative_result.get("status") != "completed" or negative_result.get("score") is not True
+        or not str(negative_result.get("prediction") or "").strip() or seen
+    ):
+        problems.append("the different-thread negative control recalled (or failed to answer about) the tool evidence")
+    detail = {
+        "first_tool_payload": modes, "studio_tool_history_requests": len(with_tool),
+        "uncapped_middle_leaks": leaks, "truncations": [_fit_summary(t) for t in reported],
+        "negative_control": {"status": negative_result.get("status"), "score": negative_result.get("score"),
+                             "prediction": negative_result.get("prediction"), "evidence_in_payloads": seen},
+        "problems": problems,
+    }
+    return _entry("3_inert_tool_history", scope, not problems, [(cell or {}).get("dir"), (negative or {}).get("dir")], detail)
+
+
+def _first_tool_shas(cell: dict) -> Optional[list[str]]:
+    for row in cell.get("calls") or []:
+        tools = [m.get("content") for m in (row.get("request") or {}).get("messages") or [] if isinstance(m, dict) and m.get("role") == "tool"]
+        if tools:
+            return [hashlib.sha256(str(t).encode("utf-8")).hexdigest() for t in tools]
+    return None
+
+
+def _check_tool_text(scope: str, groups: dict[str, list[dict]]) -> dict:
+    """Check 4: each policy's first request with the tool carries the same capped text."""
+    problems, detail, paths = [], {}, []
+    for context, group in groups.items():
+        shas = {c["policy"]: _first_tool_shas(c) for c in group}
+        expected = next(
+            ([e["capped_sha256"] for e in (_result(c).get("tool_evidence") or {}).values()] for c in group if _result(c).get("tool_evidence")),
+            None,
+        )
+        missing = sorted(p for p, s in shas.items() if s is None)
+        distinct = {tuple(s) for s in shas.values() if s}
+        if missing:
+            problems.append(f"{context}: no request with the tool for {missing}")
+        if len(distinct) > 1 or (expected and distinct and distinct != {tuple(expected)}):
+            problems.append(f"{context}: capped tool text differs across policies")
+        detail[context] = {"first_request_sha256": shas, "capped_sha256": expected}
+        paths += [c.get("dir") for c in group]
+    if not any(groups.values()):
+        problems.append("no smoke-tool cells")
+    detail["problems"] = problems
+    return _entry("4_same_capped_tool_text", scope, not problems, paths, detail)
+
+
+def _check_oversized(scope: str, record: Optional[dict], ctx: ContextConfig) -> dict:
+    if not record:
+        return _entry("5_oversized_baseline_errors", scope, False, [], {"problems": ["no oversized probe recorded"]})
+    output = record.get("output") or ""
+    counted = record.get("counted_tokens")
+    problems = []
+    if not (_is_count(counted) and counted > ctx.prompt_budget):
+        problems.append(f"probe counted {counted} tokens, not past the {ctx.prompt_budget}-token budget")
+    if output.strip():
+        problems.append(f"Studio returned {len(output)} characters of text instead of refusing")
+    kind = classify_studio_error(record.get("error"), record.get("request")) if record.get("error") else None
+    if kind != "cannot_fit":
+        problems.append(f"expected a context error, got {kind or 'no error'}: {record.get('error')}")
+    detail = {
+        "counted_tokens": counted, "prompt_budget": ctx.prompt_budget, "error": record.get("error"),
+        "error_class": kind, "output_chars": len(output), "problems": problems,
+    }
+    return _entry("5_oversized_baseline_errors", scope, not problems, [record.get("path")], detail)
+
+
+def _check_summary_calls(scope: str, cells: list[dict], ctx: ContextConfig) -> dict:
+    """Check 6: >= 2 real Summary calls, each request counted within the budget before it went."""
+    calls = []
+    summary_cells = [c for c in cells if c["policy"] == "summary"]
+    for cell in summary_cells:
+        counts = _calls(cell, "count")
+        for row in _calls(cell, "summary"):
+            messages = (row.get("request") or {}).get("messages")
+            matched = [r.get("tokens") for r in counts if (r.get("request") or {}).get("messages") == messages]
+            tokens = matched[-1] if matched else None
+            cut = row.get("finish_reason") == "length"
+            ok = not row.get("error") and not cut and _is_count(tokens) and tokens <= ctx.prompt_budget
+            calls.append({**_where(cell, row), "counted_tokens": tokens, "error": row.get("error"),
+                          "finish_reason": row.get("finish_reason"), "ok": ok})
+    real = [c for c in calls if c["ok"]]
+    passed = len(real) >= 2 and len(real) == len(calls)
+    return _entry("6_summary_calls", scope, passed, [c.get("dir") for c in summary_cells],
+                  {"real_summary_calls": len(real), "budget": ctx.prompt_budget, "calls": calls})
+
+
+def _check_captures(scope: str, cells: list[dict]) -> dict:
+    """Check 7: every Native generation reached llama-server (extra captures are recall
+    continuations, listed), and every baseline generation exactly once."""
+    mismatches, continuations, errored = [], [], []
+    generations = captures = 0
+    for cell in cells:
+        native = cell["policy"] == "native"
+        for row in _calls(cell, *_GENERATIONS):
+            generations += 1
+            n = len(row.get("captures") or [])
+            captures += n
+            where = _where(cell, row)
+            capture = row.get("capture") or {}
+            if capture.get("start") is None or capture.get("end") is None:
+                mismatches.append({**where, "captures": n, "problem": "no capture range recorded"})
+            elif row.get("error"):
+                errored.append({**where, "captures": n})
+            elif native and n < 1:
+                mismatches.append({**where, "captures": n, "expected": ">= 1"})
+            elif native and n > 1:
+                continuations.append({**where, "extra": n - 1})
+            elif not native and n != 1:
+                mismatches.append({**where, "captures": n, "expected": 1})
+    detail = {
+        "generation_calls": generations, "captures": captures,
+        "recall_continuations": continuations, "mismatches": mismatches, "errored_calls": errored,
+    }
+    return _entry("7_captures", scope, generations > 0 and not mismatches, [c.get("dir") for c in cells], detail)
+
+
+def _check_forced(scope: str, cells: list[dict], cases: dict[str, Case], pairs: set) -> dict:
+    """Check 8: forced compaction only in the tagged case, which exists and is never a natural reset."""
+    outside = []
+    for cell in cells:
+        case = cases.get(cell["case"])
+        tagged = case is not None and "smoke-forced" in case.tags
+        for row in cell.get("calls") or []:
+            if (row.get("request") or {}).get("compact_context") and not tagged:
+                outside.append(_where(cell, row))
+    problems = []
+    forced_cell = None
+    manual: list = []
+    has_forced = ("smoke-forced", "native") in pairs
+    if has_forced:
+        forced_cell = _find(cells, "smoke-forced", "native")
+        result = _result(forced_cell)
+        if result.get("status") != "completed" or result.get("forced") is not True:
+            problems.append(f"smoke-forced did not complete as a forced case ({result.get('status')})")
+        forced_rows = [r for r in _calls(forced_cell, "bookkeeping") if (r.get("request") or {}).get("compact_context") is True]
+        if not forced_rows:
+            problems.append("smoke-forced never sent compact_context")
+        manual = [
+            r.get("round") for r in forced_rows
+            if (r.get("context_truncation") or {}).get("checkpoint_started") is True
+            and (r.get("context_truncation") or {}).get("manual") is True
+        ]
+        if not manual:
+            problems.append("no forced round reported checkpoint_started: true with manual: true")
+    if outside:
+        problems.append(f"compact_context outside the tagged case in {len(outside)} call(s)")
+    entry = _entry(
+        "8_forced_compaction", scope, not problems, [c.get("dir") for c in cells],
+        {"forced_outside_tagged_case": outside, "counted_under_check_1": False,
+         "manual_resets": manual if has_forced else [], "problems": problems},
+    )
+    entry["forced"] = has_forced
+    return entry
+
+
+def _check_short_control(scope: str, cells: list[dict], pairs: set) -> dict:
+    """The no-overflow control: Native reports no checkpoint and drops nothing; its baseline completes."""
+    problems = []
+    native = _find(cells, "smoke-short", "native")
+    baselines = [c for c in cells if c["case"] == "smoke-short" and c["policy"] != "native"]
+    for cell in [native, *baselines]:
+        if _result(cell).get("status") != "completed":
+            problems.append(f"smoke-short {(cell or {}).get('policy', 'native')} did not complete")
+    reported = [(row, row.get("context_truncation") or {}) for row in _calls(native, *_GENERATIONS)]
+    for row, t in reported:
+        if t.get("checkpoint_started") is True or _int0(t.get("dropped_messages")) > 0:
+            problems.append(f"{row.get('purpose')} round {row.get('round')}: {_fit_summary(t)}")
+    if not any(p != "native" for c, p in pairs if c == "smoke-short"):
+        problems.append("no smoke-short baseline in this scope")
+    return _entry("short_control", scope, not problems, [c.get("dir") for c in [native, *baselines] if c],
+                  {"truncations": [_fit_summary(t) for _, t in reported], "problems": problems})
+
+
+def _check_mask_masked(scope: str, cells: list[dict]) -> dict:
+    """Mask must actually mask a tool result at this size, or it measured Trim under another name."""
+    cell = _find(cells, "smoke-tool", "mask")
+    rounds = _result(cell).get("rounds") or []
+    masked = sorted({i for r in rounds for i in r.get("masked_ids") or []})
+    problems = [] if masked else ["smoke-tool mask masked no tool result"]
+    return _entry("mask_masked", scope, not problems, [(cell or {}).get("dir")],
+                  {"masked_ids": masked, "rounds": [{"round": r.get("round"), "masked_ids": r.get("masked_ids")} for r in rounds],
+                   "problems": problems})
+
+
+def _check_checkpoint_path(scope: str, cells: list[dict]) -> dict:
+    without, invalid = [], []
+    natives = [c for c in cells if c["policy"] == "native"]
+    for cell in natives:
+        if _result(cell).get("status") == "invalid_protocol":
+            invalid.append(cell["case"])
+        for row in _calls(cell, *_GENERATIONS):
+            if _dropped_without_checkpoint(row.get("context_truncation")):
+                without.append({**_where(cell, row), "truncation": row.get("context_truncation")})
+    return _entry("native_checkpoint_path", scope, not without and not invalid, [c.get("dir") for c in natives],
+                  {"without_checkpoint": without, "invalid_protocol_cells": invalid})
+
+
+def _check_full_load(load: Optional[dict], config: Config) -> dict:
+    if not load:
+        return _entry("full_load", "full", False, [], {"problems": ["Full was never loaded"]})
+    problems = list(load.get("problems") or [])
+    longest = load.get("longest_tokens")
+    if _is_count(longest):
+        expected = config.full.context_length or derive_full_context(longest, config.full.max_output_tokens)
+        if load.get("context_length") != expected:
+            problems.append(f"loaded {load.get('context_length')}, expected {expected}")
+    keys = ("longest_tokens", "longest_cell", "margin", "margin_rule", "derived_context_length", "context_length")
+    return _entry("full_load", "full", not problems, [load.get("path")], {**{k: load.get(k) for k in keys}, "problems": problems})
+
+
+def _fixtures(cells: list[dict], load: Optional[dict]) -> dict:
+    """Measured sizes, so an under-sized fixture is visible rather than silently regenerated."""
+    out: dict[str, dict] = {}
+    for cell in cells:
+        result = _result(cell)
+        if cell["policy"] != "native" or not result:
+            continue
+        out.setdefault(cell["scope"], {})[cell["case"]] = {
+            "source_tokens": result.get("source_tokens"),
+            "rounds": [
+                {"round": r.get("round"), "raw_tokens": r.get("raw_tokens"), "carried": r.get("carried"),
+                 **_fit_summary(r.get("reported_truncation"))}
+                for r in result.get("rounds") or []
+            ],
+        }
+    if load:
+        out["full"] = {"measures": load.get("measures"), "longest_tokens": load.get("longest_tokens")}
+    return out
+
+
+def evaluate_gate(evidence: dict, *, cases: dict[str, Case], answers: dict, config: Config) -> dict:
+    """The Day 2 gate from saved evidence only (pure, so CPU tests drive it with synthetic
+    evidence). One entry per check and scope; a scope that has not run is one failing entry."""
+    entries: list[dict] = []
+    all_cells = evidence.get("cells") or []
+    for scope in SMOKE_SCOPES:
+        expected = smoke_cells(config, scope)
+        if not expected:
+            continue
+        run = (evidence.get("runs") or {}).get(scope)
+        if run is None:
+            entries.append(_entry("context_ran", scope, False, [], {"problems": [f"smoke --context {scope} has not run"]}))
+            continue
+        cells = [c for c in all_cells if c["scope"] == scope]
+        failures = run.get("infra_failures") or []
+        entries.append(_entry("infrastructure", scope, not failures, [run.get("path")], {"failures": failures}))
+        entries.append(_check_cells(scope, cells, expected))
+        if scope == "full":
+            groups = {
+                context: [c for c in all_cells if c["case"] == "smoke-tool" and c["context"] == context]
+                for context in CONSTRAINED
+            }
+            entries += [
+                _check_full_load(evidence.get("full"), config),
+                _check_recall_and_baselines(scope, cells, set(), None),
+                _check_tool_text(scope, {k: v for k, v in groups.items() if any(c["scope"] == "full" for c in v)}),
+                _check_captures(scope, cells),
+            ]
+            continue
+        ctx = config.contexts[scope]
+        pairs = {(case_id, policy) for case_id, _, policy in expected}
+        oversized = (evidence.get("oversized") or {}).get(scope)
+        if ("smoke-three-checkpoints", "native") in pairs:
+            entries.append(_check_checkpoints(scope, cells, cases["smoke-three-checkpoints"]))
+        entries.append(_check_recall_and_baselines(scope, cells, pairs, oversized))
+        if ("smoke-short", "native") in pairs:
+            entries.append(_check_short_control(scope, cells, pairs))
+        if ("smoke-tool", "native") in pairs:
+            entries.append(_check_tool_history(scope, cells, answers))
+            entries.append(_check_tool_text(scope, {scope: [c for c in cells if c["case"] == "smoke-tool"]}))
+        if ("smoke-tool", "mask") in pairs:
+            entries.append(_check_mask_masked(scope, cells))
+        entries.append(_check_oversized(scope, oversized, ctx))
+        if any(policy == "summary" for _, policy in pairs):
+            entries.append(_check_summary_calls(scope, cells, ctx))
+        entries.append(_check_captures(scope, cells))
+        entries.append(_check_forced(scope, cells, cases, pairs))
+        entries.append(_check_checkpoint_path(scope, cells))
+    failed = [f"{e['check']}/{e['scope']}" for e in entries if not e["passed"]]
+    return {
+        "passed": bool(entries) and not failed,
+        "failed": failed,
+        "experiment": config.experiment_id,
+        "config_hash": config_hash(config),
+        "tuning": dataclasses.asdict(replay_tuning(config.tuning)),
+        "generated_at": time.time(),
+        "entries": entries,
+        "fixtures": _fixtures(all_cells, evidence.get("full")),
+    }
+
+
+def smoke_cli(config: Config, *, base_url: Optional[str], scope: str, resume: bool,
+              stop_after: Optional[int], capture_log: Optional[str]) -> int:
+    base_url = base_url or f"http://{config.studio.host}:{config.studio.port}"
+    client = StudioClient(base_url)
+    try:
+        client.health()
+        client.login_from_home(config.studio.home)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"cannot reach Studio at {base_url}: {exc}", file = sys.stderr)
+        return 1
+    capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
+    if not capture.exists():
+        print(f"warning: no capture log at {capture}; check 7 and the payload checks will fail", file = sys.stderr)
+    return SmokeRun(config, client, capture_log = capture).execute(scope, resume = resume, stop_after = stop_after)
 
 
 def _describe(config: Config) -> str:
@@ -824,7 +2553,7 @@ def _describe(config: Config) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog = "python -m experiments.auto_compaction.runner")
     sub = parser.add_subparsers(dest = "command", required = True)
-    for name in ("validate-config", "preflight", *_LATER):
+    for name in ("validate-config", "preflight", "smoke", *_LATER):
         command = sub.add_parser(name)
         command.add_argument("--config", required = True)
         if name == "run":
@@ -834,7 +2563,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if name == "preflight":
             command.add_argument("--base-url", default = None)
             command.add_argument("--context", choices = CONSTRAINED, default = None)
+        if name == "smoke":
+            command.add_argument("--context", choices = SMOKE_SCOPES, default = "constrained_a")
+            command.add_argument("--resume", action = "store_true")
+            command.add_argument("--stop-after-case", type = int, default = None)
+            command.add_argument("--base-url", default = None)
+            command.add_argument("--capture-log", default = None)
     args = parser.parse_args(argv)
+    if getattr(args, "stop_after_case", None) is not None and args.stop_after_case < 1:
+        parser.error("--stop-after-case must be >= 1")
 
     try:
         config = load_config(args.config)
@@ -849,6 +2586,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from experiments.auto_compaction import studio_adapter
 
         return studio_adapter.preflight_cli(config, base_url = args.base_url, only = args.context)
+    if args.command == "smoke":
+        return smoke_cli(
+            config, base_url = args.base_url, scope = args.context, resume = args.resume,
+            stop_after = args.stop_after_case, capture_log = args.capture_log,
+        )
     print(f"{args.command} is not implemented yet (lands on {_LATER[args.command]})", file = sys.stderr)
     return 2
 

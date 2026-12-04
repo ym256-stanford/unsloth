@@ -1,6 +1,7 @@
 """Config validation and CLI skeleton. Pure: no Studio, model or network."""
 
 import copy
+import dataclasses
 import io
 import json
 import os
@@ -13,7 +14,26 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath
 
 from experiments.auto_compaction import runner
-from experiments.auto_compaction.runner import ConfigError, studio_prompt_budget, validate_config
+from experiments.auto_compaction.datasets import Case, case_hash, smoke_cases
+from experiments.auto_compaction.runner import (
+    ConfigError,
+    ContextConfig,
+    FullReplay,
+    NativeReplay,
+    OfflineReplay,
+    derive_full_context,
+    full_margin,
+    full_reuse_key,
+    plan_full_runs,
+    ArtifactStore,
+    config_hash,
+    prepare_case,
+    replay_tuning,
+    studio_prompt_budget,
+    validate_config,
+    write_manifest,
+)
+from experiments.auto_compaction.studio_adapter import StreamResult
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -298,7 +318,7 @@ class CliTests(unittest.TestCase):
     def test_later_day_commands_exist_but_refuse_to_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.write_config(tmp, sample_config())
-            for command in ("generate-diagnostics", "smoke", "freeze"):
+            for command in ("generate-diagnostics", "freeze"):
                 with self.subTest(command = command):
                     code, _, err = self.run_cli(command, "--config", path)
                     self.assertEqual(code, 2)
@@ -336,6 +356,1241 @@ class OfflineImportTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "")
 
 
+# --- replay -----------------------------------------------------------------------------
+
+
+def words(text: str) -> int:
+    return len(text.split())
+
+
+def count_messages(messages: list[dict]) -> int:
+    return sum(words(str(m.get("content") or "")) + 4 for m in messages)
+
+
+def msg(mid: str, role: str, content: str, index: int, **extra) -> dict:
+    return {"id": mid, "role": role, "content": content, "created_at": 1000 + index, **extra}
+
+
+def toy_case(*, tools: bool = True) -> Case:
+    call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": json.dumps({"q": "pears"})}}
+    middle = [
+        msg("a1", "assistant", "", 3, tool_calls = [call]),
+        msg("t1", "tool", "pears result " + "word " * 30, 4, tool_call_id = "c1", name = "lookup"),
+    ] if tools else [msg("a1", "assistant", "pears " + "word " * 30, 3)]
+    source = [
+        msg("u0", "user", "first question about apples please", 0),
+        msg("a0", "assistant", "apples are red and sweet fruit", 1),
+        msg("u1", "user", "now run the tool for pears", 2),
+        *middle,
+        msg("a1b", "assistant", "the tool says pears are green", 5),
+        msg("u2", "user", "last question about plums", 6),
+        msg("a2", "assistant", "plums are purple", 7),
+    ]
+    rounds = tuple(i for i, m in enumerate(source) if m["role"] == "user")
+    return Case("toy", "smoke", "dev", ("toy",), "sys rules", tuple(source), rounds, "what about pears")
+
+
+def as_wire(messages) -> list[dict]:
+    return [{k: v for k, v in m.items() if k not in ("id", "created_at")} for m in messages]
+
+
+def system_wire(case: Case) -> list[dict]:
+    return [{"role": "system", "content": case.system}]
+
+
+def ctx_with(budget: int, cap: int = 384) -> ContextConfig:
+    return ContextConfig("constrained_a", 2048, 512, budget, cap)
+
+
+class FakeClient:
+    """Records every Studio call; streams back scripted results (then a default)."""
+
+    def __init__(self, results = ()):
+        self.results = list(results)
+        self.threads: list[str] = []
+        self.puts: list[list[dict]] = []
+        self.payloads: list[dict] = []
+
+    def create_thread(self, thread_id, *, model_id, gguf_variant, title):
+        self.threads.append(thread_id)
+        return {"id": thread_id}
+
+    def put_messages(self, thread_id, rows):
+        self.puts.append(copy.deepcopy(rows))
+        return rows
+
+    def stream_completion(self, payload, **kw):
+        self.payloads.append(copy.deepcopy(payload))
+        if self.results:
+            return self.results.pop(0)
+        return StreamResult(text = f"generated-{len(self.payloads)}", done = True)
+
+
+class ReplayTestBase(unittest.TestCase):
+    def setUp(self):
+        self.config = validate_config(sample_config())
+        self.records: list[dict] = []
+
+    def native(self, case, client, ctx = None, **kw):
+        source, _ = prepare_case(case, ctx or ctx_with(1536), words)
+        return NativeReplay(
+            client, case, ctx or ctx_with(1536), self.config, self.records.append,
+            source = source, thread_id = "ace-toy", **kw,
+        )
+
+    def offline(self, case, policy, budget, generate):
+        ctx = ctx_with(budget)
+        source, _ = prepare_case(case, ctx, words)
+        return OfflineReplay(
+            case, ctx, policy, count_messages, generate, self.records.append, self.config.tuning,
+            source = source, count_text = words, runtime = self.config.runtime, summary_prompt = "Summarize.",
+        )
+
+
+class PrepareCaseTests(unittest.TestCase):
+    def test_prepare_case_caps_tool_results_once_and_returns_originals(self):
+        case = toy_case()
+        source, originals = prepare_case(case, ctx_with(1536, cap = 10), words)
+        tool = next(m for m in source if m["role"] == "tool")
+        self.assertLessEqual(words(tool["content"]), 10)
+        self.assertTrue(originals["t1"].capped)
+        self.assertEqual(case, toy_case())
+        self.assertEqual([m["id"] for m in source], [m["id"] for m in case.source])
+
+    def test_replay_tuning_takes_first_candidates(self):
+        tuning = validate_config(sample_config()).tuning
+        chosen = replay_tuning(tuning)
+        self.assertEqual(
+            (chosen.allocation, chosen.threshold, chosen.recent, chosen.k_mode),
+            (256, 0.75, 1, "one_group"),
+        )
+
+
+class NativeReplayTests(ReplayTestBase):
+    def test_native_round_sends_full_branch_and_discards_bookkeeping(self):
+        case = toy_case(tools = False)
+        client = FakeClient()
+        replay = self.native(case, client)
+        for index in range(len(case.rounds)):
+            replay.observe(index)
+        answer = replay.answer(case.probe)
+
+        self.assertEqual(client.threads, ["ace-toy"])
+        self.assertEqual(len(client.payloads), len(case.rounds) + 1)
+        for index, payload in enumerate(client.payloads[:-1]):
+            expected = system_wire(case) + as_wire(case.source[: case.rounds[index] + 1])
+            self.assertEqual(payload["messages"], expected)
+            self.assertEqual(payload["thread_id"], "ace-toy")
+            self.assertEqual(payload["context_policy"], "checkpoint")
+            self.assertEqual(payload["max_tokens"], 512)
+            self.assertNotIn("studio_tool_history", payload)
+            self.assertNotIn("compact_context", payload)
+        for payload in client.payloads:
+            self.assertNotIn("generated-", json.dumps(payload["messages"]))
+        final = client.payloads[-1]
+        self.assertEqual(final["messages"], system_wire(case) + as_wire(case.source) + [{"role": "user", "content": case.probe}])
+        self.assertEqual(final["user_message_id"], client.puts[-1][-1]["id"])
+        self.assertEqual(answer, f"generated-{len(client.payloads)}")
+
+        # Saved rows are the scripted continuation, never the generated text.
+        saved = client.puts[-1]
+        self.assertNotIn("generated-", json.dumps(saved))
+        self.assertEqual(saved[0]["role"], "system")
+        purposes = [r["purpose"] for r in self.records]
+        self.assertEqual(purposes, ["bookkeeping"] * len(case.rounds) + ["final"])
+        for record in self.records:
+            for key in ("round", "request", "output", "usage", "context_truncation", "error", "elapsed_s"):
+                self.assertIn(key, record)
+        self.assertEqual(self.records[0]["output"], "generated-1")
+        self.assertEqual(self.records[0]["usage"], "unknown")
+        self.assertEqual(self.records[0]["request"], client.payloads[0])
+
+    def test_native_round_carries_epoch_when_studio_reports_none(self):
+        case = toy_case(tools = False)
+        fit = {"fits": True, "checkpoint_started": True, "dropped_messages": 2, "boundary_messages": 2}
+        client = FakeClient([StreamResult(text = "x", context_truncation = fit), StreamResult(text = "y")])
+        positions = iter(range(0, 100, 3))
+        replay = self.native(case, client, capture_position = lambda: next(positions))
+        replay.observe(0)
+        replay.observe(1)
+        rows = client.puts[-1]
+        assistant = [r for r in rows if r["role"] == "assistant"]
+        first, second = (a["metadata"]["custom"]["contextTruncation"] for a in assistant[:1] + assistant[-1:])
+        self.assertEqual(first, fit)
+        self.assertIs(second["checkpoint_started"], False)
+        self.assertIs(second["fits"], True)
+        self.assertEqual(second["boundary_messages"], 2)
+        self.assertEqual([r["carried"] for r in self.records], [False, True])
+        self.assertEqual(self.records[0]["context_truncation"], fit)
+        self.assertIsNone(self.records[1]["context_truncation"])
+        self.assertEqual(self.records[1]["saved_truncation"], second)
+        self.assertEqual(self.records[0]["capture"], {"start": 0, "end": 3})
+        self.assertEqual([r["round"] for r in replay.round_records], [0, 1])
+        self.assertTrue(replay.round_records[1]["carried"])
+        # The round-0 continuation was saved with its own fit and is not rewritten.
+        self.assertEqual(client.puts[1][-1]["metadata"]["custom"]["contextTruncation"], fit)
+
+    def test_native_tool_history_sets_flag_and_saves_one_tool_row(self):
+        case = toy_case()
+        client = FakeClient()
+        replay = self.native(case, client)
+        for index in range(len(case.rounds)):
+            replay.observe(index)
+        replay.answer(case.probe)
+        flags = [p.get("studio_tool_history") for p in client.payloads]
+        self.assertEqual(flags, [None, None, True, True])
+        loop = [r for r in client.puts[-1] if any(p["type"] == "tool-call" for p in r["content"])]
+        self.assertEqual(len(loop), 1)
+        self.assertEqual(loop[0]["metadata"]["custom"]["generationStatus"], "completed")
+
+    def test_rounds_must_be_observed_in_order_before_answer(self):
+        case = toy_case(tools = False)
+        replay = self.native(case, FakeClient())
+        with self.assertRaises(ValueError):
+            replay.observe(1)
+        with self.assertRaises(ValueError):
+            replay.answer(case.probe)
+
+    def test_forced_compaction_only_in_tagged_case(self):
+        case = dataclasses.replace(toy_case(tools = False), tags = ("smoke-forced",))
+        client = FakeClient()
+        replay = self.native(case, client)
+        replay.observe(0)
+        self.assertIs(client.payloads[0]["compact_context"], True)
+
+
+class OfflineReplayTests(ReplayTestBase):
+    def test_offline_replay_generates_only_on_answer(self):
+        for policy in ("trim", "mask"):
+            with self.subTest(policy = policy):
+                self.records.clear()
+                calls = []
+                generate = lambda payload: calls.append(payload) or StreamResult(text = "final answer")
+                case = toy_case()
+                replay = self.offline(case, policy, 40, generate)
+                for index in range(len(case.rounds)):
+                    replay.observe(index)
+                self.assertEqual(calls, [])
+                self.assertTrue(self.records)
+                self.assertEqual({r["purpose"] for r in self.records}, {"count"})
+                self.assertEqual(replay.round_records[-1]["evicted_groups"], 2)
+                self.assertEqual(replay.answer(case.probe), "final answer")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(self.records[-1]["purpose"], "final")
+                self.assertEqual(calls[0]["messages"][-1], {"role": "user", "content": case.probe})
+                self.assertNotIn("first question about apples", json.dumps(calls[0]))
+
+    def test_baselines_never_send_thread_or_native_fields(self):
+        sent = []
+        generate = lambda payload: sent.append(payload) or StreamResult(text = "short text")
+        for policy in ("trim", "mask", "summary"):
+            case = toy_case()
+            replay = self.offline(case, policy, 120, generate)
+            for index in range(len(case.rounds)):
+                replay.observe(index)
+            replay.answer(case.probe)
+        client = FakeClient()
+        source, _ = prepare_case(toy_case(), ctx_with(1536), words)
+        full = FullReplay(client, toy_case(), self.config, self.records.append, source = source)
+        for index in range(len(toy_case().rounds)):
+            full.observe(index)
+        full.answer(toy_case().probe)
+        sent += client.payloads
+        self.assertTrue(any(r["purpose"] == "summary" for r in self.records))
+        self.assertGreaterEqual(len(sent), 5)
+        for payload in sent:
+            for key in ("thread_id", "session_id", "context_policy", "compact_context", "user_message_id"):
+                self.assertNotIn(key, payload)
+            self.assertEqual(payload["context_overflow"], "error")
+            self.assertIs(payload["enable_tools"], False)
+            has_tools = any(m["role"] == "tool" for m in payload["messages"])
+            self.assertEqual(payload.get("studio_tool_history", False), has_tools)
+            for message in payload["messages"]:
+                self.assertNotIn("id", message)
+                self.assertNotIn("created_at", message)
+
+    def test_full_sends_whole_capped_source_once(self):
+        case = toy_case()
+        client = FakeClient()
+        source, _ = prepare_case(case, ctx_with(1536, cap = 10), words)
+        full = FullReplay(client, case, self.config, self.records.append, source = source)
+        for index in range(len(case.rounds)):
+            full.observe(index)
+        self.assertEqual(client.payloads, [])
+        full.answer(case.probe)
+        self.assertEqual(len(client.payloads), 1)
+        payload = client.payloads[0]
+        self.assertEqual(payload["messages"], system_wire(case) + as_wire(source) + [{"role": "user", "content": case.probe}])
+        self.assertEqual(payload["max_tokens"], self.config.full.max_output_tokens)
+        self.assertIs(payload["studio_tool_history"], True)
+        self.assertEqual(self.records[-1]["purpose"], "final")
+
+
+class FullContextTests(unittest.TestCase):
+    def test_derive_full_context_rounds_up_with_margin(self):
+        self.assertEqual(derive_full_context(9000, 512), 10240)
+        self.assertEqual(full_margin(9000), 450)
+        self.assertEqual(full_margin(1000), 256)
+        self.assertEqual(derive_full_context(1000, 512), 2048)
+        self.assertEqual(derive_full_context(256, 512), 1024)
+
+    def test_full_result_reused_only_for_tool_free_cases(self):
+        cases, _ = smoke_cases(3407)
+        cells = [(case, context) for context in runner.CONSTRAINED for case in cases]
+        plan = {(p["case_id"], p["context"]): p for p in plan_full_runs(cells)}
+        self.assertEqual(len(plan), len(cells))
+        self.assertIsNone(full_reuse_key(next(c for c in cases if c.case_id == "smoke-tool")))
+        for context in runner.CONSTRAINED:
+            self.assertEqual(
+                plan[("smoke-tool", context)], {"case_id": "smoke-tool", "context": context, "run": True}
+            )
+        for case in cases:
+            if case.case_id == "smoke-tool":
+                continue
+            self.assertEqual(
+                plan[(case.case_id, "constrained_a")],
+                {"case_id": case.case_id, "context": "constrained_a", "run": True},
+            )
+            self.assertEqual(
+                plan[(case.case_id, "constrained_b")],
+                {"case_id": case.case_id, "context": "constrained_b", "run": False, "reused_from": "constrained_a"},
+            )
+
+
+def _store_config(root: Path, durable: Path | None = None):
+    raw = sample_config()
+    raw["runtime_root"] = str(root / "run")
+    raw["durable_root"] = str(durable) if durable else None
+    return validate_config(raw)
+
+
+def _record(**extra) -> dict:
+    record = {
+        "purpose": "final", "round": None, "request": {"messages": [{"role": "user", "content": "hi"}]},
+        "output": "ok", "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+        "context_truncation": None, "error": None, "elapsed_s": 0.5,
+    }
+    record.update(extra)
+    return record
+
+
+class ArtifactStoreTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = _store_config(self.root)
+        self.store = ArtifactStore(self.config.experiment_dir, None, experiment_id = "exp")
+        self.hashes = {"case_hash": "c1", "config_hash": "g1"}
+
+    def _done(self, store = None, **kw):
+        store = store or self.store
+        return store.is_completed("case-a", "constrained_a", "trim", **{**self.hashes, **kw})
+
+    def test_completed_case_is_skipped_on_resume(self):
+        self._finish()
+        self.assertTrue(self._done())
+        again = ArtifactStore(self.config.experiment_dir, None, experiment_id = "exp")
+        self.assertTrue(self._done(again))
+
+    def test_result_without_completion_manifest_is_not_completed(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        (attempt.dir / "result.json").write_text("{}")
+        self.assertFalse(self._done())
+
+    def _finish(self, store = None):
+        store = store or self.store
+        attempt = store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        attempt.save_state({"k": 1})
+        attempt.complete({"answer": "x"})
+        return attempt
+
+    def test_tampered_file_fails_checksum_and_reruns(self):
+        attempt = self._finish()
+        self.assertTrue(self._done())
+        with open(attempt.dir / "calls.jsonl", "a") as handle:
+            handle.write("{}\n")
+        self.assertFalse(self._done())
+        self.assertEqual(self.store.begin("case-a", "constrained_a", "trim", **self.hashes).number, 2)
+
+    def test_changed_case_or_config_hash_reruns(self):
+        self._finish()
+        self.assertFalse(self._done(case_hash = "other"))
+        self.assertFalse(self._done(config_hash = "other"))
+
+    def test_new_attempt_after_interruption_and_cost_includes_failed_attempt(self):
+        first = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        first.log_call(_record())
+        first.log_call(_record(usage = None, elapsed_s = 1.0))
+        second = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        self.assertEqual((first.number, second.number), (1, 2))
+        self.assertNotEqual(first.thread_id, second.thread_id)
+        self.assertRegex(second.thread_id, r"^ace-case-a-constrained_a-a2-[0-9a-f]{8}$")
+        marker = json.loads((first.dir / "interrupted.json").read_text())
+        self.assertEqual(marker["attempt"], 1)
+        self.assertTrue((first.dir / "calls.jsonl").exists())
+        second.log_call(_record())
+        cost = self.store.cell_cost("case-a", "constrained_a", "trim")
+        self.assertEqual(cost["prompt_tokens"], 20)
+        self.assertEqual(cost["completion_tokens"], 6)
+        self.assertEqual(cost["calls"], 3)
+        self.assertEqual(cost["calls_with_unknown_usage"], 1)
+        self.assertAlmostEqual(cost["elapsed_s"], 2.0)
+        second.complete({"answer": "x"})
+        done = json.loads((second.dir / "result.json").read_text())
+        self.assertEqual(done["cost"]["calls"], 3)
+        self.assertFalse((second.dir / "interrupted.json").exists())
+
+    def test_calls_log_is_append_only_and_has_no_credentials(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        request = {"headers": {"Authorization": "Bearer sk-secret"}, "messages": [], "api_key": "k1",
+                   "nested": [{"HF_TOKEN": "tok-secret", "password": "p"}]}
+        attempt.log_call(_record(request = request, purpose = "count"))
+        first_line = (attempt.dir / "calls.jsonl").read_text()
+        attempt.log_call(_record())
+        text = (attempt.dir / "calls.jsonl").read_text()
+        self.assertTrue(text.startswith(first_line))
+        lines = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual([l["call_id"] for l in lines], ["c0001", "c0002"])
+        self.assertNotIn("request", lines[0])
+        self.assertEqual(lines[0]["case"], "case-a")
+        self.assertEqual(lines[0]["attempt"], 1)
+        self.assertEqual(lines[0]["policy"], "trim")
+        self.assertEqual(lines[0]["context"], "constrained_a")
+        self.assertEqual(lines[0]["experiment"], "exp")
+        saved = (attempt.dir / lines[0]["request_path"]).read_text()
+        self.assertEqual(lines[0]["request_path"], "requests/c0001.json")
+        for secret in ("sk-secret", "k1", "tok-secret", '"p"'):
+            self.assertNotIn(secret, text + saved)
+        self.assertIn("[redacted]", saved)
+        import hashlib
+
+        self.assertEqual(lines[0]["request_sha256"], hashlib.sha256(saved.encode()).hexdigest())
+
+    def test_redaction_keeps_count_dicts_and_redacts_secret_strings_only(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        usage = {"prompt_tokens": 10, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 4}}
+        request = {"tokens": ["sk-a", {"nested": "x"}], "access_token": "abc", "max_tokens": 5}
+        attempt.log_call(_record(usage = usage, request = request))
+        row = json.loads((attempt.dir / "calls.jsonl").read_text().splitlines()[0])
+        self.assertEqual(row["usage"]["prompt_tokens_details"], {"cached_tokens": 4})
+        saved = json.loads((attempt.dir / row["request_path"]).read_text())
+        self.assertEqual(saved["tokens"], ["[redacted]", {"nested": "x"}])
+        self.assertEqual(saved["access_token"], "[redacted]")
+        self.assertEqual(saved["max_tokens"], 5)
+
+    def test_unknown_usage_is_recorded_as_unknown_not_zero(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record(usage = None))
+        attempt.log_call(_record(usage = "unknown"))
+        rows = [json.loads(l) for l in (attempt.dir / "calls.jsonl").read_text().splitlines()]
+        for row in rows:
+            self.assertEqual(row["usage"], "unknown")
+            self.assertTrue(row["usage_unknown_reason"])
+
+    def test_an_unmounted_durable_root_stops_the_save(self):
+        # check_durable_root creates durable_root; if it is gone, so is the mount, and copying
+        # would create the folders on /content and look saved.
+        durable = self.root / "drive"
+        store = ArtifactStore(self.config.experiment_dir, durable, experiment_id = "exp")
+        attempt = store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        with self.assertRaises(RuntimeError):
+            attempt.complete({"status": "completed"})
+        with self.assertRaises(RuntimeError):
+            store.save_originals("case-a", {})
+        self.assertFalse(durable.exists())
+        self.assertFalse((attempt.dir / "complete.json").exists())
+
+    def test_a_symlink_in_the_attempt_is_refused_not_followed(self):
+        durable = self.root / "drive"
+        durable.mkdir()
+        secret = self.root / "secret.txt"
+        secret.write_text("api-key")
+        store = ArtifactStore(self.config.experiment_dir, durable, experiment_id = "exp")
+        attempt = store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        (attempt.dir / "linked.txt").symlink_to(secret)
+        with self.assertRaises(RuntimeError):
+            attempt.complete({"status": "completed"})
+        self.assertNotIn("api-key", [f.read_text() for f in durable.rglob("*") if f.is_file()])
+        self.assertFalse((attempt.dir / "complete.json").exists())
+
+    def test_durable_copy_verified_before_completion(self):
+        durable = self.root / "drive"
+        durable.mkdir()  # check_durable_root's folder
+        store = ArtifactStore(self.config.experiment_dir, durable, experiment_id = "exp")
+        attempt = self._finish(store)
+        rel = attempt.dir.relative_to(self.config.experiment_dir)
+        copy = durable / "exp" / rel
+        self.assertTrue((copy / "complete.json").exists())
+        self.assertTrue((copy / "requests" / "c0001.json").exists())
+        self.assertEqual((copy / "complete.json").read_text(), (attempt.dir / "complete.json").read_text())
+        # A corrupted copy must raise and leave no complete.json anywhere.
+        real = runner._copy_attempt
+
+        def corrupt(src, dst):
+            real(src, dst)
+            (dst / "calls.jsonl").write_text("garbage")
+
+        second = store.begin("case-b", "constrained_a", "trim", case_hash = "c2", config_hash = "g1")
+        second.log_call(_record())
+        runner._copy_attempt = corrupt
+        try:
+            with self.assertRaises(RuntimeError):
+                second.complete({"answer": "y"})
+        finally:
+            runner._copy_attempt = real
+        self.assertFalse((second.dir / "complete.json").exists())
+        self.assertFalse((durable / "exp" / second.dir.relative_to(self.config.experiment_dir) / "complete.json").exists())
+        self.assertFalse(store.is_completed("case-b", "constrained_a", "trim", case_hash = "c2", config_hash = "g1"))
+
+    def test_manifest_records_llama_cpp_tag_from_preflight(self):
+        pre = self.root / "pre"
+        pre.mkdir()
+        (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b123"}}))
+        (pre / "b.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b123"}}))
+        path = write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        data = json.loads(path.read_text())
+        self.assertEqual(path, self.config.experiment_dir / "manifest.json")
+        self.assertEqual(data["llama_cpp_installed_tag"], "b123")
+        self.assertEqual(data["commit"], "abc")
+        self.assertEqual(data["seed"], self.config.runtime.seed)
+        self.assertEqual(data["cases"], {"c": "h"})
+        self.assertEqual(data["config_hash"], config_hash(self.config))
+        self.assertEqual(data["model"]["repo"], self.config.model.repo)
+        self.assertEqual(data["full_margin_rule"], "max(256, ceil(0.05 * longest)) then round up to 1024")
+        (pre / "b.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b999"}}))
+        with self.assertRaises(ValueError):
+            write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {})
+        (pre / "b.json").write_text(json.dumps({"status": {}}))
+        with self.assertRaises(ValueError):
+            write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {})
+        empty = self.root / "empty"
+        empty.mkdir()
+        with self.assertRaises(ValueError):
+            write_manifest(self.config, commit = "abc", preflight_dir = empty, cases = {})
+
+    def _durable_store(self, local: str = "run"):
+        raw = sample_config()
+        raw["runtime_root"] = str(self.root / local)
+        raw["durable_root"] = str(self.root / "drive")
+        config = validate_config(raw)
+        config.durable_root.mkdir(exist_ok = True)  # check_durable_root's folder
+        return config, ArtifactStore(config.experiment_dir, config.durable_root, experiment_id = "exp")
+
+    def test_restart_with_empty_local_dir_resumes_from_durable(self):
+        _, store = self._durable_store()
+        self._finish(store)
+        _, fresh = self._durable_store(local = "run-after-restart")
+        self.assertTrue(self._done(fresh))
+        self.assertEqual(fresh.begin("case-a", "constrained_a", "trim", **self.hashes).number, 2)
+        self.assertEqual(fresh.cell_cost("case-a", "constrained_a", "trim")["calls"], 1)
+
+    def test_existing_durable_attempt_dir_makes_complete_raise(self):
+        config, store = self._durable_store()
+        attempt = store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        target = store.durable_attempt_dir(attempt.dir)
+        target.mkdir(parents = True)
+        with self.assertRaises(RuntimeError):
+            attempt.complete({"answer": "x"})
+        self.assertFalse((attempt.dir / "complete.json").exists())
+        self.assertFalse((target / "complete.json").exists())
+
+    def test_partial_usage_dict_is_counted_unknown(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record(usage = {"prompt_tokens": 7}))
+        attempt.log_call(_record(usage = "n/a", elapsed_s = None))
+        row = json.loads((attempt.dir / "calls.jsonl").read_text().splitlines()[0])
+        self.assertIn("completion_tokens", row["usage_unknown_reason"])
+        cost = self.store.cell_cost("case-a", "constrained_a", "trim")
+        self.assertEqual(cost["calls_with_unknown_usage"], 2)
+        self.assertEqual(cost["calls_with_unknown_elapsed"], 1)
+        self.assertEqual(cost["prompt_tokens"], 7)
+
+    def test_identity_collision_raises(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        with self.assertRaises(ValueError):
+            attempt.log_call(_record(case = "other"))
+        attempt.log_call(_record(case = "case-a"))
+
+    def test_manifest_mismatch_raises_and_cases_extend(self):
+        pre = self.root / "pre"
+        pre.mkdir()
+        (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b1"}}))
+        config, _ = self._durable_store()
+        path = write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        durable = self.root / "drive" / config.experiment_id / "manifest.json"
+        self.assertTrue(durable.exists())
+        before = path.stat().st_mtime_ns
+        write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        self.assertEqual(path.stat().st_mtime_ns, before)
+        write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"d": "h2"})
+        self.assertEqual(json.loads(durable.read_text())["cases"], {"c": "h", "d": "h2"})
+        with self.assertRaisesRegex(ValueError, "commit"):
+            write_manifest(config, commit = "zzz", preflight_dir = pre, cases = {})
+        with self.assertRaisesRegex(ValueError, "cases.c"):
+            write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "changed"})
+
+    def test_config_hash_ignores_locations(self):
+        a, _ = self._durable_store("one")
+        b, _ = self._durable_store("two")
+        self.assertEqual(config_hash(a), config_hash(b))
+
+    def test_originals_are_saved_outside_studio_home(self):
+        from experiments.auto_compaction.policies import CappedText
+
+        path = self.store.save_originals("case-a", {"t1": CappedText("full", True, 9, 4, 5)})
+        self.assertEqual(path, self.config.experiment_dir / "originals" / "case-a.json")
+        self.assertEqual(json.loads(path.read_text())["t1"]["original_tokens"], 9)
+
+
+# --- smoke ------------------------------------------------------------------------------
+
+
+def _smoke_config(root: Path) -> runner.Config:
+    raw = sample_config()
+    raw["runtime_root"] = str(root / "run")
+    return validate_config(raw)
+
+
+class FakeStudio:
+    """A Studio stand-in for the smoke command: counts words, appends a capture per
+    generation like the hook does, and refuses an over-budget baseline like Studio."""
+
+    def __init__(self, capture_log: Path, context_length: int = 2048):
+        self.capture_log = capture_log
+        self.context_length = context_length
+        self.payloads: list[dict] = []
+        self.counted: list[dict] = []
+        self.threads: list[str] = []
+
+    def status(self):
+        n = self.context_length
+        return {
+            "is_gguf": True, "context_length": n, "requested_context_length": n, "speculative_type": "off",
+            "parallel_slots": 1, "resident_on_gpu": True, "supports_tools": True, "llama_cpp_installed_tag": "b1",
+        }
+
+    def load(self, payload, **kw):
+        self.context_length = payload["max_seq_length"]
+        return {"status": "loaded"}
+
+    def count_tokens(self, payload):
+        self.counted.append(copy.deepcopy(payload))
+        return {"input_tokens": count_messages(payload["messages"])}
+
+    def create_thread(self, thread_id, **kw):
+        self.threads.append(thread_id)
+
+    def put_messages(self, thread_id, rows):
+        return rows
+
+    def stream_completion(self, payload, **kw):
+        self.payloads.append(copy.deepcopy(payload))
+        budget = studio_prompt_budget(self.context_length, payload["max_tokens"])
+        if payload["context_overflow"] == "error" and count_messages(payload["messages"]) > budget:
+            return StreamResult(error = {"message": "context length exceeded"}, done = True)
+        with open(self.capture_log, "a", encoding = "utf-8") as handle:
+            # The shape studio_server.CaptureLog writes for Studio's own generation path.
+            row = {"sequence": len(self.payloads), "transport": "backend_stream",
+                   "url": "http://127.0.0.1:9/v1/chat/completions", "payload": payload}
+            handle.write(json.dumps(row) + "\n")
+        truncation = None
+        if payload.get("compact_context") and sum(m["role"] == "user" for m in payload["messages"]) > 1:
+            # Studio's forced reset drops the older groups and says so (manual new epoch).
+            truncation = {"checkpoint": True, "checkpoint_started": True, "manual": True,
+                          "archived_messages": 2, "dropped_messages": 2, "fits": True}
+        return StreamResult(text = "a short reply", usage = {"prompt_tokens": 10, "completion_tokens": 3},
+                            context_truncation = truncation, done = True)
+
+
+FAKE_CMDLINE = lambda n: [["llama-server", "--no-context-shift", "--parallel", "1", "-c", str(n)]]
+
+
+class SmokeRunTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = _smoke_config(self.root)
+        self.capture = self.root / "captured_payloads.jsonl"
+        self.studio = FakeStudio(self.capture)
+
+    def smoke(self, scope = "constrained_a", **kw) -> int:
+        run = runner.SmokeRun(
+            self.config, self.studio, capture_log = self.capture,
+            cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length),
+        )
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return run.execute(scope, **kw)
+
+    def cell_dir(self, case_id, policy, context = "constrained_a") -> Path:
+        return self.config.experiment_dir / "cases" / case_id / context / policy
+
+    def test_stop_after_case_leaves_next_case_untouched(self):
+        first, second = runner.SMOKE_MATRIX["constrained_a"][:2]
+        code = self.smoke(stop_after = 1)
+        self.assertEqual(code, 0)
+        self.assertTrue((self.cell_dir(*first) / "attempt-1" / "complete.json").exists())
+        self.assertFalse(self.cell_dir(*second).exists())
+        result = json.loads((self.cell_dir(*first) / "attempt-1" / "result.json").read_text())
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("score", result)
+        gate = json.loads((self.config.experiment_dir / "smoke" / "gate.json").read_text())
+        self.assertFalse(gate["passed"])
+
+    def test_resume_skips_completed_cells_and_refuses_without_it(self):
+        self.smoke(stop_after = 1)
+        first = runner.SMOKE_MATRIX["constrained_a"][0]
+        self.assertEqual(self.smoke(stop_after = 1), 2)
+        self.smoke(resume = True, stop_after = 1)
+        self.assertEqual(sorted(p.name for p in self.cell_dir(*first).iterdir()), ["attempt-1"])
+        self.assertTrue(self.cell_dir(*runner.SMOKE_MATRIX["constrained_a"][1]).exists())
+
+    def test_full_constrained_run_records_evidence_for_every_check(self):
+        self.smoke()
+        gate = json.loads((self.config.experiment_dir / "smoke" / "gate.json").read_text())
+        mine = {e["check"] for e in gate["entries"] if e["scope"] == "constrained_a"}
+        for check in ("cells", "1_three_checkpoints", "2_recall_and_clean_baselines", "3_inert_tool_history",
+                      "4_same_capped_tool_text", "5_oversized_baseline_errors", "6_summary_calls",
+                      "7_captures", "8_forced_compaction", "native_checkpoint_path"):
+            self.assertIn(check, mine)
+        entries = {e["check"]: e for e in gate["entries"] if e["scope"] == "constrained_a"}
+        self.assertTrue(entries["cells"]["passed"], entries["cells"]["detail"])
+        self.assertTrue(entries["4_same_capped_tool_text"]["passed"], entries["4_same_capped_tool_text"]["detail"])
+        self.assertTrue(entries["5_oversized_baseline_errors"]["passed"])
+        self.assertTrue(entries["7_captures"]["passed"], entries["7_captures"]["detail"])
+        self.assertIs(entries["8_forced_compaction"]["forced"], True)
+        self.assertTrue(entries["8_forced_compaction"]["passed"], entries["8_forced_compaction"]["detail"])
+        for entry in entries.values():
+            self.assertTrue(entry["evidence"], entry["check"])
+        # The fake reports no checkpoints, so the natural-reset check must fail, with counts.
+        self.assertFalse(entries["1_three_checkpoints"]["passed"])
+        self.assertEqual(entries["1_three_checkpoints"]["detail"]["natural_resets"], 0)
+        self.assertIn("smoke-three-checkpoints", gate["fixtures"]["constrained_a"])
+        self.assertFalse(gate["passed"])
+        # Baselines never carried a thread; count calls priced the same fields.
+        for payload in self.studio.payloads:
+            if payload["context_overflow"] == "error":
+                self.assertNotIn("thread_id", payload)
+        self.assertTrue(all(p["enable_thinking"] is False for p in self.studio.counted))
+
+    def test_full_scope_loads_derived_size_and_reuses_tool_free_cells(self):
+        code = self.smoke("full")
+        load = json.loads((self.config.experiment_dir / "smoke" / "full" / "load.json").read_text())
+        self.assertEqual(load["context_length"], derive_full_context(load["longest_tokens"], 512))
+        self.assertEqual(load["margin"], full_margin(load["longest_tokens"]))
+        self.assertEqual(self.studio.context_length, load["context_length"])
+        self.assertEqual(load["problems"], [])
+        reused = json.loads(next(self.cell_dir("smoke-short", "full", "constrained_b").glob("attempt-*/result.json")).read_text())
+        self.assertEqual(reused["reused_from"], "constrained_a")
+        self.assertEqual(reused["status"], "completed")
+        gate = json.loads((self.config.experiment_dir / "smoke" / "gate.json").read_text())
+        full = {e["check"]: e for e in gate["entries"] if e["scope"] == "full"}
+        self.assertTrue(full["full_load"]["passed"], full["full_load"]["detail"])
+        self.assertTrue(full["cells"]["passed"], full["cells"]["detail"])
+        self.assertEqual(code, 0 if all(e["passed"] for e in full.values()) else 1)
+
+    def test_failed_first_full_cell_fails_its_reused_cells(self):
+        cases, _ = smoke_cases(self.config.runtime.seed)
+        run = runner.SmokeRun(self.config, self.studio, capture_log = self.capture,
+                              cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length))
+        case = next(c for c in cases if c.case_id == "smoke-short")
+        attempt = run.store.begin(
+            case.case_id, "constrained_a", "full", case_hash = case_hash(case), config_hash = run.config_digest
+        )
+        attempt.complete({"status": "failed", "prediction": None, "score": None})
+        with redirect_stdout(io.StringIO()):
+            run._reuse_cell(case, "constrained_b", "constrained_a")
+        result = json.loads(next(self.cell_dir("smoke-short", "full", "constrained_b").glob("attempt-*/result.json")).read_text())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reused_from"], "constrained_a")
+
+
+class ErrorClassificationTests(unittest.TestCase):
+    """Ruling R21: what a Studio error does to a cell."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = _smoke_config(self.root)
+        self.capture = self.root / "captured_payloads.jsonl"
+        self.cases = {c.case_id: c for c in smoke_cases(self.config.runtime.seed)[0]}
+
+    def studio(self, error):
+        studio = FakeStudio(self.capture)
+        original = studio.stream_completion
+
+        def stream(payload, **kw):
+            failure = error(payload) if error else None
+            return StreamResult(error = failure, done = True) if failure else original(payload, **kw)
+
+        studio.stream_completion = stream
+        return studio
+
+    def run_cell(self, studio, case_id, policy):
+        run = runner.SmokeRun(self.config, studio, capture_log = self.capture,
+                              cmdlines = lambda: FAKE_CMDLINE(studio.context_length))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            ok = run._run_cell(self.cases[case_id], self.config.contexts["constrained_a"], policy)
+        cell = self.config.experiment_dir / "cases" / case_id / "constrained_a" / policy
+        return run, ok, cell
+
+    def status(self, cell, attempt = 1):
+        return json.loads((cell / f"attempt-{attempt}" / "result.json").read_text())["status"]
+
+    def test_classifier(self):
+        baseline = {"context_overflow": "error", "messages": []}
+        native = {"context_overflow": "truncate_oldest", "thread_id": "t", "messages": []}
+        classify = runner.classify_studio_error
+        self.assertEqual(classify({"http_status": 503, "message": "busy"}, baseline), "infrastructure")
+        self.assertEqual(classify({"http_status": 500}, native), "infrastructure")
+        self.assertEqual(classify({"http_status": 400, "message": "Prompt exceeds the context window"}, baseline), "cannot_fit")
+        self.assertEqual(classify({"message": "context length exceeded"}, baseline), "cannot_fit")
+        self.assertEqual(classify({"http_status": 422, "detail": "unknown field"}, baseline), "invalid_protocol")
+        self.assertEqual(classify({"http_status": 400, "message": "context too long"}, native), "invalid_protocol")
+        self.assertEqual(classify({"message": "generation stopped"}, native), "failed")
+
+    def test_http_5xx_leaves_attempt_incomplete_and_resume_retries(self):
+        studio = self.studio(lambda payload: {"http_status": 503, "message": "backend restarting"})
+        run, ok, cell = self.run_cell(studio, "smoke-short", "native")
+        self.assertFalse(ok)
+        self.assertEqual(run.failures[0]["case"], "smoke-short")
+        self.assertFalse((cell / "attempt-1" / "complete.json").exists())
+        self.assertFalse((cell / "attempt-1" / "result.json").exists())
+        _, ok, _ = self.run_cell(self.studio(None), "smoke-short", "native")
+        self.assertTrue(ok)
+        self.assertTrue((cell / "attempt-1" / "interrupted.json").exists())
+        self.assertEqual(self.status(cell, 2), "completed")
+
+    def test_baseline_context_error_is_cannot_fit(self):
+        error = lambda p: {"http_status": 400, "message": "request exceeds the context length"} if p["context_overflow"] == "error" else None
+        _, ok, cell = self.run_cell(self.studio(error), "smoke-short", "trim")
+        self.assertTrue(ok)
+        self.assertEqual(self.status(cell), "cannot_fit")
+
+    def test_other_4xx_is_invalid_protocol(self):
+        error = lambda p: {"http_status": 422, "detail": "messages.0.role: unexpected value"}
+        _, ok, cell = self.run_cell(self.studio(error), "smoke-short", "trim")
+        self.assertTrue(ok)
+        self.assertEqual(self.status(cell), "invalid_protocol")
+        _, ok, cell = self.run_cell(self.studio(error), "smoke-recall", "native")
+        self.assertEqual(self.status(cell), "invalid_protocol")
+
+
+class SmokeCliTests(unittest.TestCase):
+    def test_smoke_cli_no_longer_says_not_implemented(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "run.json")
+            with open(path, "w", encoding = "utf-8") as handle:
+                json.dump(sample_config(), handle)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                # Nothing listens on the discard port: the command must try Studio and fail closed.
+                code = runner.main(["smoke", "--config", path, "--base-url", "http://127.0.0.1:9", "--resume",
+                                    "--stop-after-case", "1", "--context", "constrained_b"])
+        self.assertNotIn("not implemented", err.getvalue())
+        self.assertEqual(code, 1)
+        self.assertIn("Studio", err.getvalue())
+
+
+# Synthetic evidence for evaluate_gate: one dict per call, as collected from an attempt.
+
+
+def gcall(purpose, round_index = None, *, request = None, truncation = None, captures = None, error = None):
+    payloads = captures if captures is not None else [{"messages": [{"role": "user", "content": "recent"}]}]
+    return {
+        "purpose": purpose, "round": round_index, "request": request or {"messages": []},
+        "context_truncation": truncation, "error": error, "capture": {"start": 0, "end": len(payloads)},
+        "captures": [{"payload": p} for p in payloads],
+    }
+
+
+def gcell(case_id, policy, calls = (), *, scope = "constrained_a", status = "completed", score = True, **result):
+    return {
+        "case": case_id, "policy": policy, "scope": scope, "context": scope,
+        "dir": f"/x/{scope}/{case_id}/{policy}/attempt-1",
+        "result": {"status": status, "score": score, "prediction": "ok", **result}, "calls": list(calls),
+    }
+
+
+def reset(round_index, *, archived = 4, forced = False, checkpoint = True, captures = None):
+    truncation = {"checkpoint_started": True, "archived_messages": archived, "dropped_messages": archived, "fits": True,
+                  "manual": forced}
+    if checkpoint:
+        truncation["checkpoint"] = {"id": f"cp{round_index}"}
+    request = {"messages": [], **({"compact_context": True} if forced else {})}
+    return gcall("bookkeeping", round_index, request = request, truncation = truncation, captures = captures)
+
+
+def steady(round_index, *, captures = None):
+    truncation = {"checkpoint": {"id": "cp"}, "checkpoint_started": False, "fits": True, "dropped_messages": 0}
+    return gcall("bookkeeping", round_index, truncation = truncation, captures = captures)
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.config = validate_config(sample_config())
+        cases, self.answers = smoke_cases(self.config.runtime.seed)
+        self.cases = {c.case_id: c for c in cases}
+
+    def gate(self, cells, *, oversized = None, full = None, scopes = ("constrained_a",)):
+        evidence = {"cells": cells, "runs": {scope: {"scope": scope, "infra_failures": []} for scope in scopes},
+                    "oversized": {"constrained_a": oversized} if oversized else {}, "full": full}
+        return runner.evaluate_gate(evidence, cases = self.cases, answers = self.answers, config = self.config)
+
+    def entry(self, gate, check, scope = "constrained_a"):
+        return next(e for e in gate["entries"] if e["check"] == check and e["scope"] == scope)
+
+    def test_gate_requires_three_natural_checkpoints_excluding_forced(self):
+        forced = gcell("smoke-forced", "native", [reset(0, forced = True)], forced = True)
+        rounds = [reset(0), steady(1), reset(2), steady(3), reset(4, forced = True)]
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds), forced])
+        check = self.entry(gate, "1_three_checkpoints")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["natural_resets"], 2)
+        self.assertEqual(len(check["detail"]["rounds"]), 5)
+        self.assertIs(self.entry(gate, "8_forced_compaction")["forced"], True)
+
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds + [steady(5), reset(6)]), forced])
+        self.assertTrue(self.entry(gate, "1_three_checkpoints")["passed"], self.entry(gate, "1_three_checkpoints"))
+
+        # An evicted filler turn back in a between-resets payload fails, even with enough resets.
+        evicted = self.cases["smoke-three-checkpoints"].source[0]["content"]
+        leaked = steady(5, captures = [{"messages": [{"role": "user", "content": evicted}]}])
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds + [leaked, reset(6)]), forced])
+        check = self.entry(gate, "1_three_checkpoints")
+        self.assertFalse(check["passed"])
+        self.assertTrue(any("evicted" in p for p in check["detail"]["problems"]))
+
+    def test_check_1_ignores_studio_carry_block_but_catches_evicted_turns_in_the_conversation(self):
+        case = self.cases["smoke-three-checkpoints"]
+        evicted = case.source[0]["content"]
+        newest = lambda r: {"role": "user", "content": case.source[case.rounds[r]]["content"]}
+        carried = {"role": "system", "content": f"rules\n<carried_forward>\n- {evicted}\n</carried_forward>"}
+        steady_with = lambda r, extra: steady(r, captures = [{"messages": [carried, *extra, newest(r)]}])
+        resets = lambda: [reset(r, captures = [{"messages": [carried, newest(r)]}]) for r in (2, 4, 6)]
+        rounds = resets()
+        rounds.insert(1, steady_with(3, []))
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds)])
+        check = self.entry(gate, "1_three_checkpoints")
+        self.assertTrue(check["passed"], check["detail"]["problems"])
+        steady_info = next(r for r in check["detail"]["rounds"] if r["round"] == 3)
+        self.assertEqual(steady_info["carried_forward_items"], 1)
+        self.assertGreater(steady_info["evicted_user_turns"], 0)
+        # The same evicted turn back as a conversation message (here assistant role) fails.
+        rounds = resets()
+        rounds.insert(1, steady_with(3, [{"role": "assistant", "content": evicted}]))
+        check = self.entry(self.gate([gcell("smoke-three-checkpoints", "native", rounds)]), "1_three_checkpoints")
+        self.assertFalse(check["passed"])
+        self.assertTrue(any("evicted" in p for p in check["detail"]["problems"]))
+
+    def test_check_8_needs_a_forced_round_studio_reports_as_a_manual_reset(self):
+        quiet = gcall("bookkeeping", 0, request = {"messages": [], "compact_context": True}, truncation = None)
+        check = self.entry(self.gate([gcell("smoke-forced", "native", [quiet], forced = True)]), "8_forced_compaction")
+        self.assertFalse(check["passed"])
+        self.assertIn("manual", " ".join(check["detail"]["problems"]))
+        unmanual = reset(1, forced = True)
+        unmanual["context_truncation"]["manual"] = False
+        check = self.entry(self.gate([gcell("smoke-forced", "native", [quiet, unmanual], forced = True)]), "8_forced_compaction")
+        self.assertFalse(check["passed"])
+        check = self.entry(self.gate([gcell("smoke-forced", "native", [quiet, reset(1, forced = True)], forced = True)]),
+                           "8_forced_compaction")
+        self.assertTrue(check["passed"], check["detail"])
+        self.assertEqual(check["detail"]["manual_resets"], [1])
+
+    def test_check_6_fails_a_summary_cut_at_max_tokens(self):
+        cell = self.summary_cell([(0, 900, True, None), (1, 900, True, None)])
+        self.assertTrue(self.entry(self.gate([cell]), "6_summary_calls")["passed"])
+        cell["calls"][-1]["finish_reason"] = "length"
+        check = self.entry(self.gate([cell]), "6_summary_calls")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["calls"][-1]["finish_reason"], "length")
+
+    def test_mask_must_mask_something(self):
+        rounds = [{"round": 0, "masked_ids": []}, {"round": 1, "masked_ids": []}]
+        check = self.entry(self.gate([gcell("smoke-tool", "mask", rounds = rounds)]), "mask_masked")
+        self.assertFalse(check["passed"])
+        rounds[1]["masked_ids"] = ["m002"]
+        check = self.entry(self.gate([gcell("smoke-tool", "mask", rounds = rounds)]), "mask_masked")
+        self.assertTrue(check["passed"])
+        self.assertEqual(check["detail"]["masked_ids"], ["m002"])
+
+    def test_gate_fails_on_dropped_notice_without_checkpoint(self):
+        notice = gcall("bookkeeping", 3, truncation = {"dropped_messages": 4, "fits": True})
+        rounds = [reset(0), steady(1), reset(2), steady(3), reset(4), notice]
+        gate = self.gate([
+            gcell("smoke-three-checkpoints", "native", rounds),
+            gcell("smoke-recall", "native", [notice]),
+        ])
+        check = self.entry(gate, "native_checkpoint_path")
+        self.assertFalse(check["passed"])
+        self.assertEqual({p["case"] for p in check["detail"]["without_checkpoint"]}, {"smoke-recall", "smoke-three-checkpoints"})
+        self.assertFalse(gate["passed"])
+        # A reset reported without the checkpoint key is not a natural checkpoint either.
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", [reset(0, checkpoint = False), reset(1), reset(2)])])
+        self.assertEqual(self.entry(gate, "1_three_checkpoints")["detail"]["natural_resets"], 2)
+
+    def test_smoke_refuses_forced_compaction_outside_tagged_case(self):
+        forced = gcell("smoke-forced", "native", [reset(0, forced = True)], forced = True)
+        gate = self.gate([forced])
+        self.assertTrue(self.entry(gate, "8_forced_compaction")["passed"])
+        sneaky = gcell("smoke-recall", "native", [reset(0, forced = True)])
+        gate = self.gate([forced, sneaky])
+        check = self.entry(gate, "8_forced_compaction")
+        self.assertFalse(check["passed"])
+        self.assertEqual([v["case"] for v in check["detail"]["forced_outside_tagged_case"]], ["smoke-recall"])
+        # And the replay itself never forces an untagged case.
+        client = FakeStudio(Path(tempfile.gettempdir()) / "unused-capture.jsonl")
+        source, _ = prepare_case(self.cases["smoke-short"], self.config.contexts["constrained_a"], words)
+        replay = NativeReplay(client, self.cases["smoke-short"], self.config.contexts["constrained_a"], self.config,
+                              lambda r: None, source = source, thread_id = "ace-t")
+        replay.observe(0)
+        self.assertNotIn("compact_context", client.payloads[0])
+
+    def test_uncapped_middle_in_a_generation_fails_check_3_but_counting_it_does_not(self):
+        middle = "check 033: subsystem cache-tier nominal"
+        evidence = {"t": {"capped": True, "capped_text": "HEAD\n[cut]\nTAIL", "capped_sha256": "x",
+                          "head_line": "HEAD", "tail_line": "TAIL", "omitted_middle": middle}}
+        tool_request = {"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+                                     {"role": "tool", "tool_call_id": "c1", "content": "HEAD\n[cut]\nTAIL"}],
+                        "studio_tool_history": True}
+        truncation = {"checkpoint": {}, "fits": True, "dropped_messages": 0}
+        native = gcell("smoke-tool", "native", [
+            gcall("count", request = {"messages": [{"role": "user", "content": middle}]}, captures = []),
+            gcall("bookkeeping", 1, request = tool_request, truncation = truncation, captures = [tool_request]),
+        ], tool_evidence = evidence)
+        negative = gcell("smoke-tool-negative", "native", prediction = "That is not available.")
+        check = self.entry(self.gate([native, negative]), "3_inert_tool_history")
+        self.assertTrue(check["passed"], check["detail"])
+        self.assertEqual(check["detail"]["first_tool_payload"], ["structured"])
+        leak = gcall("final", request = {"messages": [{"role": "user", "content": middle}]})
+        native["calls"].append(leak)
+        check = self.entry(self.gate([native, negative]), "3_inert_tool_history")
+        self.assertFalse(check["passed"])
+        self.assertEqual(len(check["detail"]["uncapped_middle_leaks"]), 1)
+
+    def test_short_control_must_show_no_checkpoint_and_nothing_dropped(self):
+        quiet = {"checkpoint": {}, "checkpoint_started": False, "dropped_messages": 0, "fits": True}
+        cells = [gcell("smoke-short", "native", [gcall("bookkeeping", 0, truncation = quiet), gcall("final")]),
+                 gcell("smoke-short", "trim")]
+        self.assertTrue(self.entry(self.gate(cells), "short_control")["passed"])
+        cells[0]["calls"].append(reset(0))
+        check = self.entry(self.gate(cells), "short_control")
+        self.assertFalse(check["passed"])
+        self.assertEqual(len(check["detail"]["problems"]), 1)
+
+    # --- failing evidence for every check (fix round 1) ---
+
+    def tool_cell(self, policy, content = "CAPPED", *, evidence_sha = None):
+        import hashlib
+
+        request = {"messages": [{"role": "tool", "tool_call_id": "c1", "content": content}]}
+        sha = evidence_sha or hashlib.sha256(b"CAPPED").hexdigest()
+        return gcell("smoke-tool", policy, [gcall("count", request = request, captures = [])],
+                     tool_evidence = {"t": {"capped_sha256": sha}})
+
+    def test_check_4_fails_on_differing_or_missing_tool_text(self):
+        policies = ("native", "trim", "mask", "summary")
+        good = [self.tool_cell(p) for p in policies]
+        self.assertTrue(self.entry(self.gate(good), "4_same_capped_tool_text")["passed"])
+        differing = [self.tool_cell(p) for p in policies[:3]] + [self.tool_cell("summary", "OTHER")]
+        check = self.entry(self.gate(differing), "4_same_capped_tool_text")
+        self.assertFalse(check["passed"])
+        self.assertIn("differs", " ".join(check["detail"]["problems"]))
+        missing = good[:3] + [gcell("smoke-tool", "summary", [gcall("count", captures = [])])]
+        check = self.entry(self.gate(missing), "4_same_capped_tool_text")
+        self.assertFalse(check["passed"])
+        self.assertIn("summary", " ".join(check["detail"]["problems"]))
+
+    def oversized(self, **kw):
+        record = {"request": {"context_overflow": "error", "messages": []}, "output": "", "captures": [],
+                  "error": {"http_status": 400, "message": "prompt exceeds the context window"},
+                  "counted_tokens": 6000, "prompt_budget": 1536, "path": "/x/oversized.json"}
+        record.update(kw)
+        return self.entry(self.gate([], oversized = record), "5_oversized_baseline_errors")
+
+    def test_check_5_requires_a_context_error_on_a_counted_oversized_request(self):
+        self.assertTrue(self.oversized()["passed"])
+        self.assertFalse(self.oversized(error = None, output = "a truncated answer")["passed"])
+        self.assertFalse(self.oversized(output = "partial text")["passed"])
+        self.assertFalse(self.oversized(error = {"http_status": 422, "detail": "bad field"})["passed"])
+        self.assertFalse(self.oversized(error = {"http_status": 503, "message": "context busy"})["passed"])
+        check = self.oversized(counted_tokens = 1000)
+        self.assertFalse(check["passed"])
+        self.assertIn("budget", " ".join(check["detail"]["problems"]))
+
+    def summary_cell(self, calls):
+        rows = []
+        for index, tokens, matched, error in calls:
+            messages = [{"role": "user", "content": f"chunk {index}"}]
+            counted = messages if matched else [{"role": "user", "content": "something else"}]
+            rows.append(gcall("count", request = {"messages": counted}, captures = []))
+            rows[-1]["tokens"] = tokens
+            rows.append(gcall("summary", index, request = {"messages": messages}, error = error))
+        return gcell("smoke-recall", "summary", rows)
+
+    def test_check_6_fails_with_few_over_budget_or_unmatched_summary_calls(self):
+        check6 = lambda calls: self.entry(self.gate([self.summary_cell(calls)]), "6_summary_calls")
+        self.assertTrue(check6([(0, 900, True, None), (1, 1500, True, None)])["passed"])
+        self.assertFalse(check6([(0, 900, True, None)])["passed"])
+        over = check6([(0, 900, True, None), (1, 1600, True, None)])
+        self.assertFalse(over["passed"])
+        self.assertEqual([c["ok"] for c in over["detail"]["calls"]], [True, False])
+        unmatched = check6([(0, 900, True, None), (1, 900, False, None)])
+        self.assertFalse(unmatched["passed"])
+        self.assertIsNone(unmatched["detail"]["calls"][1]["counted_tokens"])
+        self.assertFalse(check6([(0, 900, True, None), (1, 900, True, {"message": "x"})])["passed"])
+
+    def test_check_3_negative_control_must_not_recall_the_tool_evidence(self):
+        needles = self.answers["smoke-tool"].expected.split("\n")
+        tool_request = {"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+                                     {"role": "tool", "tool_call_id": "c1", "content": "HEAD\nTAIL"}],
+                        "studio_tool_history": True}
+        evidence = {"t": {"capped": True, "capped_text": "HEAD\nTAIL", "capped_sha256": "x",
+                          "head_line": "HEAD", "tail_line": "TAIL", "omitted_middle": "MIDDLE-0000"}}
+        native = gcell("smoke-tool", "native", [gcall("bookkeeping", 1, request = tool_request,
+                       truncation = {"checkpoint": {}, "fits": True}, captures = [tool_request])],
+                       tool_evidence = evidence)
+        check3 = lambda negative: self.entry(self.gate([native, negative]), "3_inert_tool_history")
+        self.assertTrue(check3(gcell("smoke-tool-negative", "native", prediction = "Not available."))["passed"])
+        recalled = gcell("smoke-tool-negative", "native", score = False, prediction = f"It was {needles[0]}.")
+        self.assertFalse(check3(recalled)["passed"])
+        leaked = gcell("smoke-tool-negative", "native", [gcall("final", captures = [
+            {"messages": [{"role": "user", "content": f"<recalled_conversation>{needles[1]}</recalled_conversation>"}]}])],
+            prediction = "Not available.")
+        check = check3(leaked)
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["negative_control"]["evidence_in_payloads"], [needles[1]])
+
+    def test_check_7_fails_without_a_capture_range(self):
+        row = gcall("final")
+        row["capture"] = {"start": None, "end": None}
+        check = self.entry(self.gate([gcell("smoke-recall", "trim", [row])]), "7_captures")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["mismatches"][0]["problem"], "no capture range recorded")
+
+    def test_full_load_fails_on_wrong_size_or_problems(self):
+        load = {"longest_tokens": 9000, "context_length": 10240, "problems": [], "path": "/x/load.json"}
+        entry = lambda l: self.entry(self.gate([], full = l, scopes = ("full",)), "full_load", "full")
+        self.assertTrue(entry(load)["passed"])
+        self.assertFalse(entry({**load, "context_length": 8192})["passed"])
+        self.assertFalse(entry({**load, "problems": ["-c: expected 10240, got '8192'"]})["passed"])
+        self.assertFalse(entry(None)["passed"])
+
+    def test_cells_check_fails_when_studio_rejects_what_the_harness_counted_as_fitting(self):
+        rejected = gcell("smoke-short", "trim", status = "cannot_fit",
+                         cannot_fit = {"reason": "studio_context_error", "error": {"message": "context"}})
+        honest = gcell("smoke-recall", "trim", status = "cannot_fit", cannot_fit = {"reason": "newest_group_over_budget"})
+        check = self.entry(self.gate([honest]), "cells")
+        self.assertNotIn("smoke-recall/constrained_a/trim", check["detail"]["not_ok"])
+        check = self.entry(self.gate([honest, rejected]), "cells")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["count_disagreements"][0]["cell"], "smoke-short/constrained_a/trim")
+        self.assertIn(rejected["dir"], check["detail"]["count_disagreements"][0]["evidence"])
+
+    def test_extra_native_captures_are_listed_not_failed(self):
+        native = gcell("smoke-recall", "native", [gcall("bookkeeping", 0, captures = [{"messages": []}] * 3)])
+        baseline = gcell("smoke-recall", "trim", [gcall("final", captures = [{"messages": []}] * 2)])
+        gate = self.gate([native])
+        check = self.entry(gate, "7_captures")
+        self.assertTrue(check["passed"], check)
+        self.assertEqual(check["detail"]["recall_continuations"][0]["extra"], 2)
+        check = self.entry(self.gate([native, baseline]), "7_captures")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["mismatches"][0]["captures"], 2)
+
+    def test_baseline_with_recall_block_or_thread_fails_check_2(self):
+        dirty = gcell("smoke-recall", "trim", [gcall("final", captures = [{"messages": [
+            {"role": "user", "content": "<recalled_conversation>x</recalled_conversation>"}]}])])
+        threaded = gcell("smoke-recall", "summary", [gcall("final", request = {"messages": [], "thread_id": "t"})])
+        check = self.entry(self.gate([gcell("smoke-recall", "native"), dirty, threaded]), "2_recall_and_clean_baselines")
+        self.assertFalse(check["passed"])
+        self.assertEqual(len(check["detail"]["violations"]), 2)
+
+
+class LiveCounterTests(unittest.TestCase):
+    def test_count_text_subtracts_empty_user_message_and_logs_counts(self):
+        studio = FakeStudio(Path(tempfile.gettempdir()) / "unused.jsonl")
+        logged = []
+        counter = runner.LiveCounter(studio, max_tokens = 512, log = logged.append)
+        self.assertEqual(counter.count_text("one two three"), 3)
+        self.assertEqual(counter.count_text("four"), 1)
+        self.assertEqual(len(studio.counted), 3)  # the empty message is counted once
+        self.assertEqual({r["purpose"] for r in logged}, {"count"})
+        tool = [{"role": "tool", "content": "x", "tool_call_id": "c"}]
+        counter.count(tool)
+        self.assertIs(studio.counted[-1]["studio_tool_history"], True)
+        self.assertIs(studio.counted[-1]["enable_thinking"], False)
+        self.assertNotIn("thread_id", studio.counted[-1])
+        self.assertIs(studio.counted[-1]["enable_tools"], False)
+        runner.LiveCounter(studio, max_tokens = 512, thread_id = "ace-x").count([])
+        self.assertEqual(studio.counted[-1]["thread_id"], "ace-x")
+        self.assertNotIn("enable_tools", studio.counted[-1])
+
+    def busy_studio(self, busy_for):
+        from experiments.auto_compaction.studio_adapter import AdapterError
+
+        studio = FakeStudio(Path(tempfile.gettempdir()) / "unused.jsonl")
+        original = studio.count_tokens
+        state = {"left": busy_for}
+
+        def count_tokens(payload):
+            if state["left"] > 0:
+                state["left"] -= 1
+                raise AdapterError('POST /api/inference/chat/count_tokens -> HTTP 503: '
+                                   '{"detail": "Cannot count tokens while a generation is in progress."}')
+            return original(payload)
+
+        studio.count_tokens = count_tokens
+        return studio
+
+    def test_count_retries_while_a_generation_is_in_progress(self):
+        sleeps = []
+        counter = runner.LiveCounter(self.busy_studio(4), max_tokens = 512, sleep = sleeps.append)
+        self.assertEqual(counter.count([{"role": "user", "content": "a b"}]), 6)
+        self.assertEqual(sleeps, [1, 2, 4, 8])
+        sleeps.clear()
+        counter = runner.LiveCounter(self.busy_studio(100), max_tokens = 512, sleep = sleeps.append)
+        with self.assertRaisesRegex(Exception, "generation is in progress"):
+            counter.count([])
+        self.assertEqual(sleeps, [1, 2, 4, 8, 15, 15, 15, 15, 15, 15])
+        other = FakeStudio(Path(tempfile.gettempdir()) / "unused.jsonl")
+        from experiments.auto_compaction.studio_adapter import AdapterError
+
+        def broken(payload):
+            raise AdapterError("POST /api/inference/chat/count_tokens -> HTTP 503: model not loaded")
+
+        other.count_tokens = broken
+        sleeps.clear()
+        with self.assertRaises(AdapterError):
+            runner.LiveCounter(other, max_tokens = 512, sleep = sleeps.append).count([])
+        self.assertEqual(sleeps, [])
+
+    def test_summary_calls_send_the_output_allowance_not_the_allocation(self):
+        config = validate_config(sample_config())
+        records, sent = [], []
+        generate = lambda payload: sent.append(payload) or StreamResult(text = "s", finish_reason = "stop")
+        case = toy_case(tools = False)
+        ctx = ctx_with(60)
+        source, _ = prepare_case(case, ctx, words)
+        replay = OfflineReplay(case, ctx, "summary", count_messages, generate, records.append, config.tuning,
+                               source = source, count_text = words, runtime = config.runtime, summary_prompt = "Sum.")
+        for index in range(len(case.rounds)):
+            replay.observe(index)
+        summaries = [r for r in records if r["purpose"] == "summary"]
+        self.assertTrue(summaries)
+        for record in summaries:
+            self.assertEqual(record["request"]["max_tokens"], ctx.max_output_tokens)
+            self.assertEqual(record["allocation"], 256)
+            self.assertEqual(record["finish_reason"], "stop")
+
+
 class RunCheckedTests(unittest.TestCase):
     """The notebook's subprocess runner: output streams through, a non-zero exit stops the run."""
 
@@ -352,322 +1607,6 @@ class RunCheckedTests(unittest.TestCase):
             )
         self.assertIn("FAILED here", out.getvalue())
         self.assertIn("exit 3", str(caught.exception))
-
-
-
-# --- Day 2: append-only logs, atomic results and durable per-case saves -----------------
-
-DATA_HASH = "a" * 64
-CONFIG_HASH = "b" * 64
-KEY = runner.CaseKey("smoke", "dev", "case-1", "trim", "constrained_a")
-OTHER_KEY = runner.CaseKey("smoke", "dev", "case-2", "trim", "constrained_a")
-
-
-def make_store(tmp, *, data_hash = DATA_HASH, config_hash = CONFIG_HASH, **kw):
-    (Path(tmp) / "drive" / "exp").mkdir(parents = True, exist_ok = True)  # check_durable_root's folder
-    return runner.CaseStore(
-        Path(tmp) / "local" / "cases",
-        Path(tmp) / "drive" / "exp" / "cases",
-        data_hash = data_hash,
-        config_hash = config_hash,
-        **kw,
-    )
-
-
-def durable_attempt(tmp, key, number) -> Path:
-    return Path(tmp) / "drive" / "exp" / "cases" / key.relpath / f"attempt-{number}"
-
-
-def finish_completed(store, key = KEY):
-    attempt = store.begin(key)
-    attempt.log_call({"purpose": "answer", "prompt_tokens": 10})
-    attempt.write_result({"status": "completed", "prediction": "x"})
-    return attempt, attempt.finish("completed")
-
-
-class ArtifactFileTests(unittest.TestCase):
-    def test_append_jsonl_adds_one_line_per_record_and_keeps_earlier_lines(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "calls.jsonl"
-            runner.append_jsonl(path, {"n": 1})
-            runner.append_jsonl(path, {"n": 2, "text": "two\nlines"})
-            lines = path.read_text(encoding = "utf-8").splitlines()
-            self.assertEqual([json.loads(line) for line in lines], [{"n": 1}, {"n": 2, "text": "two\nlines"}])
-
-    def test_append_jsonl_refuses_values_json_cannot_hold(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "calls.jsonl"
-            with self.assertRaises(ValueError):
-                runner.append_jsonl(path, {"rate": float("nan")})
-            self.assertFalse(path.exists())
-
-    def test_write_json_atomic_replaces_the_whole_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "result.json"
-            runner.write_json_atomic(path, {"status": "running", "long": "x" * 100})
-            runner.write_json_atomic(path, {"status": "completed"})
-            self.assertEqual(json.loads(path.read_text(encoding = "utf-8")), {"status": "completed"})
-            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["result.json"])
-
-    def test_write_json_atomic_keeps_the_old_file_when_serialization_fails(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "result.json"
-            runner.write_json_atomic(path, {"status": "running"})
-            with self.assertRaises(TypeError):
-                runner.write_json_atomic(path, {"status": {1, 2}})
-            self.assertEqual(json.loads(path.read_text(encoding = "utf-8")), {"status": "running"})
-            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["result.json"])
-
-    def test_sha256_json_ignores_key_order(self):
-        self.assertEqual(runner.sha256_json({"a": 1, "b": [1, 2]}), runner.sha256_json({"b": [1, 2], "a": 1}))
-        self.assertNotEqual(runner.sha256_json({"a": 1}), runner.sha256_json({"a": 2}))
-        self.assertRegex(runner.sha256_json({}), r"^[0-9a-f]{64}$")
-
-
-class CaseKeyTests(unittest.TestCase):
-    def test_lays_cases_out_by_suite_split_case_policy_and_context(self):
-        self.assertEqual(KEY.relpath, PurePosixPath("smoke/dev/case-1/trim/constrained_a"))
-
-    def test_rejects_parts_that_could_escape_or_mislabel_the_layout(self):
-        good = dict(suite = "smoke", split = "dev", case_id = "c1", policy = "trim", context = "full")
-        for field, bad in [
-            ("suite", "../x"),
-            ("split", "a/b"),
-            ("case_id", ""),
-            ("case_id", ".hidden"),
-            ("policy", "verbatim"),
-            ("context", "constrained_c"),
-        ]:
-            with self.subTest(field = field, bad = bad), self.assertRaises(runner.ArtifactError):
-                runner.CaseKey(**{**good, field: bad})
-
-
-class CaseStoreTests(unittest.TestCase):
-    def test_a_finished_case_is_complete_on_durable_storage_with_checksums(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            self.assertIsNone(store.completed(KEY))
-            attempt, manifest = finish_completed(store)
-            self.assertEqual(attempt.number, 1)
-            self.assertEqual(manifest["status"], "completed")
-            self.assertEqual(manifest["attempt"], 1)
-            self.assertEqual((manifest["data_hash"], manifest["config_hash"]), (DATA_HASH, CONFIG_HASH))
-            durable = durable_attempt(tmp, KEY, 1)
-            self.assertEqual(sorted(manifest["files"]), ["attempt.json", "calls.jsonl", "result.json"])
-            for name, digest in manifest["files"].items():
-                self.assertEqual(runner.sha256_file(durable / name), digest)
-                self.assertEqual(runner.sha256_file(attempt.local_dir / name), digest)
-            self.assertEqual(json.loads((durable / "complete.json").read_text(encoding = "utf-8")), manifest)
-            self.assertEqual(store.completed(KEY), manifest)
-            status = json.loads((durable / "attempt.json").read_text(encoding = "utf-8"))["status"]
-            self.assertEqual(status, "completed")
-
-    def test_records_are_stamped_with_their_case_and_attempt(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            attempt = make_store(tmp).begin(KEY)
-            attempt.log_call({"purpose": "answer"})
-            attempt.log_event({"type": "checkpoint"})
-            call = json.loads((attempt.local_dir / "calls.jsonl").read_text(encoding = "utf-8"))
-            event = json.loads((attempt.local_dir / "events.jsonl").read_text(encoding = "utf-8"))
-            for record in (call, event):
-                self.assertEqual(
-                    {k: record[k] for k in ("suite", "split", "case_id", "policy", "context", "attempt")},
-                    {"suite": "smoke", "split": "dev", "case_id": "case-1", "policy": "trim",
-                     "context": "constrained_a", "attempt": 1},
-                )
-            with self.assertRaises(runner.ArtifactError):
-                attempt.log_call({"policy": "mask"})
-            with self.assertRaises(runner.ArtifactError):
-                attempt.log_event({"attempt": 7})
-
-    def test_finish_needs_a_terminal_status_that_matches_the_result(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            attempt = store.begin(KEY)
-            with self.assertRaises(runner.ArtifactError):
-                attempt.finish("completed")  # no result written yet
-            attempt.write_result({"status": "cannot_fit"})
-            for bad in ("running", "interrupted", "pending", "completed"):
-                with self.subTest(status = bad), self.assertRaises(runner.ArtifactError):
-                    attempt.finish(bad)
-            self.assertIsNone(store.completed(KEY))
-            self.assertEqual(attempt.finish("cannot_fit")["status"], "cannot_fit")
-
-    def test_a_finished_attempt_takes_no_more_writes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            attempt, _ = finish_completed(make_store(tmp))
-            for write in (
-                lambda: attempt.log_call({"purpose": "late"}),
-                lambda: attempt.log_event({"type": "late"}),
-                lambda: attempt.write_state({"cursor": 3}),
-                lambda: attempt.write_result({"status": "completed"}),
-                lambda: attempt.finish("completed"),
-            ):
-                with self.assertRaises(runner.ArtifactError):
-                    write()
-
-    def test_a_completed_case_cannot_start_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            finish_completed(store)
-            with self.assertRaises(runner.ArtifactError):
-                store.begin(KEY)
-            with self.assertRaises(runner.ArtifactError):
-                make_store(tmp).begin(KEY)
-
-    def test_a_conflicting_durable_file_blocks_completion(self):
-        # Durable case files are immutable: a different file already there stops the save,
-        # and no completion record appears.
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            attempt = store.begin(KEY)
-            attempt.write_result({"status": "completed"})
-            durable = durable_attempt(tmp, KEY, 1)
-            durable.mkdir(parents = True)
-            (durable / "result.json").write_text('{"status": "failed"}', encoding = "utf-8")
-            with self.assertRaises(runner.ArtifactError):
-                attempt.finish("completed")
-            self.assertFalse((durable / "complete.json").exists())
-            self.assertIsNone(store.completed(KEY))
-
-    def test_an_interrupted_attempt_restarts_fresh_and_keeps_its_cost(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first = make_store(tmp).begin(KEY)
-            first.log_call({"purpose": "answer", "prompt_tokens": 99})
-            # The kernel stops here; the notebook is rerun with --resume.
-            second = make_store(tmp).begin(KEY)
-            self.assertEqual(second.number, 2)
-            self.assertEqual(sorted(p.name for p in second.local_dir.iterdir()), ["attempt.json"])
-            kept = durable_attempt(tmp, KEY, 1)
-            self.assertFalse((kept / "complete.json").exists())
-            self.assertEqual(json.loads((kept / "attempt.json").read_text(encoding = "utf-8"))["status"], "interrupted")
-            self.assertEqual(json.loads((kept / "calls.jsonl").read_text(encoding = "utf-8"))["prompt_tokens"], 99)
-
-    def test_resume_after_losing_content_trusts_only_durable_storage(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            _, manifest = finish_completed(store)
-            store.begin(OTHER_KEY).log_call({"purpose": "answer"})  # never saved: runtime dies
-            shutil.rmtree(Path(tmp) / "local")
-            fresh = make_store(tmp)
-            self.assertEqual(fresh.completed(KEY), manifest)
-            self.assertIsNone(fresh.completed(OTHER_KEY))
-            self.assertEqual(fresh.begin(OTHER_KEY).number, 1)
-
-    def test_attempt_numbers_continue_from_durable_storage(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            make_store(tmp).begin(KEY)
-            make_store(tmp).begin(KEY)  # keeps attempt 1 on durable storage as interrupted
-            shutil.rmtree(Path(tmp) / "local")
-            self.assertEqual(make_store(tmp).begin(KEY).number, 2)
-
-    def test_a_changed_durable_file_is_reported_not_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            finish_completed(store)
-            (durable_attempt(tmp, KEY, 1) / "result.json").write_text('{"status": "completed", "x": 1}')
-            with self.assertRaises(runner.ArtifactError):
-                store.completed(KEY)
-
-    def test_a_save_that_never_fully_landed_is_rerun_not_skipped(self):
-        # Drive uploads in the background: a VM that dies can leave complete.json up there while a
-        # file it lists never arrived. That save did not succeed, so the case runs again.
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            finish_completed(store)
-            (durable_attempt(tmp, KEY, 1) / "result.json").unlink()
-            shutil.rmtree(Path(tmp) / "local")
-            fresh = make_store(tmp)
-            self.assertIsNone(fresh.completed(KEY))
-            _, manifest = finish_completed(fresh)
-            self.assertEqual(manifest["attempt"], 2)
-            self.assertEqual(make_store(tmp).completed(KEY), manifest)
-
-    def test_a_result_from_other_data_or_config_is_reported_not_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            finish_completed(make_store(tmp))
-            for changed in (dict(data_hash = "c" * 64), dict(config_hash = "d" * 64)):
-                with self.subTest(**changed), self.assertRaises(runner.ArtifactError):
-                    make_store(tmp, **changed).completed(KEY)
-
-    def test_a_moved_completion_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            finish_completed(store)
-            durable_attempt(tmp, KEY, 1).rename(durable_attempt(tmp, KEY, 2))
-            with self.assertRaises(runner.ArtifactError):
-                store.completed(KEY)
-
-    def test_two_completed_attempts_are_an_error_not_a_choice(self):
-        # Two valid completions would mean the case was scored twice.
-        with tempfile.TemporaryDirectory() as tmp:
-            store = make_store(tmp)
-            _, manifest = finish_completed(store)
-            second = durable_attempt(tmp, KEY, 2)
-            shutil.copytree(durable_attempt(tmp, KEY, 1), second)
-            runner.write_json_atomic(second / "complete.json", {**manifest, "attempt": 2})
-            with self.assertRaises(runner.ArtifactError) as caught:
-                store.completed(KEY)
-            self.assertIn("completes once", str(caught.exception))
-
-    def test_a_symlink_in_the_attempt_is_refused_and_not_followed(self):
-        # Guards the Studio home: a link to a credential file must never be copied to Drive.
-        with tempfile.TemporaryDirectory() as tmp:
-            secret = Path(tmp) / "secret.txt"
-            secret.write_text("api-key", encoding = "utf-8")
-            attempt = make_store(tmp).begin(KEY)
-            attempt.write_result({"status": "completed"})
-            (attempt.local_dir / "linked.txt").symlink_to(secret)
-            with self.assertRaises(runner.ArtifactError):
-                attempt.finish("completed")
-            copied = [p.read_text() for p in (Path(tmp) / "drive").rglob("*") if p.is_file()]
-            self.assertNotIn("api-key", copied)
-
-    def test_refuses_overlapping_roots_excluded_paths_and_bad_hashes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            local = Path(tmp) / "local" / "cases"
-            with self.assertRaises(runner.ArtifactError):
-                runner.CaseStore(local, local / "drive", data_hash = DATA_HASH, config_hash = CONFIG_HASH)
-            with self.assertRaises(runner.ArtifactError):
-                runner.CaseStore(local / "x", local.parent, data_hash = DATA_HASH, config_hash = CONFIG_HASH)
-            with self.assertRaises(runner.ArtifactError):
-                make_store(tmp, exclude = [local / "studio_home"])
-            with self.assertRaises(runner.ArtifactError):
-                make_store(tmp, exclude = [Path(tmp) / "drive"])
-            with self.assertRaises(runner.ArtifactError):
-                make_store(tmp, data_hash = "not-a-hash")
-            make_store(tmp, exclude = [Path(tmp) / "local" / "studio_home"])
-
-    def test_an_unmounted_destination_stops_the_save(self):
-        # Never mkdir a durable path whose experiment folder is gone: with Drive unmounted it would
-        # land on /content and look saved.
-        with tempfile.TemporaryDirectory() as tmp:
-            drive = Path(tmp) / "drive"
-            unmounted = runner.CaseStore(
-                Path(tmp) / "local" / "cases", drive / "exp" / "cases",
-                data_hash = DATA_HASH, config_hash = CONFIG_HASH,
-            )
-            for call in (lambda: unmounted.completed(KEY), lambda: unmounted.begin(KEY)):
-                with self.assertRaises(runner.ArtifactError):
-                    call()
-            self.assertFalse(drive.exists())
-            attempt = make_store(tmp).begin(KEY)
-            attempt.write_result({"status": "completed"})
-            shutil.rmtree(drive)  # the mount drops mid-case
-            with self.assertRaises(runner.ArtifactError):
-                attempt.finish("completed")
-            self.assertFalse(drive.exists())
-
-    def test_from_config_saves_under_the_experiment_on_both_sides(self):
-        raw = sample_config()
-        raw["durable_root"] = "/content/drive/MyDrive/auto-compaction-eval"
-        store = runner.CaseStore.from_config(validate_config(raw), data_hash = DATA_HASH, config_hash = CONFIG_HASH)
-        self.assertEqual(store.local_root, Path("/content/auto-compaction-eval/day1-gate/cases"))
-        self.assertEqual(store.durable_root, Path("/content/drive/MyDrive/auto-compaction-eval/day1-gate/cases"))
-        with self.assertRaises(ConfigError):
-            runner.CaseStore.from_config(
-                validate_config(sample_config()), data_hash = DATA_HASH, config_hash = CONFIG_HASH
-            )
 
 
 class DurableRootCheckTests(unittest.TestCase):
@@ -717,3 +1656,21 @@ class DurableRootCheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoadCallsCaptureTests(unittest.TestCase):
+    """The passthrough hook also records llama-server /tokenize posts; the gate's checks count
+    and read generation payloads only, while the attempt keeps every capture."""
+
+    def test_checks_see_only_generation_captures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "calls.jsonl").write_text(json.dumps({"call_id": "c0001", "purpose": "answer"}) + "\n")
+            rows = [
+                {"call_id": "c0001", "line": 0, "url": "http://127.0.0.1:9/tokenize", "payload": {"content": "x"}},
+                {"call_id": "c0001", "line": 1, "url": "http://127.0.0.1:9/v1/chat/completions", "payload": {"messages": []}},
+            ]
+            (directory / "captures.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            calls = runner._load_calls(directory)
+            self.assertEqual([c["line"] for c in calls[0]["captures"]], [1])
+            self.assertEqual(len((directory / "captures.jsonl").read_text().splitlines()), 2)

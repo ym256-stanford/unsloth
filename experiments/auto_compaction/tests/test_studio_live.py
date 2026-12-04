@@ -1,4 +1,4 @@
-"""Day 1 gate against a real Studio and model. Colab only.
+"""Day 1 and Day 2 gates against a real Studio and model. Colab only.
 
 Needs, in the environment:
   AUTO_COMPACTION_LIVE=1
@@ -12,6 +12,12 @@ constrained sizes (preflight does that). Run with:
 Gate (plan, Day 1): a natural checkpoint, archived evidence recalled from the right thread
 only, and follow-up turns that keep the epoch instead of regrowing or resetting again.
 Everything a test sees is also written under <experiment_dir>/day1_gate/ for the record.
+
+Day 2 (``Day2SmokeTests``): the ``smoke`` command has already run for constrained_a,
+constrained_b and full; these tests read <experiment_dir>/smoke/gate.json (from the config in
+AUTO_COMPACTION_CONFIG) and require every entry to pass. They need no model loaded:
+
+  python -m pytest experiments/auto_compaction/tests/test_studio_live.py -m live -k Day2SmokeTests -v
 """
 
 import json
@@ -22,6 +28,7 @@ import uuid
 from pathlib import Path
 
 from experiments.auto_compaction import studio_adapter as sa
+from experiments.auto_compaction.datasets import filler_turn
 from experiments.auto_compaction.studio_server import generation_records
 from experiments.auto_compaction.runner import load_config
 
@@ -36,27 +43,6 @@ LIVE = os.environ.get("AUTO_COMPACTION_LIVE") == "1"
 SECRET = "ORCHID-7341"
 TOOL_SECRET = "KESTREL-5508"
 TOOL_QUESTION = "What seal number did the shipping manifest lookup return for crate 12?"
-TOPICS = [
-    "the history of lighthouse keeping on rocky northern coasts",
-    "how sourdough starters behave in cold kitchens",
-    "the migration routes of arctic terns",
-    "why medieval cathedrals took generations to build",
-    "the chemistry of rust on old iron bridges",
-    "how glaciers carve valleys over thousands of years",
-    "the economics of small fishing harbours",
-    "how violin makers choose and season spruce",
-]
-
-
-def filler_turn(index: int) -> tuple[str, str]:
-    """Deterministic, fact-free scripted turn pair of roughly 300 tokens."""
-    topic = TOPICS[index % len(TOPICS)]
-    user = f"Part {index + 1}: tell me a few general things about {topic}. Keep it descriptive."
-    sentence = (
-        f"Regarding {topic}, people often notice slow changes that build up over many seasons, "
-        "shaped by weather, materials, patience and the habits of the communities involved. "
-    )
-    return user, sentence * 6
 
 
 def captured_since(log: Path, start: int) -> list[dict]:
@@ -401,6 +387,49 @@ class Day1GateTests(unittest.TestCase):
         self.assertNotIn(TOOL_SECRET, result.text)
         for record in captured:
             self.assertNotIn(TOOL_SECRET, payload_text(record), "another thread's tool result leaked into this one")
+
+
+@unittest.skipUnless(LIVE, "set AUTO_COMPACTION_LIVE=1 in Colab after the three smoke runs")
+class Day2SmokeTests(unittest.TestCase):
+    """The Day 2 gate is gate.json itself: every check reads saved evidence, so the test only
+    has to insist that the file is complete and that nothing in it failed."""
+
+    @classmethod
+    def setUpClass(cls):
+        from experiments.auto_compaction.runner import SMOKE_SCOPES
+
+        cls.config = load_config(os.environ["AUTO_COMPACTION_CONFIG"])
+        cls.path = cls.config.experiment_dir / "smoke" / "gate.json"
+        if not cls.path.exists():
+            raise AssertionError(f"{cls.path} is missing: run smoke for {', '.join(SMOKE_SCOPES)} first")
+        cls.gate = json.loads(cls.path.read_text(encoding = "utf-8"))
+        cls.scopes = SMOKE_SCOPES
+
+    def test_gate_belongs_to_this_config(self):
+        from experiments.auto_compaction.runner import config_hash
+
+        self.assertEqual(self.gate["experiment"], self.config.experiment_id)
+        self.assertEqual(self.gate["config_hash"], config_hash(self.config), "gate.json was built under another config")
+
+    def test_every_scope_ran(self):
+        ran = {entry["scope"] for entry in self.gate["entries"] if entry["check"] != "context_ran"}
+        self.assertEqual(ran, set(self.scopes), f"scopes without a smoke run: {set(self.scopes) - ran}")
+
+    def test_every_entry_passes(self):
+        self.assertTrue(self.gate["entries"], "gate.json has no entries")
+        for entry in self.gate["entries"]:
+            with self.subTest(check = entry["check"], scope = entry["scope"]):
+                self.assertTrue(
+                    entry["passed"],
+                    json.dumps({"evidence": entry["evidence"], "detail": entry["detail"]}, indent = 1, default = str)[:4000],
+                )
+        self.assertTrue(self.gate["passed"], self.gate["failed"])
+
+    def test_forced_case_is_tagged_and_not_a_natural_checkpoint(self):
+        forced = [e for e in self.gate["entries"] if e["check"] == "8_forced_compaction" and e.get("forced")]
+        self.assertTrue(forced, "no gate entry carries forced: true")
+        for entry in forced:
+            self.assertIs(entry["detail"]["counted_under_check_1"], False)
 
 
 if __name__ == "__main__":
