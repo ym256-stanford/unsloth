@@ -7,12 +7,16 @@ from experiments.auto_compaction.studio_adapter import (
     AdapterError,
     assistant_row,
     baseline_completion_payload,
+    llama_cpp_pins,
     llama_server_flag_problems,
     load_payload,
     merge_context_truncation,
     native_completion_payload,
     parse_sse_lines,
     stored_row,
+    tool_exchange_row,
+    tool_history_problems,
+    wire_messages,
     unload_payloads,
     verify_loaded_status,
 )
@@ -90,6 +94,43 @@ class VerifyStatusTests(unittest.TestCase):
         status = self.good_status()
         del status["parallel_slots"]
         self.assertTrue(any("parallel_slots" in p for p in verify_loaded_status(status, context_length = 2048)))
+
+
+class LlamaCppPinsTests(unittest.TestCase):
+    status = {
+        "llama_cpp_installed_tag": "b12858",
+        "llama_cpp_latest_tag": "b12858-mix-86f7dbf",
+        "llama_cpp_prebuilt_stale": False,
+    }
+
+    def test_status_tags_and_marker_fields_are_recorded(self):
+        marker = {
+            "release_tag": "b12858-mix-86f7dbf",
+            "upstream_tag": "b12858",
+            "resolved_source_ref": "86f7dbf0",
+            "installed_at_utc": "2026-12-03T23:50:00Z",
+            "runtime_files": [{"path": "llama-server", "sha256": "ab"}],
+            "unrelated": 1,
+        }
+        pins = llama_cpp_pins(self.status, marker)
+        self.assertEqual(pins["installed_tag"], "b12858")
+        self.assertEqual(pins["latest_tag"], "b12858-mix-86f7dbf")
+        self.assertIs(pins["prebuilt_stale"], False)
+        self.assertEqual(pins["prebuilt_info"]["release_tag"], "b12858-mix-86f7dbf")
+        self.assertEqual(pins["prebuilt_info"]["runtime_files"], [{"path": "llama-server", "sha256": "ab"}])
+        self.assertEqual(pins["problems"], [])
+
+    def test_missing_marker_or_tag_is_a_problem(self):
+        pins = llama_cpp_pins({}, None)
+        self.assertIsNone(pins["installed_tag"])
+        self.assertIsNone(pins["prebuilt_info"])
+        joined = "\n".join(pins["problems"])
+        self.assertIn("llama_cpp_installed_tag", joined)
+        self.assertIn("UNSLOTH_PREBUILT_INFO.json", joined)
+
+    def test_stale_prebuilt_is_a_problem(self):
+        pins = llama_cpp_pins({**self.status, "llama_cpp_prebuilt_stale": True}, {"release_tag": "x"})
+        self.assertTrue(any("stale" in p for p in pins["problems"]))
 
 
 class LlamaServerFlagTests(unittest.TestCase):
@@ -302,6 +343,90 @@ class StoredRowTests(unittest.TestCase):
         row, carried = assistant_row("t1", "a2", "r", parent_id = "u2", created_at = 3, truncation = None, previous = failed)
         self.assertFalse(carried)
         self.assertNotIn("contextTruncation", row["metadata"]["custom"])
+
+
+class ToolHistoryTests(unittest.TestCase):
+    def row(self):
+        return tool_exchange_row(
+            "t1",
+            "a1",
+            parent_id = "u1",
+            created_at = 5,
+            call_id = "call_1",
+            tool_name = "lookup_record",
+            args = {"record": "crate-12"},
+            result = "Crate 12 seal: KESTREL-5508",
+            text = "I looked it up.",
+        )
+
+    def test_stored_row_uses_studio_tool_call_parts(self):
+        row = self.row()
+        self.assertEqual(row["role"], "assistant")
+        self.assertEqual(
+            row["content"],
+            [
+                {
+                    "type": "tool-call",
+                    "toolCallId": "call_1",
+                    "toolName": "lookup_record",
+                    "args": {"record": "crate-12"},
+                    "argsText": '{"record": "crate-12"}',
+                    "result": "Crate 12 seal: KESTREL-5508",
+                },
+                {"type": "text", "text": "I looked it up."},
+            ],
+        )
+        self.assertEqual(row["metadata"], {"custom": {"generationStatus": "completed"}})
+
+    def test_wire_form_matches_the_frontend_split(self):
+        user = stored_row("t1", "u1", "user", "check crate 12", parent_id = None, created_at = 4)
+        wire = wire_messages([user, self.row()])
+        self.assertEqual(
+            wire,
+            [
+                {"role": "user", "content": "check crate 12"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "lookup_record", "arguments": '{"record": "crate-12"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "content": "Crate 12 seal: KESTREL-5508", "tool_call_id": "call_1", "name": "lookup_record"},
+                {"role": "assistant", "content": "I looked it up."},
+            ],
+        )
+        self.assertEqual(tool_history_problems(wire), [])
+
+    def test_exchange_without_text_has_no_trailing_assistant(self):
+        row = tool_exchange_row(
+            "t1", "a1", parent_id = None, created_at = 1, call_id = "c", tool_name = "x", args = {}, result = "r", text = ""
+        )
+        self.assertEqual([m["role"] for m in wire_messages([row])], ["assistant", "tool"])
+
+    def test_structure_problems_are_reported(self):
+        orphan_result = [{"role": "tool", "tool_call_id": "zzz", "content": "r"}]
+        self.assertTrue(any("zzz" in p for p in tool_history_problems(orphan_result)))
+        unanswered = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}}]},
+            {"role": "user", "content": "next"},
+        ]
+        self.assertTrue(any("c1" in p for p in tool_history_problems(unanswered)))
+        bad_args = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "x", "arguments": "{nope"}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": "r"},
+        ]
+        self.assertTrue(any("arguments" in p for p in tool_history_problems(bad_args)))
+
+    def test_native_payload_can_mark_studio_tool_history(self):
+        payload = native_completion_payload([{"role": "user", "content": "x"}], thread_id = "t", studio_tool_history = True)
+        self.assertIs(payload["studio_tool_history"], True)
+        self.assertNotIn("tools", payload)
+        self.assertNotIn("studio_tool_history", native_completion_payload([{"role": "user", "content": "x"}], thread_id = "t"))
 
 
 if __name__ == "__main__":

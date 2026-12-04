@@ -57,8 +57,11 @@ def native_completion_payload(
     temperature: float = 0.0,
     force_compaction: bool = False,
     smoke_tag: Optional[str] = None,
+    studio_tool_history: bool = False,
 ) -> dict:
-    """Native: Studio's checkpoint compaction on a saved thread, everything else at defaults."""
+    """Native: Studio's checkpoint compaction on a saved thread, everything else at defaults.
+    ``studio_tool_history`` marks replayed tool turns as Studio's own so they stay on Native's
+    local path; without it Studio reads them as a client tool contract and passes them through."""
     if not thread_id:
         raise AdapterError("Native needs a saved thread_id; without one Studio cannot archive")
     if force_compaction and not smoke_tag:
@@ -81,6 +84,8 @@ def native_completion_payload(
         payload["user_message_id"] = user_message_id
     if force_compaction:
         payload["compact_context"] = True
+    if studio_tool_history:
+        payload["studio_tool_history"] = True
     return payload
 
 
@@ -156,6 +161,42 @@ def llama_server_flag_problems(cmd: list[str], *, context_length: int) -> list[s
     if ctx != str(context_length):
         problems.append(f"-c: expected {context_length}, got {ctx!r}")
     return problems
+
+
+def llama_cpp_pins(status: dict, prebuilt_info: Optional[dict]) -> dict:
+    """The llama.cpp build for the manifest: Studio's freshness tags from status plus the whole
+    UNSLOTH_PREBUILT_INFO.json install marker, which names the exact release and file hashes.
+    installed_tag is the upstream build (bNNNN); latest_tag is the newest fork release that
+    packages it (bNNNN-mix-<sha>), so only the marker says which release is on disk."""
+    problems = []
+    installed = status.get("llama_cpp_installed_tag")
+    if not installed:
+        problems.append("llama_cpp_installed_tag: missing from status")
+    if status.get("llama_cpp_prebuilt_stale") is True:
+        problems.append("llama.cpp prebuilt is stale: a newer release packages this build")
+    if not isinstance(prebuilt_info, dict):
+        problems.append("UNSLOTH_PREBUILT_INFO.json: not found next to llama-server")
+        prebuilt_info = None
+    return {
+        "installed_tag": installed,
+        "latest_tag": status.get("llama_cpp_latest_tag"),
+        "prebuilt_stale": status.get("llama_cpp_prebuilt_stale"),
+        "prebuilt_info": copy.deepcopy(prebuilt_info),
+        "problems": problems,
+    }
+
+
+def read_prebuilt_info(llama_server_path: str) -> Optional[dict]:
+    """UNSLOTH_PREBUILT_INFO.json in the llama-server binary's directory or a parent of it."""
+    here = Path(llama_server_path).resolve().parent
+    for directory in (here, *here.parents[:2]):
+        marker = directory / "UNSLOTH_PREBUILT_INFO.json"
+        if marker.is_file():
+            try:
+                return json.loads(marker.read_text(encoding = "utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+    return None
 
 
 def running_llama_server_cmdlines() -> list[list[str]]:
@@ -327,17 +368,120 @@ def assistant_row(
     return row, carried
 
 
+def tool_exchange_row(
+    thread_id: str,
+    message_id: str,
+    *,
+    parent_id: Optional[str],
+    created_at: int,
+    call_id: str,
+    tool_name: str,
+    args: dict,
+    result: str,
+    text: str,
+) -> dict:
+    """An inert recorded tool exchange stored the way Studio's chat stores one: a single
+    assistant row whose tool-call part carries the result, then the reply text."""
+    parts: list[dict] = [
+        {
+            "type": "tool-call",
+            "toolCallId": call_id,
+            "toolName": tool_name,
+            "args": args,
+            "argsText": json.dumps(args),
+            "result": result,
+        }
+    ]
+    if text:
+        parts.append({"type": "text", "text": text})
+    row = stored_row(
+        thread_id,
+        message_id,
+        "assistant",
+        "",
+        parent_id = parent_id,
+        created_at = created_at,
+        metadata = {"custom": {"generationStatus": "completed"}},
+    )
+    row["content"] = parts
+    return row
+
+
 def wire_messages(rows: list[dict]) -> list[dict]:
-    """Saved rows -> OpenAI chat messages, in order."""
-    out = []
+    """Saved rows -> OpenAI chat messages, in order. A tool-call part splits the way the
+    frontend replays it: assistant tool_calls, then a role "tool" result, then the text."""
+    out: list[dict] = []
     for row in rows:
         content = row.get("content")
-        if isinstance(content, list):
-            content = "".join(
-                str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("type") == "text"
-            )
-        out.append({"role": row["role"], "content": content or ""})
+        if not isinstance(content, list):
+            out.append({"role": row["role"], "content": content or ""})
+            continue
+        calls, results, texts = [], [], []
+
+        def flush():
+            if calls:
+                out.append({"role": "assistant", "content": "", "tool_calls": list(calls)})
+                out.extend(results)
+                calls.clear()
+                results.clear()
+
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool-call":
+                if texts:
+                    out.append({"role": row["role"], "content": "".join(texts)})
+                    texts.clear()
+                arguments = part.get("argsText") or json.dumps(part.get("args") or {})
+                calls.append(
+                    {"id": part["toolCallId"], "type": "function", "function": {"name": part["toolName"], "arguments": arguments}}
+                )
+                result = part.get("result")
+                if result is not None:
+                    results.append(
+                        {
+                            "role": "tool",
+                            "content": result if isinstance(result, str) else json.dumps(result),
+                            "tool_call_id": part["toolCallId"],
+                            "name": part["toolName"],
+                        }
+                    )
+            elif part.get("type") == "text":
+                flush()
+                texts.append(str(part.get("text") or ""))
+        flush()
+        has_calls = any(isinstance(p, dict) and p.get("type") == "tool-call" for p in content)
+        if texts or not has_calls:
+            out.append({"role": row["role"], "content": "".join(texts)})
     return out
+
+
+def tool_history_problems(messages: list[dict]) -> list[str]:
+    """Structural problems in OpenAI-form tool history: every tool_calls id answered by a later
+    role "tool" message before the next user turn, no orphan results, JSON arguments."""
+    problems = []
+    open_calls: dict[str, int] = {}
+    for index, message in enumerate(messages):
+        role = message.get("role")
+        if role == "user" and open_calls:
+            problems.append(f"message {index}: user turn while tool calls {sorted(open_calls)} are unanswered")
+            open_calls.clear()
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            arguments = (call.get("function") or {}).get("arguments")
+            try:
+                json.loads(arguments) if isinstance(arguments, str) else None
+            except json.JSONDecodeError:
+                problems.append(f"message {index}: tool call {call_id} arguments are not JSON")
+            open_calls[call_id] = index
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if call_id not in open_calls:
+                problems.append(f"message {index}: tool result {call_id} answers no open tool call")
+            open_calls.pop(call_id, None)
+    if open_calls:
+        problems.append(f"end: tool calls {sorted(open_calls)} are unanswered")
+    return problems
 
 
 # --- HTTP client ------------------------------------------------------------------------
@@ -511,6 +655,7 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
     evidence_dir = config.experiment_dir / "preflight"
     evidence_dir.mkdir(parents = True, exist_ok = True)
     failed = False
+    manifest_llama: dict = {}
     names = [only] if only else list(config.contexts)
     for name in names:
         ctx = config.contexts[name]
@@ -526,6 +671,10 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
             problems.append(f"expected one llama-server process, found {len(cmdlines)}")
         else:
             problems += llama_server_flag_problems(cmdlines[0], context_length = ctx.context_length)
+        prebuilt = read_prebuilt_info(cmdlines[0][0]) if len(cmdlines) == 1 else None
+        pins = llama_cpp_pins(status, prebuilt)
+        problems += pins["problems"]
+        manifest_llama.setdefault(name, pins)
         record = {
             "context": name,
             "load_seconds": round(load_seconds, 1),
@@ -540,4 +689,36 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
         for problem in problems:
             print(f"  - {problem}", file = sys.stderr)
         failed = failed or bool(problems)
+    _update_manifest(config, manifest_llama)
     return 1 if failed else 0
+
+
+def _git_commit(repo_root: Path) -> Optional[str]:
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd = repo_root, capture_output = True, text = True, timeout = 10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None
+
+
+def _update_manifest(config, llama_by_context: dict) -> None:
+    """Merge this preflight's pins into <experiment_dir>/manifest.json (created if absent)."""
+    path = config.experiment_dir / "manifest.json"
+    manifest = json.loads(path.read_text(encoding = "utf-8")) if path.exists() else {}
+    manifest.update(
+        {
+            "experiment_id": config.experiment_id,
+            "checkout_commit": _git_commit(Path(__file__).resolve().parents[2]),
+            "model": {
+                "repo": config.model.repo,
+                "gguf_variant": config.model.gguf_variant,
+                "revision": config.model.revision,
+            },
+        }
+    )
+    manifest.setdefault("llama_cpp", {}).update(llama_by_context)
+    path.write_text(json.dumps(manifest, indent = 2, default = str), encoding = "utf-8")

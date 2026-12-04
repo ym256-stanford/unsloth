@@ -1,7 +1,9 @@
 # Environment record from the Colab A100 runtime that passed the Day 1 gate (2026-12-04 UTC).
 # Checkout: ym256-stanford/unsloth @ 0ac905bab183feee3b6335ebf0afdd96cd33c972
 # Model: unsloth/Qwen3.8-27B-GGUF UD-Q4_K_XL @ 4af51b3542f775b0a8e4b310bfb3f17e01c306c9
-# llama-server: ~/.unsloth/llama.cpp from studio/setup.sh --local (build not yet recorded)
+# llama.cpp: upstream build b12858 (status llama_cpp_installed_tag); newest fork release packaging it:
+#   b12858-mix-86f7dbf (llama_cpp_latest_tag), prebuilt_stale false. The exact installed release
+#   and file hashes are in UNSLOTH_PREBUILT_INFO.json, not captured on Day 1; preflight records it now.
 # This is a record (`pip freeze`), not an installable lock: file:///content and
 # file:///colabtools entries only exist inside Colab. Compare against it before scoring.
 absl-py==2.0.0

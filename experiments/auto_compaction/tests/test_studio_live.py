@@ -33,6 +33,8 @@ except ImportError:  # pragma: no cover
 
 LIVE = os.environ.get("AUTO_COMPACTION_LIVE") == "1"
 SECRET = "ORCHID-7341"
+TOOL_SECRET = "KESTREL-5508"
+TOOL_QUESTION = "What seal number did the shipping manifest lookup return for crate 12?"
 TOPICS = [
     "the history of lighthouse keeping on rocky northern coasts",
     "how sourdough starters behave in cold kitchens",
@@ -107,7 +109,7 @@ class Day1GateTests(unittest.TestCase):
         )
         return thread_id
 
-    def scripted_rows(self, thread_id: str, pairs: int, *, plant_secret: bool) -> list[dict]:
+    def scripted_rows(self, thread_id: str, pairs: int, *, plant_secret: bool = False, plant_tool: bool = False) -> list[dict]:
         rows, parent = [], None
         for index in range(pairs):
             user, reply = filler_turn(index)
@@ -115,7 +117,22 @@ class Day1GateTests(unittest.TestCase):
                 user = "Please look up the vault code for the archive room and tell me what it is."
                 reply = f"I checked the records: the vault code for the archive room is {SECRET}. " + reply
             u = sa.stored_row(thread_id, f"{thread_id}-u{index}", "user", user, parent_id = parent, created_at = self.tick())
-            a = sa.stored_row(thread_id, f"{thread_id}-a{index}", "assistant", reply, parent_id = u["id"], created_at = self.tick())
+            if plant_tool and index == 0:
+                u["content"] = [{"type": "text", "text": "Please check the shipping manifest for crate 12."}]
+                # The secret lives only in the inert tool result, never in visible assistant text.
+                a = sa.tool_exchange_row(
+                    thread_id,
+                    f"{thread_id}-a{index}",
+                    parent_id = u["id"],
+                    created_at = self.tick(),
+                    call_id = f"call_{thread_id[-6:]}",
+                    tool_name = "lookup_record",
+                    args = {"record": "manifest", "crate": 12},
+                    result = f"Manifest entry for crate 12: sealed, seal number {TOOL_SECRET}, 14 kg.",
+                    text = "I looked up the manifest entry for crate 12. " + reply,
+                )
+            else:
+                a = sa.stored_row(thread_id, f"{thread_id}-a{index}", "assistant", reply, parent_id = u["id"], created_at = self.tick())
             rows += [u, a]
             parent = a["id"]
         return rows
@@ -124,7 +141,9 @@ class Day1GateTests(unittest.TestCase):
         # ~300 tokens per pair; aim for about twice the prompt budget so the overflow is natural.
         return max(6, (2 * self.ctx.prompt_budget) // 300 + 1)
 
-    def native_turn(self, thread_id: str, rows: list[dict], question: str, previous=None):
+    def native_turn(
+        self, thread_id: str, rows: list[dict], question: str, previous=None, *, studio_tool_history: bool = False, allow_error: bool = False
+    ):
         """Save the new user row, send the whole branch, save the reply with its fit metadata."""
         parent = rows[-1]["id"] if rows else None
         user = sa.stored_row(thread_id, f"{thread_id}-q{len(rows)}", "user", question, parent_id = parent, created_at = self.tick())
@@ -138,9 +157,12 @@ class Day1GateTests(unittest.TestCase):
             max_tokens = self.ctx.max_output_tokens,
             seed = self.config.runtime.seed,
             temperature = self.config.runtime.temperature,
+            studio_tool_history = studio_tool_history,
         )
         result = self.client.stream_completion(payload)
         captured = captured_since(self.capture_log, before)
+        if result.error and allow_error:
+            return rows, result, captured, None, False
         self.assertIsNone(result.error, f"completion failed: {result.error}")
         reply, carried = sa.assistant_row(
             thread_id,
@@ -156,15 +178,16 @@ class Day1GateTests(unittest.TestCase):
         saved = reply["metadata"]["custom"].get("contextTruncation")
         return rows, result, captured, saved, carried
 
-    def count_prompt(self, thread_id: str, rows: list[dict]) -> int:
-        reply = self.client.count_tokens(
-            {
-                "messages": sa.wire_messages(rows),
-                "max_tokens": self.ctx.max_output_tokens,
-                "thread_id": thread_id,
-                "enable_thinking": False,
-            }
-        )
+    def count_prompt(self, thread_id: str, rows: list[dict], *, studio_tool_history: bool = False) -> int:
+        body = {
+            "messages": sa.wire_messages(rows),
+            "max_tokens": self.ctx.max_output_tokens,
+            "thread_id": thread_id,
+            "enable_thinking": False,
+        }
+        if studio_tool_history:
+            body["studio_tool_history"] = True
+        reply = self.client.count_tokens(body)
         return int(reply["input_tokens"])
 
     # gate
@@ -248,6 +271,96 @@ class Day1GateTests(unittest.TestCase):
         self.assertNotIn(SECRET, result.text)
         for record in captured:
             self.assertNotIn(SECRET, payload_text(record), "another thread's archive leaked into this one")
+
+
+    # inert recorded tool history (plan: Day 1 gate, integration test 6)
+
+    def tool_evidence(self, captured: list[dict]) -> dict:
+        finals = [record.get("payload") or {} for record in captured]
+        return {
+            "payloads": len(finals),
+            "tool_messages": [sum(1 for m in p.get("messages") or [] if m.get("role") == "tool") for p in finals],
+            "assistant_tool_calls": [
+                sum(len(m.get("tool_calls") or []) for m in p.get("messages") or []) for p in finals
+            ],
+            "offered_tools": [[t.get("function", {}).get("name") for t in p.get("tools") or []] for p in finals],
+            "structure_problems": [sa.tool_history_problems(p.get("messages") or []) for p in finals],
+            "tool_secret_in_payload": [TOOL_SECRET in json.dumps(p, ensure_ascii = False) for p in finals],
+        }
+
+    def test_4_tool_history_short_reaches_llama_server_intact(self):
+        thread_id = self.new_thread("day1 tool history short")
+        rows = self.scripted_rows(thread_id, 1, plant_tool = True)
+        self.assertEqual(sa.tool_history_problems(sa.wire_messages(rows)), [])
+        rows, result, captured, _, _ = self.native_turn(
+            thread_id, rows, "Thanks. Reply with one short sentence.", studio_tool_history = True
+        )
+        evidence = self.tool_evidence(captured)
+        self.record("tool_short", {"truncation": result.context_truncation, "answer": result.text, **evidence, "captured": captured})
+        self.assertTrue(captured, "no payload captured")
+        self.assertEqual(evidence["structure_problems"][-1], [], "tool history arrived malformed")
+        self.assertGreaterEqual(evidence["tool_messages"][-1], 1, "the recorded tool result never reached llama-server")
+        self.assertGreaterEqual(evidence["assistant_tool_calls"][-1], 1, "the recorded tool call never reached llama-server")
+        self.assertNotIn("lookup_record", evidence["offered_tools"][-1], "the inert tool was offered as callable")
+
+    def test_5_tool_history_overflow_stays_on_native_path(self):
+        thread_id = self.new_thread("day1 tool history overflow")
+        rows = self.scripted_rows(thread_id, self.pairs_to_overflow(), plant_tool = True)
+        self.client.put_messages(thread_id, rows)
+        source_tokens = self.count_prompt(thread_id, rows, studio_tool_history = True)
+        self.assertGreater(source_tokens, self.ctx.prompt_budget, "history does not overflow")
+        rows, result, captured, _, _ = self.native_turn(thread_id, rows, TOOL_QUESTION, studio_tool_history = True)
+        evidence = self.tool_evidence(captured)
+        recalled = any(
+            "<recalled_conversation>" in json.dumps(p.get("payload"), ensure_ascii = False) and secret
+            for p, secret in zip(captured, evidence["tool_secret_in_payload"])
+        )
+        self.record(
+            "tool_overflow",
+            {
+                "source_tokens": source_tokens,
+                "truncation": result.context_truncation,
+                "answer": result.text,
+                "tool_result_recalled": recalled,
+                "answer_has_tool_secret": TOOL_SECRET in result.text,
+                **evidence,
+                "captured": captured,
+            },
+        )
+        truncation = result.context_truncation or {}
+        self.assertTrue(truncation.get("fits"), truncation)
+        self.assertIs(truncation.get("checkpoint_started"), True, f"tool history left Native's checkpoint path: {truncation}")
+        self.assertGreater(int(truncation.get("archived_messages") or 0), 0, truncation)
+        for problems in evidence["structure_problems"]:
+            self.assertEqual(problems, [], "a compacted prompt split a tool call from its result")
+        # Whether a tool-only fact is recallable is recorded, not asserted: it is a finding for
+        # Day 3's old-tool-result category, not a validity gate.
+
+    def test_6_unflagged_tool_history_is_not_native(self):
+        """Routing control: the same history without studio_tool_history reads as a client tool
+        contract. Recorded so the harness never sends tool history unflagged by accident."""
+        thread_id = self.new_thread("day1 tool history unflagged")
+        rows = self.scripted_rows(thread_id, self.pairs_to_overflow(), plant_tool = True)
+        rows, result, captured, _, _ = self.native_turn(
+            thread_id, rows, TOOL_QUESTION, studio_tool_history = False, allow_error = True
+        )
+        self.record(
+            "tool_unflagged",
+            {"truncation": result.context_truncation, "error": result.error, "answer": result.text, **self.tool_evidence(captured), "captured": captured},
+        )
+        truncation = result.context_truncation or {}
+        self.assertIsNot(
+            truncation.get("checkpoint_started"), True, "unflagged tool history still took the checkpoint path"
+        )
+
+    def test_7_other_thread_cannot_recall_the_tool_result(self):
+        thread_id = self.new_thread("day1 tool negative control")
+        rows = self.scripted_rows(thread_id, self.pairs_to_overflow())
+        rows, result, captured, _, _ = self.native_turn(thread_id, rows, TOOL_QUESTION, studio_tool_history = True)
+        self.record("tool_negative_control", {"truncation": result.context_truncation, "answer": result.text, "captured": captured})
+        self.assertNotIn(TOOL_SECRET, result.text)
+        for record in captured:
+            self.assertNotIn(TOOL_SECRET, payload_text(record), "another thread's tool result leaked into this one")
 
 
 if __name__ == "__main__":
