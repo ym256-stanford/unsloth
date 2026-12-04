@@ -222,7 +222,9 @@ def smoke_cases(seed: int) -> tuple[list[Case], dict[str, Answer]]:
     answers["smoke-tool-negative"] = Answer("smoke-tool-negative", evidence, "none_of")
 
     forced = _Script(topics)
-    forced.filler(0, 1)
+    # Three pairs, under the 2,048 budget: a forced reset needs an older group to drop, since the
+    # system and newest user groups are protected.
+    forced.filler(0, 3)
     cases.append(forced.case("smoke-forced", ("smoke-forced",), SHORT_PROBE))
     answers["smoke-forced"] = Answer("smoke-forced", "", "nonempty")
 

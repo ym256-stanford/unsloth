@@ -720,6 +720,18 @@ class ArtifactStoreTests(unittest.TestCase):
 
         self.assertEqual(lines[0]["request_sha256"], hashlib.sha256(saved.encode()).hexdigest())
 
+    def test_redaction_keeps_count_dicts_and_redacts_secret_strings_only(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        usage = {"prompt_tokens": 10, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 4}}
+        request = {"tokens": ["sk-a", {"nested": "x"}], "access_token": "abc", "max_tokens": 5}
+        attempt.log_call(_record(usage = usage, request = request))
+        row = json.loads((attempt.dir / "calls.jsonl").read_text().splitlines()[0])
+        self.assertEqual(row["usage"]["prompt_tokens_details"], {"cached_tokens": 4})
+        saved = json.loads((attempt.dir / row["request_path"]).read_text())
+        self.assertEqual(saved["tokens"], ["[redacted]", {"nested": "x"}])
+        self.assertEqual(saved["access_token"], "[redacted]")
+        self.assertEqual(saved["max_tokens"], 5)
+
     def test_unknown_usage_is_recorded_as_unknown_not_zero(self):
         attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
         attempt.log_call(_record(usage = None))
@@ -905,7 +917,13 @@ class FakeStudio:
             return StreamResult(error = {"message": "context length exceeded"}, done = True)
         with open(self.capture_log, "a", encoding = "utf-8") as handle:
             handle.write(json.dumps({"sequence": len(self.payloads), "payload": payload}) + "\n")
-        return StreamResult(text = "a short reply", usage = {"prompt_tokens": 10, "completion_tokens": 3}, done = True)
+        truncation = None
+        if payload.get("compact_context") and sum(m["role"] == "user" for m in payload["messages"]) > 1:
+            # Studio's forced reset drops the older groups and says so (manual new epoch).
+            truncation = {"checkpoint": True, "checkpoint_started": True, "manual": True,
+                          "archived_messages": 2, "dropped_messages": 2, "fits": True}
+        return StreamResult(text = "a short reply", usage = {"prompt_tokens": 10, "completion_tokens": 3},
+                            context_truncation = truncation, done = True)
 
 
 FAKE_CMDLINE = lambda n: [["llama-server", "--no-context-shift", "--parallel", "1", "-c", str(n)]]
@@ -1119,12 +1137,13 @@ def gcell(case_id, policy, calls = (), *, scope = "constrained_a", status = "com
     }
 
 
-def reset(round_index, *, archived = 4, forced = False, checkpoint = True):
-    truncation = {"checkpoint_started": True, "archived_messages": archived, "dropped_messages": archived, "fits": True}
+def reset(round_index, *, archived = 4, forced = False, checkpoint = True, captures = None):
+    truncation = {"checkpoint_started": True, "archived_messages": archived, "dropped_messages": archived, "fits": True,
+                  "manual": forced}
     if checkpoint:
         truncation["checkpoint"] = {"id": f"cp{round_index}"}
     request = {"messages": [], **({"compact_context": True} if forced else {})}
-    return gcall("bookkeeping", round_index, request = request, truncation = truncation)
+    return gcall("bookkeeping", round_index, request = request, truncation = truncation, captures = captures)
 
 
 def steady(round_index, *, captures = None):
@@ -1166,6 +1185,59 @@ class GateTests(unittest.TestCase):
         check = self.entry(gate, "1_three_checkpoints")
         self.assertFalse(check["passed"])
         self.assertTrue(any("evicted" in p for p in check["detail"]["problems"]))
+
+    def test_check_1_ignores_studio_carry_block_but_catches_evicted_turns_in_the_conversation(self):
+        case = self.cases["smoke-three-checkpoints"]
+        evicted = case.source[0]["content"]
+        newest = lambda r: {"role": "user", "content": case.source[case.rounds[r]]["content"]}
+        carried = {"role": "system", "content": f"rules\n<carried_forward>\n- {evicted}\n</carried_forward>"}
+        steady_with = lambda r, extra: steady(r, captures = [{"messages": [carried, *extra, newest(r)]}])
+        resets = lambda: [reset(r, captures = [{"messages": [carried, newest(r)]}]) for r in (2, 4, 6)]
+        rounds = resets()
+        rounds.insert(1, steady_with(3, []))
+        gate = self.gate([gcell("smoke-three-checkpoints", "native", rounds)])
+        check = self.entry(gate, "1_three_checkpoints")
+        self.assertTrue(check["passed"], check["detail"]["problems"])
+        steady_info = next(r for r in check["detail"]["rounds"] if r["round"] == 3)
+        self.assertEqual(steady_info["carried_forward_items"], 1)
+        self.assertGreater(steady_info["evicted_user_turns"], 0)
+        # The same evicted turn back as a conversation message (here assistant role) fails.
+        rounds = resets()
+        rounds.insert(1, steady_with(3, [{"role": "assistant", "content": evicted}]))
+        check = self.entry(self.gate([gcell("smoke-three-checkpoints", "native", rounds)]), "1_three_checkpoints")
+        self.assertFalse(check["passed"])
+        self.assertTrue(any("evicted" in p for p in check["detail"]["problems"]))
+
+    def test_check_8_needs_a_forced_round_studio_reports_as_a_manual_reset(self):
+        quiet = gcall("bookkeeping", 0, request = {"messages": [], "compact_context": True}, truncation = None)
+        check = self.entry(self.gate([gcell("smoke-forced", "native", [quiet], forced = True)]), "8_forced_compaction")
+        self.assertFalse(check["passed"])
+        self.assertIn("manual", " ".join(check["detail"]["problems"]))
+        unmanual = reset(1, forced = True)
+        unmanual["context_truncation"]["manual"] = False
+        check = self.entry(self.gate([gcell("smoke-forced", "native", [quiet, unmanual], forced = True)]), "8_forced_compaction")
+        self.assertFalse(check["passed"])
+        check = self.entry(self.gate([gcell("smoke-forced", "native", [quiet, reset(1, forced = True)], forced = True)]),
+                           "8_forced_compaction")
+        self.assertTrue(check["passed"], check["detail"])
+        self.assertEqual(check["detail"]["manual_resets"], [1])
+
+    def test_check_6_fails_a_summary_cut_at_max_tokens(self):
+        cell = self.summary_cell([(0, 900, True, None), (1, 900, True, None)])
+        self.assertTrue(self.entry(self.gate([cell]), "6_summary_calls")["passed"])
+        cell["calls"][-1]["finish_reason"] = "length"
+        check = self.entry(self.gate([cell]), "6_summary_calls")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["calls"][-1]["finish_reason"], "length")
+
+    def test_mask_must_mask_something(self):
+        rounds = [{"round": 0, "masked_ids": []}, {"round": 1, "masked_ids": []}]
+        check = self.entry(self.gate([gcell("smoke-tool", "mask", rounds = rounds)]), "mask_masked")
+        self.assertFalse(check["passed"])
+        rounds[1]["masked_ids"] = ["m002"]
+        check = self.entry(self.gate([gcell("smoke-tool", "mask", rounds = rounds)]), "mask_masked")
+        self.assertTrue(check["passed"])
+        self.assertEqual(check["detail"]["masked_ids"], ["m002"])
 
     def test_gate_fails_on_dropped_notice_without_checkpoint(self):
         notice = gcall("bookkeeping", 3, truncation = {"dropped_messages": 4, "fits": True})
@@ -1374,8 +1446,67 @@ class LiveCounterTests(unittest.TestCase):
         self.assertIs(studio.counted[-1]["studio_tool_history"], True)
         self.assertIs(studio.counted[-1]["enable_thinking"], False)
         self.assertNotIn("thread_id", studio.counted[-1])
+        self.assertIs(studio.counted[-1]["enable_tools"], False)
         runner.LiveCounter(studio, max_tokens = 512, thread_id = "ace-x").count([])
         self.assertEqual(studio.counted[-1]["thread_id"], "ace-x")
+        self.assertNotIn("enable_tools", studio.counted[-1])
+
+    def busy_studio(self, busy_for):
+        from experiments.auto_compaction.studio_adapter import AdapterError
+
+        studio = FakeStudio(Path(tempfile.gettempdir()) / "unused.jsonl")
+        original = studio.count_tokens
+        state = {"left": busy_for}
+
+        def count_tokens(payload):
+            if state["left"] > 0:
+                state["left"] -= 1
+                raise AdapterError('POST /api/inference/chat/count_tokens -> HTTP 503: '
+                                   '{"detail": "Cannot count tokens while a generation is in progress."}')
+            return original(payload)
+
+        studio.count_tokens = count_tokens
+        return studio
+
+    def test_count_retries_while_a_generation_is_in_progress(self):
+        sleeps = []
+        counter = runner.LiveCounter(self.busy_studio(4), max_tokens = 512, sleep = sleeps.append)
+        self.assertEqual(counter.count([{"role": "user", "content": "a b"}]), 6)
+        self.assertEqual(sleeps, [1, 2, 4, 8])
+        sleeps.clear()
+        counter = runner.LiveCounter(self.busy_studio(100), max_tokens = 512, sleep = sleeps.append)
+        with self.assertRaisesRegex(Exception, "generation is in progress"):
+            counter.count([])
+        self.assertEqual(sleeps, [1, 2, 4, 8, 15, 15, 15, 15, 15, 15])
+        other = FakeStudio(Path(tempfile.gettempdir()) / "unused.jsonl")
+        from experiments.auto_compaction.studio_adapter import AdapterError
+
+        def broken(payload):
+            raise AdapterError("POST /api/inference/chat/count_tokens -> HTTP 503: model not loaded")
+
+        other.count_tokens = broken
+        sleeps.clear()
+        with self.assertRaises(AdapterError):
+            runner.LiveCounter(other, max_tokens = 512, sleep = sleeps.append).count([])
+        self.assertEqual(sleeps, [])
+
+    def test_summary_calls_send_the_output_allowance_not_the_allocation(self):
+        config = validate_config(sample_config())
+        records, sent = [], []
+        generate = lambda payload: sent.append(payload) or StreamResult(text = "s", finish_reason = "stop")
+        case = toy_case(tools = False)
+        ctx = ctx_with(60)
+        source, _ = prepare_case(case, ctx, words)
+        replay = OfflineReplay(case, ctx, "summary", count_messages, generate, records.append, config.tuning,
+                               source = source, count_text = words, runtime = config.runtime, summary_prompt = "Sum.")
+        for index in range(len(case.rounds)):
+            replay.observe(index)
+        summaries = [r for r in records if r["purpose"] == "summary"]
+        self.assertTrue(summaries)
+        for record in summaries:
+            self.assertEqual(record["request"]["max_tokens"], ctx.max_output_tokens)
+            self.assertEqual(record["allocation"], 256)
+            self.assertEqual(record["finish_reason"], "stop")
 
 
 if __name__ == "__main__":

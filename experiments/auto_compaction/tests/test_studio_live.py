@@ -253,6 +253,12 @@ class Day2SmokeTests(unittest.TestCase):
         cls.gate = json.loads(cls.path.read_text(encoding = "utf-8"))
         cls.scopes = SMOKE_SCOPES
 
+    def test_gate_belongs_to_this_config(self):
+        from experiments.auto_compaction.runner import config_hash
+
+        self.assertEqual(self.gate["experiment"], self.config.experiment_id)
+        self.assertEqual(self.gate["config_hash"], config_hash(self.config), "gate.json was built under another config")
+
     def test_every_scope_ran(self):
         ran = {entry["scope"] for entry in self.gate["entries"] if entry["check"] != "context_ran"}
         self.assertEqual(ran, set(self.scopes), f"scopes without a smoke run: {set(self.scopes) - ran}")

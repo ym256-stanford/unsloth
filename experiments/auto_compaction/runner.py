@@ -736,13 +736,18 @@ class OfflineReplay(_Rounds):
         )
         return tokens
 
-    def _summarize(self, request: list[dict], max_tokens: int) -> tuple[str, dict]:
+    def _summarize(self, request: list[dict], allocation: int) -> tuple[str, dict]:
+        """Generate with the full output allowance, not the allocation: a summary cut at
+        max_tokens would recount as fitting. summary_fit rejects one that overruns (by count, or
+        by a ``length`` stop, which the record's ``finish_reason`` carries)."""
         payload = baseline_completion_payload(
-            request, max_tokens = max_tokens, seed = self.runtime.seed, temperature = self.runtime.temperature
+            request, max_tokens = self.ctx.max_output_tokens, seed = self.runtime.seed,
+            temperature = self.runtime.temperature,
         )
         result, elapsed, capture = _timed(self.generate, payload, self.capture_position)
         record = _call_record("summary", self.round, payload, result, elapsed)
         record["capture"] = capture
+        record["allocation"] = allocation
         self.log(record)
         if result.error:
             raise ReplayError(f"summary call failed: {result.error}", record)
@@ -885,21 +890,24 @@ def config_hash(config: Config) -> str:
     return hashlib.sha256(_canonical(tree).encode("utf-8")).hexdigest()
 
 
-def _secret_key(key: Any, value: Any) -> bool:
-    # Numeric values are counts (``prompt_tokens``, ``max_tokens``), not credentials.
-    if value is None or isinstance(value, (bool, int, float)):
-        return False
+def _secret_name(key: Any) -> bool:
     return any(marker in str(key).lower() for marker in _SECRET_KEYS)
 
 
-def _redact(obj: Any) -> Any:
+def _redact(obj: Any, *, secret: bool = False) -> Any:
+    """Redact string values under secret-named keys. Numbers are counts (``prompt_tokens``),
+    and dicts or lists are recursed into, so usage detail such as ``prompt_tokens_details``
+    survives; strings directly inside a list under a secret key are redacted too."""
     if isinstance(obj, dict):
-        return {
-            key: "[redacted]" if _secret_key(key, value) else _redact(value)
-            for key, value in obj.items()
-        }
+        out = {}
+        for key, value in obj.items():
+            hidden = _secret_name(key)
+            out[key] = "[redacted]" if hidden and isinstance(value, str) else _redact(value, secret = hidden)
+        return out
     if isinstance(obj, (list, tuple)):
-        return [_redact(item) for item in obj]
+        return [_redact(item, secret = secret) for item in obj]
+    if secret and isinstance(obj, str):
+        return "[redacted]"
     return obj
 
 
@@ -1246,8 +1254,15 @@ class LiveCounter:
     thinking, tool-history and thread fields of the request being priced, so a count and the
     request it prices cannot disagree about framing."""
 
-    def __init__(self, client, *, max_tokens: int, thread_id: Optional[str] = None, log: Optional[CallLog] = None):
+    BUSY = "generation is in progress"
+    RETRIES = 10
+
+    def __init__(
+        self, client, *, max_tokens: int, thread_id: Optional[str] = None, log: Optional[CallLog] = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
         self.client = client
+        self.sleep = sleep
         self.max_tokens = max_tokens
         self.thread_id = thread_id
         self.log = log
@@ -1261,12 +1276,27 @@ class LiveCounter:
             body["studio_tool_history"] = True
         if self.thread_id:
             body["thread_id"] = self.thread_id
+        else:
+            body["enable_tools"] = False  # as the baseline payload it prices
         return body
+
+    def _count_tokens(self, body: dict) -> Any:
+        """Studio refuses to count (503) while a generation runs, e.g. one a killed client left
+        behind; wait for it with exponential backoff (1 s doubling, capped at 15 s), 10 retries."""
+        delay = 1.0
+        for attempt in range(self.RETRIES + 1):
+            try:
+                return self.client.count_tokens(body)
+            except AdapterError as exc:
+                if self.BUSY not in str(exc) or attempt == self.RETRIES:
+                    raise
+                self.sleep(delay)
+                delay = min(15.0, delay * 2)
 
     def count(self, messages: list[dict], *, log: bool = True) -> int:
         body = self.payload(messages)
         started = time.monotonic()
-        reply = self.client.count_tokens(body)
+        reply = self._count_tokens(body)
         tokens = reply.get("input_tokens") if isinstance(reply, dict) else None
         if not _is_count(tokens):
             raise AdapterError(f"count_tokens returned no integer input_tokens: {str(reply)[:300]}")
@@ -1890,42 +1920,80 @@ def _check_cells(scope: str, cells: list[dict], expected) -> dict:
     )
 
 
+_CARRY_BLOCK = re.compile(r"<carried_forward>(.*?)</carried_forward>", re.S | re.I)
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    return content if isinstance(content, str) else _payload_text(content)
+
+
+def _conversation_view(payload: Any) -> tuple[str, list[str]]:
+    """The payload's conversation text (non-system messages, recall blocks set aside) and the
+    items of Studio's carry block. The carry block is Native's own verbatim record of evicted
+    user turns in the system message (core/inference/checkpoint.py), so evicted text there is by
+    design; only its reappearance in the conversation is regrowth. A payload without a message
+    list (a rendered prompt) falls back to its whole text with both blocks removed."""
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    if isinstance(messages, list):
+        system = "\n".join(_message_text(m) for m in messages if isinstance(m, dict) and m.get("role") in ("system", "developer"))
+        rest = "\n".join(_message_text(m) for m in messages if isinstance(m, dict) and m.get("role") not in ("system", "developer"))
+    else:
+        system = rest = _payload_text(payload)
+        rest = _CARRY_BLOCK.sub("", rest)
+    carried = [
+        line.strip() for block in _CARRY_BLOCK.findall(system) for line in block.splitlines()
+        if line.strip().startswith(("-", "*", "\u2022"))
+    ]
+    return _RECALL_BLOCK.sub("", rest), carried
+
+
 def _check_checkpoints(scope: str, cells: list[dict], case: Case) -> dict:
-    """Check 1: >= 3 natural resets; between resets no new reset and no evicted filler back in the
-    final captured payload (recalled blocks are Studio's recall, so they are set aside)."""
+    """Check 1: >= 3 natural resets; between resets no new reset and no evicted turn back in the
+    conversation of the final captured payload.
+
+    The evicted span is derived from each natural reset's own final payload: every source user
+    turn older than the oldest one still in its conversation (or than the round's own turn) is
+    gone. ``archived_messages`` is per request, not cumulative, so it cannot size the span."""
     cell = _find(cells, case.case_id, "native")
     raw = {r.get("round"): r.get("raw_tokens") for r in _result(cell).get("rounds") or []}
+    users = [(i, m["content"]) for i, m in enumerate(case.source) if m.get("role") == "user"]
     rounds, problems = [], []
-    resets, archived_max = 0, 0
+    resets, boundary = 0, 0  # boundary: source index before which every user turn is evicted
     for row in sorted(_calls(cell, "bookkeeping"), key = lambda r: r.get("round") or 0):
         t = row.get("context_truncation") or {}
         index = row.get("round")
         forced = bool((row.get("request") or {}).get("compact_context"))
         archived = _int0(t.get("archived_messages"))
         natural = t.get("checkpoint_started") is True and archived > 0 and "checkpoint" in t and not forced
-        info = {"round": index, "raw_tokens": raw.get(index), "forced": forced, "natural_reset": natural, **_fit_summary(t)}
+        captures = row.get("captures") or []
+        conversation, carried = _conversation_view(captures[-1].get("payload")) if captures else ("", [])
+        info = {
+            "round": index, "raw_tokens": raw.get(index), "forced": forced, "natural_reset": natural,
+            "carried_forward_items": len(carried), **_fit_summary(t),
+        }
         rounds.append(info)
         if forced:
             continue  # never counted, never judged here: check 8 owns forced compaction
         if natural:
             resets += 1
-            archived_max = max(archived_max, archived)
+            own = case.rounds[index] if isinstance(index, int) and 0 <= index < len(case.rounds) else 0
+            present = [i for i, text in users if text in conversation]
+            boundary = max(boundary, min(present + [own]))
+            info["evicted_user_turns"] = sum(1 for i, _ in users if i < boundary)
             continue
         if not resets:
             continue
         if t.get("checkpoint_started") is True:
             problems.append(f"round {index}: checkpoint_started without a natural reset ({_fit_summary(t)})")
-        # The oldest archived rows are surely gone; one may be the stored system row.
-        markers = [m["content"] for m in case.source[: max(0, archived_max - 1)] if m.get("role") == "user"]
-        captures = row.get("captures") or []
         if not captures:
             problems.append(f"round {index}: no captured payload")
             continue
-        text = _RECALL_BLOCK.sub("", _payload_text(captures[-1].get("payload")))
-        leaked = [m[:48] for m in markers if m in text]
-        info["evicted_markers_checked"] = len(markers)
+        evicted = [text for i, text in users if i < boundary]
+        info["evicted_user_turns"] = len(evicted)
+        leaked = [text[:48] for text in evicted if text in conversation]
         if leaked:
-            problems.append(f"round {index}: evicted filler back in the final payload: {leaked}")
+            problems.append(f"round {index}: evicted turns back in the conversation: {leaked}")
     if not _result(cell):
         problems.insert(0, f"{case.case_id} native has no completed result")
     if resets < 3:
@@ -2112,8 +2180,10 @@ def _check_summary_calls(scope: str, cells: list[dict], ctx: ContextConfig) -> d
             messages = (row.get("request") or {}).get("messages")
             matched = [r.get("tokens") for r in counts if (r.get("request") or {}).get("messages") == messages]
             tokens = matched[-1] if matched else None
-            ok = not row.get("error") and _is_count(tokens) and tokens <= ctx.prompt_budget
-            calls.append({**_where(cell, row), "counted_tokens": tokens, "error": row.get("error"), "ok": ok})
+            cut = row.get("finish_reason") == "length"
+            ok = not row.get("error") and not cut and _is_count(tokens) and tokens <= ctx.prompt_budget
+            calls.append({**_where(cell, row), "counted_tokens": tokens, "error": row.get("error"),
+                          "finish_reason": row.get("finish_reason"), "ok": ok})
     real = [c for c in calls if c["ok"]]
     passed = len(real) >= 2 and len(real) == len(calls)
     return _entry("6_summary_calls", scope, passed, [c.get("dir") for c in summary_cells],
@@ -2161,19 +2231,29 @@ def _check_forced(scope: str, cells: list[dict], cases: dict[str, Case], pairs: 
                 outside.append(_where(cell, row))
     problems = []
     forced_cell = None
+    manual: list = []
     has_forced = ("smoke-forced", "native") in pairs
     if has_forced:
         forced_cell = _find(cells, "smoke-forced", "native")
         result = _result(forced_cell)
         if result.get("status") != "completed" or result.get("forced") is not True:
             problems.append(f"smoke-forced did not complete as a forced case ({result.get('status')})")
-        if not any((r.get("request") or {}).get("compact_context") is True for r in _calls(forced_cell, "bookkeeping")):
+        forced_rows = [r for r in _calls(forced_cell, "bookkeeping") if (r.get("request") or {}).get("compact_context") is True]
+        if not forced_rows:
             problems.append("smoke-forced never sent compact_context")
+        manual = [
+            r.get("round") for r in forced_rows
+            if (r.get("context_truncation") or {}).get("checkpoint_started") is True
+            and (r.get("context_truncation") or {}).get("manual") is True
+        ]
+        if not manual:
+            problems.append("no forced round reported checkpoint_started: true with manual: true")
     if outside:
         problems.append(f"compact_context outside the tagged case in {len(outside)} call(s)")
     entry = _entry(
         "8_forced_compaction", scope, not problems, [c.get("dir") for c in cells],
-        {"forced_outside_tagged_case": outside, "counted_under_check_1": False, "problems": problems},
+        {"forced_outside_tagged_case": outside, "counted_under_check_1": False,
+         "manual_resets": manual if has_forced else [], "problems": problems},
     )
     entry["forced"] = has_forced
     return entry
@@ -2195,6 +2275,17 @@ def _check_short_control(scope: str, cells: list[dict], pairs: set) -> dict:
         problems.append("no smoke-short baseline in this scope")
     return _entry("short_control", scope, not problems, [c.get("dir") for c in [native, *baselines] if c],
                   {"truncations": [_fit_summary(t) for _, t in reported], "problems": problems})
+
+
+def _check_mask_masked(scope: str, cells: list[dict]) -> dict:
+    """Mask must actually mask a tool result at this size, or it measured Trim under another name."""
+    cell = _find(cells, "smoke-tool", "mask")
+    rounds = _result(cell).get("rounds") or []
+    masked = sorted({i for r in rounds for i in r.get("masked_ids") or []})
+    problems = [] if masked else ["smoke-tool mask masked no tool result"]
+    return _entry("mask_masked", scope, not problems, [(cell or {}).get("dir")],
+                  {"masked_ids": masked, "rounds": [{"round": r.get("round"), "masked_ids": r.get("masked_ids")} for r in rounds],
+                   "problems": problems})
 
 
 def _check_checkpoint_path(scope: str, cells: list[dict]) -> dict:
@@ -2283,6 +2374,8 @@ def evaluate_gate(evidence: dict, *, cases: dict[str, Case], answers: dict, conf
         if ("smoke-tool", "native") in pairs:
             entries.append(_check_tool_history(scope, cells, answers))
             entries.append(_check_tool_text(scope, {scope: [c for c in cells if c["case"] == "smoke-tool"]}))
+        if ("smoke-tool", "mask") in pairs:
+            entries.append(_check_mask_masked(scope, cells))
         entries.append(_check_oversized(scope, oversized, ctx))
         if any(policy == "summary" for _, policy in pairs):
             entries.append(_check_summary_calls(scope, cells, ctx))

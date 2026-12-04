@@ -347,6 +347,12 @@ def summary_fit(
             state.calls.append(record)
             state.consumed_groups += len(chunk)
             used = count_text(text)
+            if isinstance(record, dict) and record.get("finish_reason") == "length":
+                # Cut at max_tokens: a recount of the cut text would pass, so the length stop decides.
+                raise CannotFit(
+                    "summary was cut at max_tokens",
+                    {"reason": "summary_over_allocation", "finish_reason": "length", "tokens": used, "allocation": allocation},
+                )
             if used > allocation:
                 raise CannotFit(
                     "summary is over its token allocation",

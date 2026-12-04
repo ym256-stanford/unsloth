@@ -56,6 +56,11 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
 - One slot, speculative decoding off, thinking off, context shift off, all checked against
   what actually loaded (status and the llama-server command line), not just what was asked for.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
+- Tool results are capped once, before any policy, using Studio's own tokenizer: to cap a result
+  the harness counts it, so `POST /api/inference/chat/count_tokens` does see the uncapped original.
+  That call only tokenizes. It carries no thread, is not captured, archived or saved, and generates
+  nothing. No generation request, saved row or llama-server payload ever holds the uncapped text
+  (gate check 3).
 - Studio's home, database, archive and credentials live under the experiment directory. Never
   under `~/.unsloth/studio`.
 - Weights, data, run artifacts, credentials and notebook outputs stay out of Git (`.gitignore`).

@@ -79,7 +79,9 @@ class SmokeCaseTests(unittest.TestCase):
         cases = {c.case_id: c for c in smoke_cases(3407)[0]}
         pairs = lambda c: len(c.rounds)
         self.assertEqual(pairs(cases["smoke-short"]), 1)
-        self.assertEqual(pairs(cases["smoke-forced"]), 1)
+        # Three pairs (ruling R28): enough for a forced reset to drop something, under 2,048's budget.
+        self.assertEqual(pairs(cases["smoke-forced"]), 3)
+        self.assertLess(3 * 300, SMOKE_PROMPT_BUDGET)
         self.assertIn("smoke-forced", cases["smoke-forced"].tags)
         for case_id, case in cases.items():
             if case_id != "smoke-forced":

@@ -396,6 +396,17 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(caught.exception.detail["allocation"], 5)
         self.assertEqual(caught.exception.detail["tokens"], 20)
 
+    def test_summary_cut_at_max_tokens_is_over_allocation(self):
+        prefix, groups = uniq_transcript(6)
+        fake = FakeSummarizer(text = "short")
+        fake_call = fake.__call__
+        cut = lambda request, allocation: (fake_call(request, allocation)[0], {"finish_reason": "length"})
+        state = SummaryState()
+        with self.assertRaises(CannotFit) as caught:
+            run_summary(prefix, groups, state, cut, allocation = 5)
+        self.assertEqual(caught.exception.detail["reason"], "summary_over_allocation")
+        self.assertEqual(caught.exception.detail["finish_reason"], "length")
+
     def test_unfit_atomic_group_for_summary_is_cannot_fit(self):
         messages = [msg("system", "s", "sys")]
         for i in range(3):
