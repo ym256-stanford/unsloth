@@ -20,6 +20,8 @@ from typing import Callable
 # Top-level Studio backend modules; any of them loaded means the home is already fixed.
 _STUDIO_MODULES = ("run", "main", "core", "routes", "storage", "auth", "models", "utils.paths")
 _EXPECTED_STREAM_PARAMS = ["self", "url", "payload", "cancel_event"]
+# Our own tag: Studio's @contextlib.contextmanager already sets __wrapped__ on _open_stream.
+_HOOK_MARKER = "_auto_compaction_capture_original"
 
 
 class ServerError(RuntimeError):
@@ -60,8 +62,8 @@ def install_capture_hook(backend_cls: type, log_path: Path) -> Callable[[], None
     original = backend_cls.__dict__.get("_open_stream")
     if original is None:
         raise ServerError(f"{backend_cls.__name__} has no _open_stream; the pinned version changed")
-    if hasattr(original, "__wrapped__"):
-        raise ServerError("_open_stream is already wrapped")
+    if hasattr(original, _HOOK_MARKER):
+        raise ServerError("_open_stream already has the capture hook installed")
     params = list(inspect.signature(original).parameters)
     if params != _EXPECTED_STREAM_PARAMS:
         raise ServerError(f"_open_stream signature is {params}, expected {_EXPECTED_STREAM_PARAMS}")
@@ -84,7 +86,7 @@ def install_capture_hook(backend_cls: type, log_path: Path) -> Callable[[], None
                 handle.write(json.dumps(record, default = str) + "\n")
         return original(self, url, payload, cancel_event)
 
-    _open_stream.__wrapped__ = original
+    setattr(_open_stream, _HOOK_MARKER, original)
     setattr(backend_cls, "_open_stream", _open_stream)
 
     def restore() -> None:

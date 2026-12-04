@@ -85,7 +85,31 @@ class CaptureHookTests(unittest.TestCase):
             finally:
                 restore()
             self.assertIs(FakeBackend._open_stream, FakeBackend.__dict__["_open_stream"])
-            self.assertFalse(hasattr(FakeBackend._open_stream, "__wrapped__"))
+            self.assertFalse(hasattr(FakeBackend._open_stream, "_auto_compaction_capture_original"))
+
+    def test_wraps_a_contextmanager_stream_like_studios(self):
+        # Studio decorates _open_stream with @contextlib.contextmanager, which sets __wrapped__.
+        import contextlib
+
+        class DecoratedBackend:
+            @contextlib.contextmanager
+            def _open_stream(self, url, payload, cancel_event):
+                yield ("opened", url, payload)
+
+        original = DecoratedBackend.__dict__["_open_stream"]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "captured.jsonl"
+            restore = install_capture_hook(DecoratedBackend, log)
+            try:
+                payload = {"messages": []}
+                with DecoratedBackend()._open_stream("http://x", payload, None) as opened:
+                    self.assertEqual(opened, ("opened", "http://x", payload))
+                self.assertEqual(len(log.read_text(encoding = "utf-8").splitlines()), 1)
+                with self.assertRaises(ServerError):
+                    install_capture_hook(DecoratedBackend, log)
+            finally:
+                restore()
+        self.assertIs(DecoratedBackend.__dict__["_open_stream"], original)
 
     def test_refuses_an_unexpected_signature(self):
         class Changed:
