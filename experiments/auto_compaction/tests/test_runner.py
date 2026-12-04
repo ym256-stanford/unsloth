@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import io
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -1736,6 +1737,44 @@ class UnmountedDriveTests(unittest.TestCase):
             write_manifest(self.config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
         self.assertFalse(self.config.durable_root.exists())
         self.assertFalse((self.config.experiment_dir / "manifest.json").exists())
+
+
+class NotebookTests(unittest.TestCase):
+    """The Colab notebook, read as JSON: what a person running it top to bottom relies on."""
+
+    def setUp(self):
+        path = Path(__file__).resolve().parents[1] / "notebooks" / "colab.ipynb"
+        self.cells = [("".join(c["source"]), c["cell_type"]) for c in json.loads(path.read_text(encoding = "utf-8"))["cells"]]
+
+    def code(self, needle: str) -> str:
+        return next(src for src, kind in self.cells if kind == "code" and needle in src)
+
+    def test_every_code_cell_parses(self):
+        import ast
+
+        for src, kind in self.cells:
+            if kind == "code":  # IPython lines (!cmd, %magic, x = !cmd) become plain Python
+                lines = [re.sub(r"^(\s*\w+\s*=\s*)!.*$", r"\1[]", l) for l in src.splitlines()]
+                ast.parse("\n".join(l for l in lines if not l.lstrip().startswith(("!", "%"))))
+
+    def test_the_day1_cells_run_only_the_day1_tests(self):
+        # Day2SmokeTests need gate.json, which only exists after the Day 2 cells.
+        self.assertIn('"-k", "Day1GateTests"', self.code("LIVE_TESTS = "))
+
+    def test_the_header_names_the_section_that_unmounts_drive(self):
+        section = None
+        for src, kind in self.cells:
+            heading = re.match(r"## (\d+)\.", src) if kind == "markdown" else None
+            section = heading.group(1) if heading else section
+            if kind == "code" and "drive.flush_and_unmount()" in src:
+                break
+        header = self.cells[0][0]
+        self.assertIn(f"as soon as section {section} finishes", header)
+        self.assertIn(f"Section {section} flushes and unmounts it", header)
+
+    def test_the_interrupt_experiment_is_new_each_session(self):
+        # Drive keeps completed cells across sessions, so a fixed id would refuse on a rerun.
+        self.assertIn("int(NOTEBOOK_STARTED)", self.code("int_raw = dict(raw, experiment_id="))
 
 
 def _clean_environment(config) -> None:
