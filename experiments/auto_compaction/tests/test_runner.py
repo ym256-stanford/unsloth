@@ -953,9 +953,13 @@ class ArtifactStoreTests(unittest.TestCase):
 # --- smoke ------------------------------------------------------------------------------
 
 
+SMOKE_REVISION = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
+
+
 def _smoke_config(root: Path) -> runner.Config:
     raw = sample_config()
     raw["runtime_root"] = str(root / "run")
+    raw["model"]["revision"] = SMOKE_REVISION
     return validate_config(raw)
 
 
@@ -1012,7 +1016,10 @@ class FakeStudio:
                             context_truncation = truncation, done = True)
 
 
-FAKE_CMDLINE = lambda n: [["llama-server", "--no-context-shift", "--parallel", "1", "-c", str(n)]]
+FAKE_CMDLINE = lambda n: [[
+    "llama-server", "--no-context-shift", "--parallel", "1", "-c", str(n),
+    "-m", f"/hf/models--unsloth--Qwen3.8-27B-GGUF/snapshots/{SMOKE_REVISION}/m.gguf",
+]]
 
 
 class SmokeRunTests(unittest.TestCase):
@@ -1023,6 +1030,10 @@ class SmokeRunTests(unittest.TestCase):
         self.config = _smoke_config(self.root)
         self.capture = self.root / "captured_payloads.jsonl"
         self.studio = FakeStudio(self.capture)
+        preflight = self.config.experiment_dir / "preflight"  # what a clean preflight leaves
+        preflight.mkdir(parents = True)
+        for context in ("constrained_a", "constrained_b"):
+            (preflight / f"{context}.json").write_text(json.dumps({"problems": []}))
 
     def smoke(self, scope = "constrained_a", **kw) -> int:
         run = runner.SmokeRun(
@@ -1034,6 +1045,28 @@ class SmokeRunTests(unittest.TestCase):
 
     def cell_dir(self, case_id, policy, context = "constrained_a") -> Path:
         return self.config.experiment_dir / "cases" / case_id / context / policy
+
+    def smoke_with(self, scope, cmdlines) -> int:
+        run = runner.SmokeRun(self.config, self.studio, capture_log = self.capture, cmdlines = cmdlines)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return run.execute(scope)
+
+    def test_full_refuses_a_model_outside_the_pinned_snapshot(self):
+        other = lambda: [FAKE_CMDLINE(self.studio.context_length)[0][:-2] + ["-m", "/hf/snapshots/0000/m.gguf"]]
+        self.assertNotEqual(self.smoke_with("full", other), 0)
+        load = json.loads((self.config.experiment_dir / "smoke" / "full" / "load.json").read_text())
+        self.assertTrue(any("pinned snapshot" in p for p in load["problems"]), load["problems"])
+        self.assertFalse(any(p.get("context_overflow") == "error" for p in self.studio.payloads))
+
+    def test_constrained_smoke_refuses_after_a_failed_or_missing_preflight(self):
+        record = self.config.experiment_dir / "preflight" / "constrained_a.json"
+        record.write_text(json.dumps({"problems": ["llama-server -c is 4096, expected 2048"]}))
+        self.assertNotEqual(self.smoke(), 0)
+        self.assertEqual(self.studio.payloads, [])
+        record.unlink()
+        self.assertNotEqual(self.smoke(), 0)
+        self.assertEqual(self.studio.payloads, [])
+        self.assertFalse((self.config.experiment_dir / "cases").exists())
 
     def test_stop_after_case_leaves_next_case_untouched(self):
         first, second = runner.SMOKE_MATRIX["constrained_a"][:2]

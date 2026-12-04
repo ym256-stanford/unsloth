@@ -59,7 +59,9 @@ from experiments.auto_compaction.studio_adapter import (
     has_tool_history,
     llama_server_flag_problems,
     load_payload,
+    model_revision_problems,
     native_completion_payload,
+    preflight_record_problems,
     running_llama_server_cmdlines,
     stored_rows,
     thinking_problems,
@@ -1776,6 +1778,12 @@ class SmokeRun:
 
     def _run_constrained(self, scope: str, cells, record: dict, *, resume: bool, stop_after: Optional[int]) -> Optional[bool]:
         ctx = self.config.contexts[scope]
+        preflight = preflight_record_problems(self.config.experiment_dir, scope)
+        if preflight:
+            print(f"{scope}: preflight did not pass, so nothing runs; fix it and rerun preflight --context {scope}:", file = sys.stderr)
+            for problem in preflight:
+                print(f"  - {problem}", file = sys.stderr)
+            return None
         status = self.client.status()
         problems = verify_loaded_status(status, context_length = ctx.context_length)
         record.update(loaded_status = status, status_problems = problems)
@@ -1838,6 +1846,7 @@ class SmokeRun:
             problems.append(f"expected one llama-server process, found {len(cmdlines)}")
         else:
             problems += llama_server_flag_problems(cmdlines[0], context_length = size)
+            problems += model_revision_problems(cmdlines[0], revision = self.config.model.revision)
         load = {
             "longest_tokens": longest["tokens"], "longest_cell": f"{longest['case']}/{longest['context']}",
             "margin": full_margin(longest["tokens"]), "margin_rule": FULL_MARGIN_RULE,
