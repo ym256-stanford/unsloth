@@ -1,0 +1,2 @@
+# Intentionally empty until a working Colab setup exists.
+# Fill with `pip freeze` from the Colab runtime that passes the Day 1 gate (plan: do not invent pins).

@@ -1,0 +1,18 @@
+# Runtime artifacts stay outside Git (they live under /content or Drive in Colab).
+*.gguf
+*.safetensors
+*.bin
+*.db
+*.sqlite
+*.sqlite3
+*.jsonl
+runs/
+results/
+data/
+studio_home/
+.harness_credentials.json
+.bootstrap_password
+.env
+*.secret
+# Notebook outputs and checkpoints
+.ipynb_checkpoints/

@@ -1,0 +1,48 @@
+# Auto-compaction evaluation
+
+Measures Studio's Native checkpoint compaction against Trim, Mask, a rolling Summary and a
+Full-context reference across repeated context overflows. Design and schedule:
+`plans/2026-11-17-auto-compaction-evaluation.md` (kept outside Git in the main checkout).
+
+Nothing here changes production Studio code. Studio is driven through its HTTP API, and the
+only hook (`studio_server.install_capture_hook`) records payloads without altering them.
+
+## Layout
+
+| Path | What it does | Status |
+| --- | --- | --- |
+| `runner.py` | Config validation and the CLI | Day 1: `validate-config` and `preflight` work; later commands refuse until their day |
+| `studio_adapter.py` | Auth, load/status checks, threads, streamed completions, saved fit metadata | Day 1 |
+| `studio_server.py` | Isolated loopback Studio launch and the prompt-capture hook | Day 1 |
+| `configs/run.yaml` | Budgets, model, runtime pins, tuning candidates | Day 1 |
+| `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells |
+| `tests/` | Pure CPU tests plus `test_studio_live.py` (the Day 1 gate, Colab only) | Day 1 |
+| `policies.py`, `datasets.py`, `scoring.py`, `report.py`, `configs/*_prompt.txt` | Policies, data, scoring and report | Days 2–6 |
+
+## Commands
+
+CPU tests: they use only the standard library, so they run without pytest too:
+
+```bash
+python -m unittest discover -s experiments/auto_compaction/tests -t .
+python -m pytest experiments/auto_compaction/tests -m "not live"   # Colab
+```
+
+Config check (YAML needs PyYAML; JSON works anywhere):
+
+```bash
+python -m experiments.auto_compaction.runner validate-config --config experiments/auto_compaction/configs/run.yaml
+```
+
+Model work happens only in Colab: open `notebooks/colab.ipynb` and run it top to bottom.
+
+## Rules this workspace keeps
+
+- Budgets match Studio's own formula: 2,048 → 1,536 prompt tokens, 4,096 → 3,584 (512 output).
+- Explicit context sizes only. Auto, 0 or anything Studio would resize is rejected.
+- One slot, speculative decoding off, thinking off, context shift off, all checked against
+  what actually loaded (status and the llama-server command line), not just what was asked for.
+- Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
+- Studio's home, database, archive and credentials live under the experiment directory. Never
+  under `~/.unsloth/studio`.
+- Weights, data, run artifacts, credentials and notebook outputs stay out of Git (`.gitignore`).

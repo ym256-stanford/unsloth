@@ -1,0 +1,51 @@
+# Auto-compaction evaluation run config. Validated by runner.validate_config; unknown keys fail.
+# Budgets follow Studio's own formula: prompt_budget = context - min(max_output, context // 4).
+
+experiment_id: day1-gate
+runtime_root: /content/auto-compaction-eval
+# Set to an authorized durable location (normally mounted Drive) before any scored run.
+durable_root: null
+
+model:
+  repo: unsloth/Qwen3.8-27B-GGUF
+  gguf_variant: UD-Q4_K_XL
+  # Pin the exact Hugging Face revision once availability and files are verified in Colab.
+  revision: null
+
+contexts:
+  constrained_a:
+    context_length: 2048
+    max_output_tokens: 512
+    prompt_budget: 1536
+    tool_result_cap: 384
+  constrained_b:
+    context_length: 4096
+    max_output_tokens: 512
+    prompt_budget: 3584
+    tool_result_cap: 896
+
+full:
+  # null: derive from the longest measured rendered history plus framing, output and margin.
+  context_length: null
+  max_output_tokens: 512
+
+runtime:
+  n_parallel: 1
+  speculative_type: "off"
+  enable_thinking: false
+  seed: 3407
+  temperature: 0.0
+
+policies: [native, trim, mask, summary, full]
+
+tuning:
+  system_prefix_reserve: 256
+  summary_allocations: [256, 512]
+  summary_thresholds: [0.75, 0.9]
+  recent_turns: [1, 3]
+  trim_k: [one_group, half_evictable]
+
+studio:
+  host: 127.0.0.1
+  port: 8888
+  home_dir: studio_home
