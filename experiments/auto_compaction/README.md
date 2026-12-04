@@ -5,7 +5,10 @@ Full-context reference across repeated context overflows. Design and schedule:
 `plans/2026-11-17-auto-compaction-evaluation.md` (kept outside Git in the main checkout).
 
 Nothing here changes production Studio code. Studio is driven through its HTTP API, and the
-only hook (`studio_server.install_capture_hook`) records payloads without altering them.
+only hooks record payloads without altering them: `studio_server.install_capture_hook` on
+Studio's own generation path and `install_upstream_capture_hook` on the client-tool passthrough,
+which posts to llama-server itself. Both write one JSONL with a shared `sequence` and a
+`transport` tag.
 
 ## Layout
 
@@ -13,7 +16,7 @@ only hook (`studio_server.install_capture_hook`) records payloads without alteri
 | --- | --- | --- |
 | `runner.py` | Config validation and the CLI | Day 1: `validate-config` and `preflight` work; later commands refuse until their day |
 | `studio_adapter.py` | Auth, load/status checks, threads, streamed completions, saved fit metadata | Day 1 |
-| `studio_server.py` | Isolated loopback Studio launch and the prompt-capture hook | Day 1 |
+| `studio_server.py` | Isolated loopback Studio launch and the prompt-capture hooks | Day 1 |
 | `configs/run.yaml` | Budgets, model, runtime pins, tuning candidates | Day 1 |
 | `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells |
 | `tests/` | Pure CPU tests plus `test_studio_live.py` (the Day 1 gate, Colab only) | Day 1 |

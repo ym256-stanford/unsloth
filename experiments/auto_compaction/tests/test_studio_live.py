@@ -3,7 +3,7 @@
 Needs, in the environment:
   AUTO_COMPACTION_LIVE=1
   AUTO_COMPACTION_CONFIG=<path to configs/run.yaml>
-  AUTO_COMPACTION_CAPTURE_LOG=<JSONL written by studio_server.install_capture_hook>
+  AUTO_COMPACTION_CAPTURE_LOG=<JSONL written by studio_server's capture hooks (launch installs both)>
 and a Studio started by studio_server.launch with the model already loaded at one of the
 constrained sizes (preflight does that). Run with:
 
@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 from experiments.auto_compaction import studio_adapter as sa
+from experiments.auto_compaction.studio_server import generation_records
 from experiments.auto_compaction.runner import load_config
 
 try:  # register as live for `-m "not live"`; plain unittest just skips without the env var
@@ -59,10 +60,11 @@ def filler_turn(index: int) -> tuple[str, str]:
 
 
 def captured_since(log: Path, start: int) -> list[dict]:
+    """Generation sends only, from Studio's own path and the passthrough alike."""
     if not log.exists():
         return []
     lines = log.read_text(encoding = "utf-8").splitlines()
-    return [json.loads(line) for line in lines[start:]]
+    return generation_records([json.loads(line) for line in lines[start:]])
 
 
 def capture_length(log: Path) -> int:
@@ -279,6 +281,7 @@ class Day1GateTests(unittest.TestCase):
         finals = [record.get("payload") or {} for record in captured]
         return {
             "payloads": len(finals),
+            "transports": [record.get("transport") for record in captured],
             "tool_messages": [sum(1 for m in p.get("messages") or [] if m.get("role") == "tool") for p in finals],
             "assistant_tool_calls": [
                 sum(len(m.get("tool_calls") or []) for m in p.get("messages") or []) for p in finals
@@ -352,6 +355,13 @@ class Day1GateTests(unittest.TestCase):
         self.assertIsNot(
             truncation.get("checkpoint_started"), True, "unflagged tool history still took the checkpoint path"
         )
+        if result.error is None:
+            # The passthrough posts to llama-server itself; the upstream hook must still see it.
+            self.assertTrue(captured, "the passthrough payload was not captured")
+            self.assertTrue(
+                all(str(r.get("transport", "")).startswith("upstream_") for r in captured),
+                f"unflagged tool history did not take the passthrough: {[r.get('transport') for r in captured]}",
+            )
 
     def test_7_other_thread_cannot_recall_the_tool_result(self):
         thread_id = self.new_thread("day1 tool negative control")
