@@ -5,6 +5,7 @@ import unittest
 
 from experiments.auto_compaction.studio_adapter import (
     AdapterError,
+    GpuMemorySampler,
     assistant_row,
     baseline_completion_payload,
     gpu_pin_problems,
@@ -14,10 +15,13 @@ from experiments.auto_compaction.studio_adapter import (
     load_payload,
     merge_context_truncation,
     native_completion_payload,
+    parse_memory_used,
     parse_sse_lines,
     stored_row,
+    summarize_measurements,
     tool_exchange_row,
     tool_history_problems,
+    turn_measurement,
     wire_messages,
     unload_payloads,
     verify_loaded_status,
@@ -476,6 +480,196 @@ class ToolHistoryTests(unittest.TestCase):
         self.assertIs(payload["studio_tool_history"], True)
         self.assertNotIn("tools", payload)
         self.assertNotIn("studio_tool_history", native_completion_payload([{"role": "user", "content": "x"}], thread_id = "t"))
+
+
+
+TIMINGS = {"prompt_n": 321, "prompt_ms": 880.0, "prompt_per_second": 364.8, "predicted_n": 36, "predicted_ms": 2457.6, "predicted_per_second": 14.2}
+
+
+class FakeClock:
+    """Each call advances by the next step; the parse reads it once per data line it acts on."""
+
+    def __init__(self, *times):
+        self.times = list(times)
+
+    def __call__(self):
+        return self.times.pop(0)
+
+
+class StreamTimingTests(unittest.TestCase):
+    def test_keeps_the_last_llama_cpp_timings(self):
+        lines = sse(
+            {"choices": [{"delta": {"content": "a"}}], "timings": {"prompt_n": 1}},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 321}, "timings": TIMINGS},
+            "[DONE]",
+        )
+        self.assertEqual(parse_sse_lines(lines).timings, TIMINGS)
+
+    def test_records_time_to_first_token_and_elapsed_from_the_start(self):
+        lines = sse(
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            {"choices": [{"delta": {"content": "Hi"}}]},
+            {"choices": [{"delta": {"content": " there"}}]},
+            "[DONE]",
+        )
+        # start 10.0; first content at 11.5; end of stream at 13.0
+        result = parse_sse_lines(lines, clock = FakeClock(11.5, 13.0), started = 10.0)
+        self.assertAlmostEqual(result.first_token_seconds, 1.5)
+        self.assertAlmostEqual(result.elapsed_seconds, 3.0)
+
+    def test_without_a_clock_nothing_is_timed(self):
+        result = parse_sse_lines(sse({"choices": [{"delta": {"content": "x"}}]}, "[DONE]"))
+        self.assertIsNone(result.first_token_seconds)
+        self.assertIsNone(result.elapsed_seconds)
+
+    def test_reasoning_counts_as_the_first_token(self):
+        lines = sse({"choices": [{"delta": {"reasoning_content": "hm"}}]}, "[DONE]")
+        result = parse_sse_lines(lines, clock = FakeClock(2.0, 3.0), started = 1.0)
+        self.assertAlmostEqual(result.first_token_seconds, 1.0)
+
+
+class TurnMeasurementTests(unittest.TestCase):
+    def test_combines_client_timing_usage_and_llama_cpp_rates(self):
+        lines = sse(
+            {"choices": [{"delta": {"content": "x"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 321, "completion_tokens": 36}, "timings": TIMINGS},
+            "[DONE]",
+        )
+        m = turn_measurement(parse_sse_lines(lines, clock = FakeClock(12.0, 14.5), started = 10.0))
+        self.assertEqual(m["prompt_tokens"], 321)
+        self.assertEqual(m["completion_tokens"], 36)
+        self.assertEqual(m["prompt_per_second"], 364.8)
+        self.assertEqual(m["predicted_per_second"], 14.2)
+        self.assertAlmostEqual(m["first_token_seconds"], 2.0)
+        self.assertAlmostEqual(m["elapsed_seconds"], 4.5)
+        # 2.0 s to the first token, 0.88 s of it llama.cpp prompt processing: the rest is Studio
+        # (token counting, archive embedding, recall) plus transport.
+        self.assertAlmostEqual(m["studio_overhead_seconds"], 1.12)
+
+    def test_missing_pieces_stay_none(self):
+        m = turn_measurement(parse_sse_lines(sse({"choices": [{"delta": {"content": "x"}}]}, "[DONE]")))
+        self.assertIsNone(m["studio_overhead_seconds"])
+        self.assertIsNone(m["prompt_per_second"])
+        self.assertIsNone(m["prompt_tokens"])
+
+
+class GpuMemoryTests(unittest.TestCase):
+    def test_parses_memory_used(self):
+        self.assertEqual(parse_memory_used("15934\n"), [15934])
+        self.assertEqual(parse_memory_used("100\n200\n"), [100, 200])
+
+    def test_keeps_the_peak_per_gpu_and_counts_failures(self):
+        readings = iter([[1000], RuntimeError("nvidia-smi gone"), [16000], [9000]])
+
+        def read():
+            value = next(readings)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        sampler = GpuMemorySampler(read, interval = 60)
+        for _ in range(4):
+            sampler.sample_once()
+        self.assertEqual(sampler.peak_mib, [16000])
+        self.assertEqual(sampler.samples, 3)
+        self.assertEqual(sampler.errors, 1)
+
+    def test_context_manager_samples_on_entry_and_exit(self):
+        calls = []
+
+        def read():
+            calls.append(1)
+            return [500 * len(calls)]
+
+        with GpuMemorySampler(read, interval = 60) as sampler:
+            pass
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(sampler.peak_mib, [500 * len(calls)])
+
+    def test_start_and_stop_span_notebook_cells(self):
+        calls = []
+
+        def read():
+            calls.append(1)
+            return [700]
+
+        sampler = GpuMemorySampler(read, interval = 60)
+        self.assertIs(sampler.start(), sampler)
+        sampler.stop()
+        sampler.stop()  # a second stop (re-run cell) is harmless
+        self.assertEqual(sampler.peak_mib, [700])
+        self.assertGreaterEqual(sampler.samples, 2)
+
+
+def call(context, label, wall, *, checkpoint = False, prompt_rate = 300.0, decode_rate = 30.0, overhead = 0.2):
+    return {
+        "context": context,
+        "label": label,
+        "wall_time": wall,
+        "checkpoint_started": checkpoint,
+        "prompt_per_second": prompt_rate,
+        "predicted_per_second": decode_rate,
+        "first_token_seconds": overhead + 0.5,
+        "studio_overhead_seconds": overhead,
+    }
+
+
+class SummarizeMeasurementsTests(unittest.TestCase):
+    def setUp(self):
+        self.calls = [
+            call("constrained_b", "short_control", 200, prompt_rate = 900, decode_rate = 33),
+            call("constrained_a", "turn_a", 101, checkpoint = True, overhead = 9.0),
+            call("constrained_a", "short_control", 100, prompt_rate = 100, decode_rate = 20),
+            call("constrained_a", "turn_b", 102, prompt_rate = 400, decode_rate = 31),
+            call("constrained_b", "turn_a", 201, checkpoint = True, overhead = 1.0),
+            call("constrained_b", "turn_b", 202, prompt_rate = 1000, decode_rate = 34),
+            call("constrained_a", "turn_c", 103, prompt_rate = 500, decode_rate = 32),
+        ]
+        self.summary = summarize_measurements(
+            self.calls,
+            preflight = {"constrained_a": {"load_seconds": 194.8}, "constrained_b": {"load_seconds": 40.2}},
+            gpu_peak_mib = [17100],
+            startup = {"setup_seconds": 600.0, "launch_seconds": 12.5},
+            session = {"started": 0.0, "now": 5400.0, "ceiling_hours": 2.0},
+        )
+
+    def test_first_call_per_context_is_the_cold_one(self):
+        a = self.summary["contexts"]["constrained_a"]
+        self.assertEqual(a["load_seconds"], 194.8)
+        self.assertEqual(a["first_call"]["label"], "short_control")
+        self.assertEqual(a["first_call"]["predicted_per_second"], 20)
+
+    def test_warm_rates_are_medians_of_the_later_calls(self):
+        a = self.summary["contexts"]["constrained_a"]["warm"]
+        self.assertEqual(a["calls"], 3)
+        self.assertEqual(a["median_prompt_per_second"], 400)
+        self.assertEqual(a["median_predicted_per_second"], 31)
+
+    def test_first_checkpoint_in_the_process_is_reported_apart(self):
+        overhead = self.summary["checkpoint_overhead"]
+        self.assertEqual(overhead["first_in_process"]["context"], "constrained_a")
+        self.assertEqual(overhead["first_in_process"]["studio_overhead_seconds"], 9.0)
+        self.assertEqual(overhead["later"], [{"context": "constrained_b", "label": "turn_a", "studio_overhead_seconds": 1.0}])
+
+    def test_memory_startup_and_session_are_recorded(self):
+        self.assertEqual(self.summary["gpu_peak_mib"], [17100])
+        self.assertEqual(self.summary["startup"], {"setup_seconds": 600.0, "launch_seconds": 12.5})
+        self.assertEqual(self.summary["session"], {"hours": 1.5, "ceiling_hours": 2.0, "within_ceiling": True})
+        self.assertIn("full_longest_input", self.summary["deferred"])
+
+    def test_over_the_ceiling_is_flagged(self):
+        over = summarize_measurements(
+            [], preflight = {}, gpu_peak_mib = None, startup = {},
+            session = {"started": 0.0, "now": 9000.0, "ceiling_hours": 2.0},
+        )
+        self.assertIs(over["session"]["within_ceiling"], False)
+        self.assertEqual(over["contexts"], {})
+
+    def test_calls_without_rates_are_left_out_of_medians(self):
+        calls = [call("constrained_a", "first", 1), {**call("constrained_a", "x", 2), "predicted_per_second": None, "prompt_per_second": None}, call("constrained_a", "y", 3, decode_rate = 40, prompt_rate = 700)]
+        warm = summarize_measurements(calls, preflight = {}, gpu_peak_mib = None, startup = {}, session = {"started": 0, "now": 0, "ceiling_hours": 1})["contexts"]["constrained_a"]["warm"]
+        self.assertEqual(warm["calls"], 1)  # "x" has no rates; "first" is the cold call
+        self.assertEqual(warm["median_predicted_per_second"], 40)
 
 
 if __name__ == "__main__":

@@ -143,8 +143,22 @@ class Day1GateTests(unittest.TestCase):
         # ~300 tokens per pair; aim for about twice the prompt budget so the overflow is natural.
         return max(6, (2 * self.ctx.prompt_budget) // 300 + 1)
 
+    def log_call(self, label: str, result) -> None:
+        """One line per completion in <ctx>-calls.jsonl, read by the notebook's measurement record."""
+        truncation = result.context_truncation or {}
+        line = {
+            "context": self.ctx.name,
+            "label": label,
+            "wall_time": time.time(),
+            "checkpoint_started": truncation.get("checkpoint_started") is True,
+            "error": result.error is not None,
+            **sa.turn_measurement(result),
+        }
+        with (self.out / f"{self.ctx.name}-calls.jsonl").open("a", encoding = "utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
+
     def native_turn(
-        self, thread_id: str, rows: list[dict], question: str, previous=None, *, studio_tool_history: bool = False, allow_error: bool = False
+        self, thread_id: str, rows: list[dict], question: str, previous=None, *, label: str, studio_tool_history: bool = False, allow_error: bool = False
     ):
         """Save the new user row, send the whole branch, save the reply with its fit metadata."""
         parent = rows[-1]["id"] if rows else None
@@ -162,6 +176,7 @@ class Day1GateTests(unittest.TestCase):
             studio_tool_history = studio_tool_history,
         )
         result = self.client.stream_completion(payload)
+        self.log_call(label, result)
         captured = captured_since(self.capture_log, before)
         if result.error and allow_error:
             return rows, result, captured, None, False
@@ -197,7 +212,7 @@ class Day1GateTests(unittest.TestCase):
     def test_1_short_control_has_no_checkpoint(self):
         thread_id = self.new_thread("day1 short control")
         rows = self.scripted_rows(thread_id, 1, plant_secret = False)
-        rows, result, captured, saved, _ = self.native_turn(thread_id, rows, "Thanks. One sentence summary please.")
+        rows, result, captured, saved, _ = self.native_turn(thread_id, rows, "Thanks. One sentence summary please.", label = "short_control")
         self.record("short_control", {"result": result.__dict__, "captured": len(captured)})
         truncation = result.context_truncation or {}
         self.assertFalse(truncation.get("checkpoint_started"), truncation)
@@ -213,7 +228,7 @@ class Day1GateTests(unittest.TestCase):
 
         # Turn A: natural overflow -> new checkpoint, archive, recall of the planted fact.
         rows, result, captured, saved, carried = self.native_turn(
-            thread_id, rows, "What was the vault code for the archive room that you found earlier?"
+            thread_id, rows, "What was the vault code for the archive room that you found earlier?", label = "turn_a"
         )
         evidence = {
             "source_tokens": source_tokens,
@@ -243,7 +258,7 @@ class Day1GateTests(unittest.TestCase):
         previous = saved
         for label in ("turn_b", "turn_c"):
             rows, result, captured, saved, carried = self.native_turn(
-                thread_id, rows, "Thanks. Reply with one short sentence.", previous = previous
+                thread_id, rows, "Thanks. Reply with one short sentence.", previous = previous, label = label
             )
             final_payload = payload_text(captured[-1]) if captured else ""
             self.record(
@@ -267,7 +282,7 @@ class Day1GateTests(unittest.TestCase):
         thread_id = self.new_thread("day1 negative control")
         rows = self.scripted_rows(thread_id, self.pairs_to_overflow(), plant_secret = False)
         rows, result, captured, _, _ = self.native_turn(
-            thread_id, rows, "What was the vault code for the archive room that you found earlier?"
+            thread_id, rows, "What was the vault code for the archive room that you found earlier?", label = "negative_control"
         )
         self.record("negative_control", {"truncation": result.context_truncation, "answer": result.text, "captured": captured})
         self.assertNotIn(SECRET, result.text)
@@ -296,7 +311,7 @@ class Day1GateTests(unittest.TestCase):
         rows = self.scripted_rows(thread_id, 1, plant_tool = True)
         self.assertEqual(sa.tool_history_problems(sa.wire_messages(rows)), [])
         rows, result, captured, _, _ = self.native_turn(
-            thread_id, rows, "Thanks. Reply with one short sentence.", studio_tool_history = True
+            thread_id, rows, "Thanks. Reply with one short sentence.", studio_tool_history = True, label = "tool_short"
         )
         evidence = self.tool_evidence(captured)
         self.record("tool_short", {"truncation": result.context_truncation, "answer": result.text, **evidence, "captured": captured})
@@ -312,7 +327,9 @@ class Day1GateTests(unittest.TestCase):
         self.client.put_messages(thread_id, rows)
         source_tokens = self.count_prompt(thread_id, rows, studio_tool_history = True)
         self.assertGreater(source_tokens, self.ctx.prompt_budget, "history does not overflow")
-        rows, result, captured, _, _ = self.native_turn(thread_id, rows, TOOL_QUESTION, studio_tool_history = True)
+        rows, result, captured, _, _ = self.native_turn(
+            thread_id, rows, TOOL_QUESTION, studio_tool_history = True, label = "tool_overflow"
+        )
         evidence = self.tool_evidence(captured)
         recalled = any(
             "<recalled_conversation>" in json.dumps(p.get("payload"), ensure_ascii = False) and secret
@@ -345,7 +362,7 @@ class Day1GateTests(unittest.TestCase):
         thread_id = self.new_thread("day1 tool history unflagged")
         rows = self.scripted_rows(thread_id, self.pairs_to_overflow(), plant_tool = True)
         rows, result, captured, _, _ = self.native_turn(
-            thread_id, rows, TOOL_QUESTION, studio_tool_history = False, allow_error = True
+            thread_id, rows, TOOL_QUESTION, studio_tool_history = False, allow_error = True, label = "tool_unflagged"
         )
         self.record(
             "tool_unflagged",
@@ -366,7 +383,9 @@ class Day1GateTests(unittest.TestCase):
     def test_7_other_thread_cannot_recall_the_tool_result(self):
         thread_id = self.new_thread("day1 tool negative control")
         rows = self.scripted_rows(thread_id, self.pairs_to_overflow())
-        rows, result, captured, _, _ = self.native_turn(thread_id, rows, TOOL_QUESTION, studio_tool_history = True)
+        rows, result, captured, _, _ = self.native_turn(
+            thread_id, rows, TOOL_QUESTION, studio_tool_history = True, label = "tool_negative_control"
+        )
         self.record("tool_negative_control", {"truncation": result.context_truncation, "answer": result.text, "captured": captured})
         self.assertNotIn(TOOL_SECRET, result.text)
         for record in captured:

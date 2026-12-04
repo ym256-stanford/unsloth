@@ -10,13 +10,15 @@ from __future__ import annotations
 import copy
 import json
 import os
+import statistics
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 
 class AdapterError(RuntimeError):
@@ -315,13 +317,27 @@ class StreamResult:
     error: Optional[dict] = None
     done: bool = False
     events: list[dict] = field(default_factory = list)
+    # llama.cpp's own per-request timings (prompt/decode tokens per second), forwarded by Studio.
+    timings: Optional[dict] = None
+    # Client-side, from just before the request was sent; only when parsed with a clock.
+    first_token_seconds: Optional[float] = None
+    elapsed_seconds: Optional[float] = None
 
 
-def parse_sse_lines(lines: Iterable[str]) -> StreamResult:
+def parse_sse_lines(
+    lines: Iterable[str],
+    *,
+    clock: Optional[Callable[[], float]] = None,
+    started: Optional[float] = None,
+) -> StreamResult:
     """Fold an OpenAI-style SSE stream. Usage is cumulative per chunk, so only the last one is
-    kept (summing would double count). Every JSON event is kept for the call log."""
+    kept (summing would double count). Every JSON event is kept for the call log. With a clock,
+    time to the first content or reasoning token and the whole stream are measured from
+    ``started`` (the moment the request went out)."""
     result = StreamResult()
     text, reasoning = [], []
+    if clock is not None and started is None:
+        started = clock()
     for raw in lines:
         line = raw.rstrip("\r\n")
         if not line.startswith("data:"):
@@ -343,17 +359,179 @@ def parse_sse_lines(lines: Iterable[str]) -> StreamResult:
             )
         if isinstance(chunk.get("usage"), dict):
             result.usage = chunk["usage"]
+        if isinstance(chunk.get("timings"), dict):
+            result.timings = chunk["timings"]
         for choice in chunk.get("choices") or ():
             delta = choice.get("delta") or {}
+            first = not text and not reasoning
             if delta.get("content"):
                 text.append(delta["content"])
             if delta.get("reasoning_content"):
                 reasoning.append(delta["reasoning_content"])
+            if first and (text or reasoning) and clock is not None:
+                result.first_token_seconds = clock() - started
             if choice.get("finish_reason"):
                 result.finish_reason = choice["finish_reason"]
+    if clock is not None:
+        result.elapsed_seconds = clock() - started
     result.text = "".join(text)
     result.reasoning = "".join(reasoning)
     return result
+
+
+# --- Day 1 measurements -----------------------------------------------------------------
+
+
+def turn_measurement(result: StreamResult) -> dict:
+    """One call's cost: client timing, usage and llama.cpp's own rates. studio_overhead_seconds
+    is time to first token minus llama.cpp's prompt time: Studio's token counting, archive
+    embedding and recall plus transport (and one decoded token), an estimate, not a profile."""
+    usage = result.usage or {}
+    timings = result.timings or {}
+    prompt_ms = timings.get("prompt_ms")
+    overhead = None
+    if result.first_token_seconds is not None and isinstance(prompt_ms, (int, float)):
+        overhead = round(result.first_token_seconds - prompt_ms / 1000.0, 3)
+    return {
+        "elapsed_seconds": result.elapsed_seconds,
+        "first_token_seconds": result.first_token_seconds,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "prompt_ms": prompt_ms,
+        "predicted_ms": timings.get("predicted_ms"),
+        "prompt_per_second": timings.get("prompt_per_second"),
+        "predicted_per_second": timings.get("predicted_per_second"),
+        "studio_overhead_seconds": overhead,
+    }
+
+
+def parse_memory_used(text: str) -> list[int]:
+    """``nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits``: MiB per GPU."""
+    return [int(line.strip()) for line in text.splitlines() if line.strip()]
+
+
+def read_gpu_memory_mib() -> list[int]:
+    import subprocess
+
+    out = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        capture_output = True,
+        text = True,
+        timeout = 10,
+        check = True,
+    )
+    return parse_memory_used(out.stdout)
+
+
+class GpuMemorySampler:
+    """Polls GPU memory in a background thread while a block runs (the notebook's preflight and
+    live tests run as subprocesses, so the kernel thread is free to sample). Keeps the peak per
+    GPU; a failed read is counted, never raised."""
+
+    def __init__(self, read: Callable[[], list[int]] = read_gpu_memory_mib, *, interval: float = 1.0):
+        self._read = read
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.peak_mib: Optional[list[int]] = None
+        self.samples = 0
+        self.errors = 0
+
+    def sample_once(self) -> None:
+        try:
+            values = list(self._read())
+        except Exception:
+            self.errors += 1
+            return
+        self.samples += 1
+        if self.peak_mib is None or len(self.peak_mib) != len(values):
+            self.peak_mib = values
+        else:
+            self.peak_mib = [max(old, new) for old, new in zip(self.peak_mib, values)]
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            self.sample_once()
+
+    def start(self) -> "GpuMemorySampler":
+        self.sample_once()
+        self._thread = threading.Thread(target = self._run, daemon = True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._thread is None:
+            return
+        self._stop.set()
+        self._thread.join()
+        self._thread = None
+        self.sample_once()
+
+    def __enter__(self) -> "GpuMemorySampler":
+        return self.start()
+
+    def __exit__(self, *_exc_info) -> bool:
+        self.stop()
+        return False
+
+
+def _median(values: list) -> Optional[float]:
+    present = [v for v in values if isinstance(v, (int, float))]
+    return statistics.median(present) if present else None
+
+
+def summarize_measurements(
+    calls: list[dict],
+    *,
+    preflight: dict,
+    gpu_peak_mib: Optional[list[int]],
+    startup: dict,
+    session: dict,
+) -> dict:
+    """The Day 1 cost record: per context, the first call after load against the warm calls
+    after it; the first checkpoint in the process (it also loads the archive's embedder)
+    against later ones; load, startup, peak memory and session hours against the ceiling."""
+    ordered = sorted(calls, key = lambda c: c.get("wall_time") or 0)
+    contexts: dict = {}
+    for name in dict.fromkeys(c["context"] for c in ordered):
+        mine = [c for c in ordered if c["context"] == name]
+        first, rest = mine[0], mine[1:]
+        warm = [c for c in rest if isinstance(c.get("predicted_per_second"), (int, float))]
+        contexts[name] = {
+            "load_seconds": (preflight.get(name) or {}).get("load_seconds"),
+            "first_call": {
+                key: first.get(key)
+                for key in ("label", "first_token_seconds", "prompt_per_second", "predicted_per_second")
+            },
+            "warm": {
+                "calls": len(warm),
+                "median_prompt_per_second": _median([c.get("prompt_per_second") for c in warm]),
+                "median_predicted_per_second": _median([c.get("predicted_per_second") for c in warm]),
+            },
+        }
+    checkpoints = [
+        {"context": c["context"], "label": c["label"], "studio_overhead_seconds": c.get("studio_overhead_seconds")}
+        for c in ordered
+        if c.get("checkpoint_started") is True
+    ]
+    hours = round((session["now"] - session["started"]) / 3600.0, 2)
+    return {
+        "contexts": contexts,
+        "checkpoint_overhead": {
+            "first_in_process": checkpoints[0] if checkpoints else None,
+            "later": checkpoints[1:],
+        },
+        "gpu_peak_mib": gpu_peak_mib,
+        "startup": dict(startup),
+        "session": {
+            "hours": hours,
+            "ceiling_hours": session["ceiling_hours"],
+            "within_ceiling": hours <= session["ceiling_hours"],
+        },
+        "deferred": {
+            "full_longest_input": "Days 3-4: needs the diagnostic and LongMemEval histories",
+        },
+    }
 
 
 # --- saved rows -------------------------------------------------------------------------
@@ -681,9 +859,10 @@ class StudioClient:
             headers = headers,
             method = "POST",
         )
+        started = time.monotonic()
         try:
             with urllib.request.urlopen(request, timeout = timeout) as response:
-                return parse_sse_lines(_decoded_lines(response))
+                return parse_sse_lines(_decoded_lines(response), clock = time.monotonic, started = started)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")
             try:
