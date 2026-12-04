@@ -9,6 +9,11 @@ from experiments.auto_compaction.policies import (
     cap_source,
     cap_tool_text,
     split_prefix,
+    MASK_PLACEHOLDER,
+    MaskState,
+    TrimState,
+    mask_fit,
+    trim_fit,
 )
 
 
@@ -121,6 +126,166 @@ class CapTests(unittest.TestCase):
         messages[0]["content"] = [{"type": "text", "text": "x"}]
         with self.assertRaises(ValueError):
             cap_source(messages, 60, words)
+
+
+def count_words(messages: list[dict]) -> int:
+    return sum(len((m.get("content") or "").split()) for m in messages)
+
+
+def plain_transcript(n: int, per_message: int = 5, prefix_words: int = 2):
+    """System prompt plus n groups of (user, assistant), each message ``per_message`` words."""
+    body = " ".join(["w"] * per_message)
+    messages = [msg("system", " ".join(["s"] * prefix_words), "sys")]
+    for i in range(n):
+        messages.append(msg("user", body, f"u{i}"))
+        messages.append(msg("assistant", body, f"a{i}"))
+    return split_prefix(messages)
+
+
+def tool_transcript(n: int, tool_words: int = 20):
+    """System prompt plus n groups of user, assistant tool call, tool result, assistant text."""
+    messages = [msg("system", "sys prompt", "sys")]
+    for i in range(n):
+        messages += [
+            msg("user", "ask", f"u{i}"),
+            msg("assistant", "calling", f"c{i}", tool_calls = [{"id": f"t{i}"}]),
+            msg("tool", " ".join(["r"] * tool_words), f"r{i}", tool_call_id = f"t{i}", name = "f"),
+            msg("assistant", "done", f"a{i}"),
+        ]
+    return split_prefix(messages)
+
+
+def ids(messages: list[dict]) -> list[str]:
+    return [m["id"] for m in messages]
+
+
+class TrimTests(unittest.TestCase):
+    def test_trim_keeps_prefix_and_newest_group_and_evicts_oldest_first(self):
+        prefix, groups = plain_transcript(5)  # 2 + 5 * 10 = 52
+        state = TrimState()
+        out = trim_fit(prefix, groups, state, budget = 32, count = count_words, k_mode = "one_group")
+        self.assertEqual(ids(out), ["sys", "u2", "a2", "u3", "a3", "u4", "a4"])
+        self.assertEqual(state.evicted_groups, 2)
+        out = trim_fit(prefix, groups, TrimState(), budget = 12, count = count_words, k_mode = "one_group")
+        self.assertEqual(ids(out), ["sys", "u4", "a4"])
+
+    def test_trim_does_not_mutate_inputs(self):
+        prefix, groups = plain_transcript(4)
+        before = copy.deepcopy((prefix, [g.messages for g in groups]))
+        trim_fit(prefix, groups, TrimState(), budget = 22, count = count_words, k_mode = "one_group")
+        self.assertEqual(before, (prefix, [g.messages for g in groups]))
+
+    def test_trim_is_persistent_and_never_restores_evicted_groups(self):
+        prefix, groups = plain_transcript(5)
+        state = TrimState()
+        trim_fit(prefix, groups, state, budget = 32, count = count_words, k_mode = "one_group")
+        out = trim_fit(prefix, groups, state, budget = 10_000, count = count_words, k_mode = "one_group")
+        self.assertEqual(ids(out), ["sys", "u2", "a2", "u3", "a3", "u4", "a4"])
+        self.assertEqual(state.evicted_groups, 2)
+
+    def test_k_modes_differ(self):
+        prefix, groups = plain_transcript(6)  # 2 + 60 = 62, budget one group lower
+        one, half = TrimState(), TrimState()
+        trim_fit(prefix, groups, one, budget = 52, count = count_words, k_mode = "one_group")
+        trim_fit(prefix, groups, half, budget = 52, count = count_words, k_mode = "half_evictable")
+        self.assertEqual(one.evicted_groups, 1)
+        self.assertEqual(half.evicted_groups, 3)
+
+    def test_unknown_k_mode_is_rejected(self):
+        prefix, groups = plain_transcript(3)
+        with self.assertRaises(ValueError):
+            trim_fit(prefix, groups, TrimState(), budget = 1, count = count_words, k_mode = "nope")
+
+    def test_trim_never_separates_a_call_from_its_result(self):
+        prefix, groups = tool_transcript(5)
+        state = TrimState()
+        for budget in (60, 40, 30):
+            out = trim_fit(prefix, groups, state, budget = budget, count = count_words, k_mode = "one_group")
+            calls = {c["id"] for m in out for c in m.get("tool_calls") or []}
+            for m in out:
+                if m["role"] == "tool":
+                    self.assertIn(m["tool_call_id"], calls)
+
+    def test_trim_cannot_fit_newest_group_raises(self):
+        prefix, groups = plain_transcript(3)
+        state = TrimState()
+        with self.assertRaises(CannotFit) as ctx:
+            trim_fit(prefix, groups, state, budget = 11, count = count_words, k_mode = "one_group")
+        self.assertEqual(
+            ctx.exception.detail,
+            {"reason": "newest_group_over_budget", "group_index": 2, "tokens": 12, "budget": 11},
+        )
+        self.assertEqual(state.evicted_groups, 0)
+
+
+class MaskTests(unittest.TestCase):
+    def test_mask_changes_only_old_tool_bodies_then_falls_back_to_trim(self):
+        prefix, groups = tool_transcript(4)
+        source = copy.deepcopy([g.messages for g in groups])
+        full = count_words(prefix + [m for g in groups for m in g.messages])
+        state = MaskState(masked_ids = set(), trim = TrimState())
+        # Enough budget for all three eligible tool bodies masked, not for everything.
+        placeholder = len(MASK_PLACEHOLDER.split())
+        budget = full - 3 * (20 - placeholder)
+        out = mask_fit(
+            prefix, groups, state, budget = budget, count = count_words, keep_recent = 1, k_mode = "one_group"
+        )
+        self.assertEqual(state.trim.evicted_groups, 0)
+        self.assertEqual(state.masked_ids, {"r0", "r1", "r2"})
+        self.assertEqual(ids(out), ids(prefix + [m for g in groups for m in g.messages]))
+        by_id = {m["id"]: m for m in out}
+        for g in source:
+            for original in g:
+                got = by_id[original["id"]]
+                if original["id"] in state.masked_ids:
+                    self.assertEqual(got["content"], MASK_PLACEHOLDER)
+                    self.assertEqual({**got, "content": None}, {**original, "content": None})
+                else:
+                    self.assertEqual(got, original)
+        # Inputs are never mutated.
+        self.assertEqual([g.messages for g in groups], source)
+        # One word tighter: nothing eligible is left, so Trim takes over and masks stay.
+        out = mask_fit(
+            prefix, groups, state, budget = budget - 1, count = count_words, keep_recent = 1, k_mode = "one_group"
+        )
+        self.assertEqual(state.trim.evicted_groups, 1)
+        self.assertEqual(ids(out)[:2], ["sys", "u1"])
+        self.assertEqual({m["id"]: m for m in out}["r1"]["content"], MASK_PLACEHOLDER)
+
+    def test_mask_stops_as_soon_as_it_fits(self):
+        prefix, groups = tool_transcript(4)
+        full = count_words(prefix + [m for g in groups for m in g.messages])
+        state = MaskState(masked_ids = set(), trim = TrimState())
+        mask_fit(prefix, groups, state, budget = full - 1, count = count_words, keep_recent = 1, k_mode = "one_group")
+        self.assertEqual(state.masked_ids, {"r0"})
+
+    def test_mask_persists_across_calls(self):
+        prefix, groups = tool_transcript(4)
+        state = MaskState(masked_ids = set(), trim = TrimState())
+        mask_fit(prefix, groups, state, budget = 60, count = count_words, keep_recent = 1, k_mode = "one_group")
+        masked = set(state.masked_ids)
+        self.assertTrue(masked)
+        out = mask_fit(prefix, groups, state, budget = 10_000, count = count_words, keep_recent = 1, k_mode = "one_group")
+        self.assertEqual(state.masked_ids, masked)
+        for m in out:
+            if m["id"] in masked:
+                self.assertEqual(m["content"], MASK_PLACEHOLDER)
+
+    def test_mask_keep_recent_counts_groups_not_yet_evicted(self):
+        prefix, groups = tool_transcript(4)
+        state = MaskState(masked_ids = set(), trim = TrimState(evicted_groups = 2))
+        with self.assertRaises(CannotFit):
+            mask_fit(prefix, groups, state, budget = 1, count = count_words, keep_recent = 1, k_mode = "one_group")
+        self.assertEqual(state.masked_ids, {"r2"})
+
+    def test_mask_without_tool_messages_behaves_like_trim(self):
+        prefix, groups = plain_transcript(5)
+        state = MaskState(masked_ids = set(), trim = TrimState())
+        out = mask_fit(prefix, groups, state, budget = 32, count = count_words, keep_recent = 1, k_mode = "one_group")
+        expected = trim_fit(prefix, groups, TrimState(), budget = 32, count = count_words, k_mode = "one_group")
+        self.assertEqual(out, expected)
+        self.assertEqual(state.masked_ids, set())
+        self.assertEqual(state.trim.evicted_groups, 2)
 
 
 if __name__ == "__main__":

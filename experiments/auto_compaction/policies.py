@@ -126,3 +126,108 @@ def cap_source(
         results[message["id"]] = capped
         out.append({**message, "content": capped.text})
     return out, results
+
+
+@dataclass
+class TrimState:
+    """How many of the oldest groups are gone. Only grows, so evicted turns never return."""
+
+    evicted_groups: int = 0
+
+
+def _flatten(groups: list[Group]) -> list[dict]:
+    return [message for group in groups for message in group.messages]
+
+
+def trim_fit(
+    prefix: list[dict],
+    groups: list[Group],
+    state: TrimState,
+    *,
+    budget: int,
+    count: Counter,
+    k_mode: str,
+) -> list[dict]:
+    """Keep the prefix and the newest groups that fit, evicting oldest groups first.
+
+    ``one_group`` evicts one group per step; ``half_evictable`` evicts half (rounded up) of
+    the groups other than the newest. The newest group is never evicted: if prefix plus it
+    is over budget, raise CannotFit and leave ``state`` unchanged. Inputs are not mutated.
+    """
+    if k_mode not in ("one_group", "half_evictable"):
+        raise ValueError(f"unknown k_mode {k_mode!r}")
+    if not groups:
+        return list(prefix)
+    evicted = min(state.evicted_groups, len(groups) - 1)
+    while True:
+        kept = groups[evicted:]
+        messages = list(prefix) + _flatten(kept)
+        tokens = count(messages)
+        if tokens <= budget:
+            state.evicted_groups = max(state.evicted_groups, evicted)
+            return messages
+        evictable = len(kept) - 1
+        if evictable == 0:
+            raise CannotFit(
+                "newest group does not fit the budget",
+                {
+                    "reason": "newest_group_over_budget",
+                    "group_index": kept[0].index,
+                    "tokens": tokens,
+                    "budget": budget,
+                },
+            )
+        evicted += 1 if k_mode == "one_group" else -(-evictable // 2)
+
+
+MASK_PLACEHOLDER = "[tool result removed by the harness to save context]"
+
+
+@dataclass
+class MaskState:
+    masked_ids: set[str]
+    trim: TrimState
+
+
+def _apply_masks(groups: list[Group], masked_ids: set[str]) -> list[Group]:
+    """New groups where masked tool messages are new dicts with placeholder content."""
+    out: list[Group] = []
+    for group in groups:
+        messages = tuple(
+            {**m, "content": MASK_PLACEHOLDER}
+            if m.get("role") == "tool" and m.get("id") in masked_ids
+            else m
+            for m in group.messages
+        )
+        out.append(Group(index = group.index, messages = messages))
+    return out
+
+
+def mask_fit(
+    prefix: list[dict],
+    groups: list[Group],
+    state: MaskState,
+    *,
+    budget: int,
+    count: Counter,
+    keep_recent: int,
+    k_mode: str,
+) -> list[dict]:
+    """Mask old tool-result bodies while over budget, then Trim if that is not enough.
+
+    Eligible: unmasked tool messages outside the newest ``keep_recent`` groups among those
+    not yet evicted. Masked ids persist in ``state`` and are re-applied on every call.
+    """
+    live = groups[state.trim.evicted_groups :]
+    eligible = live[: max(len(live) - keep_recent, 0)]
+    candidates = [
+        m["id"]
+        for group in eligible
+        for m in group.messages
+        if m.get("role") == "tool" and m.get("id") not in state.masked_ids
+    ]
+    masked = _apply_masks(groups, state.masked_ids)
+    while candidates and count(list(prefix) + _flatten(masked[state.trim.evicted_groups :])) > budget:
+        state.masked_ids.add(candidates.pop(0))
+        masked = _apply_masks(groups, state.masked_ids)
+    return trim_fit(prefix, masked, state.trim, budget = budget, count = count, k_mode = k_mode)
