@@ -827,6 +827,7 @@ _LATER = {
 
 FULL_MARGIN_RULE = "max(256, ceil(0.05 * longest)) then round up to 1024"
 _SECRET_KEYS = ("authorization", "token", "password", "api_key")
+_USAGE_FIELDS = ("prompt_tokens", "completion_tokens")
 _ARTIFACT_MARKERS = ("complete.json", "interrupted.json")
 
 
@@ -835,8 +836,15 @@ def _canonical(obj: Any) -> str:
 
 
 def config_hash(config: Config) -> str:
-    """sha256 of the Config tree as canonical JSON (Paths become strings)."""
-    return hashlib.sha256(_canonical(dataclasses.asdict(config)).encode("utf-8")).hexdigest()
+    """sha256 of the Config tree as canonical JSON (Paths become strings).
+
+    Location-only fields (runtime_root, durable_root, the Studio home path) are excluded, so
+    resuming from Drive at a different path keeps completed cases valid."""
+    tree = dataclasses.asdict(config)
+    tree.pop("runtime_root", None)
+    tree.pop("durable_root", None)
+    tree["studio"].pop("home", None)
+    return hashlib.sha256(_canonical(tree).encode("utf-8")).hexdigest()
 
 
 def _secret_key(key: Any, value: Any) -> bool:
@@ -855,6 +863,10 @@ def _redact(obj: Any) -> Any:
     if isinstance(obj, (list, tuple)):
         return [_redact(item) for item in obj]
     return obj
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _sha256_file(path: Path) -> str:
@@ -913,14 +925,22 @@ class Attempt:
         self._calls += 1
         call_id = f"c{self._calls:04d}"
         row = {k: v for k, v in record.items() if k != "request"}
+        identity = {**self._identity, "attempt": self.number, "call_id": call_id}
+        clashes = sorted(k for k, v in identity.items() if k in row and row[k] != v)
+        if clashes:
+            raise ValueError(f"call record overrides identity keys: {clashes}")
         payload = _redact(record.get("request"))
         request_text = json.dumps(payload, sort_keys = True, indent = 1, ensure_ascii = False, default = str)
         request_path = f"requests/{call_id}.json"
         _write_atomic(self.dir / request_path, request_text)
-        if row.get("usage") in (None, "unknown"):
+        usage = row.get("usage")
+        if not isinstance(usage, dict):
             row["usage"] = "unknown"
             row.setdefault("usage_unknown_reason", "no usage reported by the backend for this call")
-        row = {**self._identity, "attempt": self.number, "call_id": call_id, **row}
+        elif not all(_is_count(usage.get(k)) for k in _USAGE_FIELDS):
+            missing = [k for k in _USAGE_FIELDS if not _is_count(usage.get(k))]
+            row.setdefault("usage_unknown_reason", f"usage lacks integer {', '.join(missing)}")
+        row = {**row, **identity}
         row["request_sha256"] = hashlib.sha256(request_text.encode("utf-8")).hexdigest()
         row["request_path"] = request_path
         line = _canonical(_redact(row))
@@ -945,6 +965,8 @@ class Attempt:
         manifest = json.dumps({"files": files, "attempt": self.number, **self._hashes}, sort_keys = True)
         durable = self._store.durable_attempt_dir(self.dir)
         if durable is not None:
+            if durable.exists():
+                raise RuntimeError(f"durable attempt directory already exists, refusing to overwrite: {durable}")
             _copy_attempt(self.dir, durable)
             if not _verifies(durable, files):
                 raise RuntimeError(f"durable copy of {self.dir} failed checksum verification")
@@ -964,13 +986,31 @@ class ArtifactStore:
     def _cell(self, case_id: str, context: str, policy: str) -> Path:
         return self.experiment_dir / "cases" / case_id / context / policy
 
-    def _attempts(self, case_id: str, context: str, policy: str) -> list[tuple[int, Path]]:
-        found = []
-        for path in self._cell(case_id, context, policy).glob("attempt-*"):
-            suffix = path.name[len("attempt-") :]
-            if path.is_dir() and suffix.isdigit():
-                found.append((int(suffix), path))
-        return sorted(found)
+    def _durable_cell(self, case_id: str, context: str, policy: str) -> Optional[Path]:
+        if self.durable_root is None:
+            return None
+        return self.durable_root / self.experiment_id / "cases" / case_id / context / policy
+
+    def _attempts(self, case_id: str, context: str, policy: str, *, local_only: bool = False) -> list[tuple[int, Path]]:
+        """Attempt dirs from both sides; a number present on both sides resolves to the local one."""
+        roots = [self._cell(case_id, context, policy)]
+        durable = None if local_only else self._durable_cell(case_id, context, policy)
+        if durable is not None:
+            roots.append(durable)
+        found: dict[int, Path] = {}
+        for root in roots:
+            for path in root.glob("attempt-*"):
+                suffix = path.name[len("attempt-") :]
+                if path.is_dir() and suffix.isdigit():
+                    found.setdefault(int(suffix), path)
+        return sorted(found.items())
+
+    def _all_attempt_dirs(self, case_id: str, context: str, policy: str) -> list[Path]:
+        paths = [p for _, p in self._attempts(case_id, context, policy)]
+        durable = self._durable_cell(case_id, context, policy)
+        if durable is not None:
+            paths += [p for p in durable.glob("attempt-*") if p.is_dir() and p not in paths]
+        return paths
 
     def durable_attempt_dir(self, local: Path) -> Optional[Path]:
         if self.durable_root is None:
@@ -982,7 +1022,7 @@ class ArtifactStore:
     ) -> Attempt:
         earlier = self._attempts(case_id, context, policy)
         number = earlier[-1][0] + 1 if earlier else 1
-        for old, path in earlier:
+        for old, path in self._attempts(case_id, context, policy, local_only = True):
             if not (path / "complete.json").exists():
                 _write_atomic(path / "interrupted.json", json.dumps({"attempt": old, "marked_at": time.time()}))
         directory = self._cell(case_id, context, policy) / f"attempt-{number}"
@@ -994,7 +1034,7 @@ class ArtifactStore:
         return Attempt(self, directory, number, identity, {"case_hash": case_hash, "config_hash": config_hash})
 
     def is_completed(self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str) -> bool:
-        for _, path in self._attempts(case_id, context, policy):
+        for path in self._all_attempt_dirs(case_id, context, policy):
             try:
                 done = json.loads((path / "complete.json").read_text(encoding = "utf-8"))
                 if done["case_hash"] == case_hash and done["config_hash"] == config_hash:
@@ -1007,7 +1047,7 @@ class ArtifactStore:
     def cell_cost(self, case_id: str, context: str, policy: str) -> dict:
         """Cost over every attempt, failed ones included. Unknown usage is counted, never zero."""
         cost = {
-            "attempts": 0, "calls": 0, "calls_with_unknown_usage": 0,
+            "attempts": 0, "calls": 0, "calls_with_unknown_usage": 0, "calls_with_unknown_elapsed": 0,
             "prompt_tokens": 0, "completion_tokens": 0, "elapsed_s": 0.0,
         }
         for _, path in self._attempts(case_id, context, policy):
@@ -1020,22 +1060,27 @@ class ArtifactStore:
                     continue
                 row = json.loads(line)
                 cost["calls"] += 1
-                cost["elapsed_s"] += float(row.get("elapsed_s") or 0.0)
+                elapsed = row.get("elapsed_s")
+                if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+                    cost["elapsed_s"] += float(elapsed)
+                else:
+                    cost["calls_with_unknown_elapsed"] += 1
                 usage = row.get("usage")
-                if not isinstance(usage, dict):
+                usage = usage if isinstance(usage, dict) else {}
+                if not all(_is_count(usage.get(k)) for k in _USAGE_FIELDS):
                     cost["calls_with_unknown_usage"] += 1
-                    continue
-                cost["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
-                cost["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                for key in _USAGE_FIELDS:
+                    if _is_count(usage.get(key)):
+                        cost[key] += usage[key]
         return cost
 
     def save_originals(self, case_id: str, originals: dict[str, CappedText]) -> Path:
         """Uncapped tool text for the record; lives beside the run, never under the Studio home."""
         path = self.experiment_dir / "originals" / f"{case_id}.json"
-        _write_atomic(
-            path,
-            json.dumps({k: dataclasses.asdict(v) for k, v in originals.items()}, sort_keys = True, indent = 1),
-        )
+        text = json.dumps({k: dataclasses.asdict(v) for k, v in originals.items()}, sort_keys = True, indent = 1)
+        _write_atomic(path, text)
+        if self.durable_root is not None:
+            _write_atomic(self.durable_root / self.experiment_id / "originals" / f"{case_id}.json", text)
         return path
 
 
@@ -1065,7 +1110,27 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
         "full_margin_rule": FULL_MARGIN_RULE,
     }
     path = config.experiment_dir / "manifest.json"
-    _write_atomic(path, json.dumps(manifest, sort_keys = True, indent = 1))
+    sides = [path]
+    if config.durable_root is not None:
+        sides.append(Path(config.durable_root) / config.experiment_id / "manifest.json")
+    existing = next((json.loads(p.read_text(encoding = "utf-8")) for p in sides if p.exists()), None)
+    if existing is not None:
+        differing = sorted(
+            k for k in set(existing) | set(manifest)
+            if k != "cases" and existing.get(k) != manifest.get(k)
+        )
+        old_cases = existing.get("cases", {})
+        differing += sorted(
+            f"cases.{k}" for k, v in manifest["cases"].items() if k in old_cases and old_cases[k] != v
+        )
+        if differing:
+            raise ValueError(f"manifest already exists and differs in: {', '.join(differing)}")
+        manifest["cases"] = {**old_cases, **manifest["cases"]}
+        if manifest == existing and all(p.exists() for p in sides):
+            return path
+    text = json.dumps(manifest, sort_keys = True, indent = 1)
+    for side in sides:
+        _write_atomic(side, text)
     return path
 
 

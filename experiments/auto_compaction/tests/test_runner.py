@@ -783,6 +783,72 @@ class ArtifactStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             write_manifest(self.config, commit = "abc", preflight_dir = empty, cases = {})
 
+    def _durable_store(self, local: str = "run"):
+        raw = sample_config()
+        raw["runtime_root"] = str(self.root / local)
+        raw["durable_root"] = str(self.root / "drive")
+        config = validate_config(raw)
+        return config, ArtifactStore(config.experiment_dir, config.durable_root, experiment_id = "exp")
+
+    def test_restart_with_empty_local_dir_resumes_from_durable(self):
+        _, store = self._durable_store()
+        self._finish(store)
+        _, fresh = self._durable_store(local = "run-after-restart")
+        self.assertTrue(self._done(fresh))
+        self.assertEqual(fresh.begin("case-a", "constrained_a", "trim", **self.hashes).number, 2)
+        self.assertEqual(fresh.cell_cost("case-a", "constrained_a", "trim")["calls"], 1)
+
+    def test_existing_durable_attempt_dir_makes_complete_raise(self):
+        config, store = self._durable_store()
+        attempt = store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record())
+        target = store.durable_attempt_dir(attempt.dir)
+        target.mkdir(parents = True)
+        with self.assertRaises(RuntimeError):
+            attempt.complete({"answer": "x"})
+        self.assertFalse((attempt.dir / "complete.json").exists())
+        self.assertFalse((target / "complete.json").exists())
+
+    def test_partial_usage_dict_is_counted_unknown(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        attempt.log_call(_record(usage = {"prompt_tokens": 7}))
+        attempt.log_call(_record(usage = "n/a", elapsed_s = None))
+        row = json.loads((attempt.dir / "calls.jsonl").read_text().splitlines()[0])
+        self.assertIn("completion_tokens", row["usage_unknown_reason"])
+        cost = self.store.cell_cost("case-a", "constrained_a", "trim")
+        self.assertEqual(cost["calls_with_unknown_usage"], 2)
+        self.assertEqual(cost["calls_with_unknown_elapsed"], 1)
+        self.assertEqual(cost["prompt_tokens"], 7)
+
+    def test_identity_collision_raises(self):
+        attempt = self.store.begin("case-a", "constrained_a", "trim", **self.hashes)
+        with self.assertRaises(ValueError):
+            attempt.log_call(_record(case = "other"))
+        attempt.log_call(_record(case = "case-a"))
+
+    def test_manifest_mismatch_raises_and_cases_extend(self):
+        pre = self.root / "pre"
+        pre.mkdir()
+        (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b1"}}))
+        config, _ = self._durable_store()
+        path = write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        durable = self.root / "drive" / config.experiment_id / "manifest.json"
+        self.assertTrue(durable.exists())
+        before = path.stat().st_mtime_ns
+        write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        self.assertEqual(path.stat().st_mtime_ns, before)
+        write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"d": "h2"})
+        self.assertEqual(json.loads(durable.read_text())["cases"], {"c": "h", "d": "h2"})
+        with self.assertRaisesRegex(ValueError, "commit"):
+            write_manifest(config, commit = "zzz", preflight_dir = pre, cases = {})
+        with self.assertRaisesRegex(ValueError, "cases.c"):
+            write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "changed"})
+
+    def test_config_hash_ignores_locations(self):
+        a, _ = self._durable_store("one")
+        b, _ = self._durable_store("two")
+        self.assertEqual(config_hash(a), config_hash(b))
+
     def test_originals_are_saved_outside_studio_home(self):
         from experiments.auto_compaction.policies import CappedText
 
