@@ -431,6 +431,28 @@ def full_reuse_key(case: Case) -> Optional[str]:
     return f"{case.case_id}/full"
 
 
+def plan_full_runs(cells: list[tuple[Case, str]]) -> list[dict]:
+    """Decide, in order, which (case, context) Full cells run and which reuse an earlier one.
+
+    A tool-free case runs at its first context and every later cell records
+    ``"reused_from": "<first context>"``; a tool case always runs, since its capped source
+    differs per context.
+    """
+    first: dict[str, str] = {}
+    plan: list[dict] = []
+    for case, context in cells:
+        key = full_reuse_key(case)
+        entry: dict[str, Any] = {"case_id": case.case_id, "context": context}
+        if key is not None and key in first:
+            entry.update(run = False, reused_from = first[key])
+        else:
+            entry["run"] = True
+            if key is not None:
+                first[key] = context
+        plan.append(entry)
+    return plan
+
+
 def _wire(messages: list[dict]) -> list[dict]:
     """Canonical -> wire: drop the harness's ``id`` and ``created_at``."""
     return [{k: v for k, v in m.items() if k not in ("id", "created_at")} for m in messages]

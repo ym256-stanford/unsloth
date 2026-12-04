@@ -23,6 +23,7 @@ from experiments.auto_compaction.runner import (
     derive_full_context,
     full_margin,
     full_reuse_key,
+    plan_full_runs,
     prepare_case,
     replay_tuning,
     studio_prompt_budget,
@@ -583,26 +584,25 @@ class FullContextTests(unittest.TestCase):
 
     def test_full_result_reused_only_for_tool_free_cases(self):
         cases, _ = smoke_cases(3407)
-        done: dict[str, str] = {}
-        cells: dict[str, dict] = {}
-        for context in runner.CONSTRAINED:
-            for case in cases:
-                cell = f"{case.case_id}/{context}/full"
-                key = full_reuse_key(case)
-                if key is not None and key in done:
-                    cells[cell] = {"reused_from": done[key]}
-                else:
-                    cells[cell] = {"ran": True}
-                    if key is not None:
-                        done[key] = cell
+        cells = [(case, context) for context in runner.CONSTRAINED for case in cases]
+        plan = {(p["case_id"], p["context"]): p for p in plan_full_runs(cells)}
+        self.assertEqual(len(plan), len(cells))
         self.assertIsNone(full_reuse_key(next(c for c in cases if c.case_id == "smoke-tool")))
-        self.assertEqual(cells["smoke-tool/constrained_b/full"], {"ran": True})
-        self.assertEqual(
-            cells["smoke-recall/constrained_b/full"], {"reused_from": "smoke-recall/constrained_a/full"}
-        )
+        for context in runner.CONSTRAINED:
+            self.assertEqual(
+                plan[("smoke-tool", context)], {"case_id": "smoke-tool", "context": context, "run": True}
+            )
         for case in cases:
-            self.assertEqual(cells[f"{case.case_id}/constrained_a/full"], {"ran": True})
-
+            if case.case_id == "smoke-tool":
+                continue
+            self.assertEqual(
+                plan[(case.case_id, "constrained_a")],
+                {"case_id": case.case_id, "context": "constrained_a", "run": True},
+            )
+            self.assertEqual(
+                plan[(case.case_id, "constrained_b")],
+                {"case_id": case.case_id, "context": "constrained_b", "run": False, "reused_from": "constrained_a"},
+            )
 
 if __name__ == "__main__":
     unittest.main()
