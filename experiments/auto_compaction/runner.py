@@ -62,6 +62,7 @@ from experiments.auto_compaction.studio_adapter import (
     native_completion_payload,
     running_llama_server_cmdlines,
     stored_rows,
+    thinking_problems,
     verify_loaded_status,
     wire_messages,
 )
@@ -559,6 +560,7 @@ def _call_record(purpose: str, round_index: Optional[int], request: dict, result
         "round": round_index,
         "request": request,
         "output": result.text,
+        "reasoning": result.reasoning,  # must stay empty: the thinking_off gate entry reads it
         "usage": result.usage if result.usage is not None else "unknown",
         "finish_reason": result.finish_reason,
         "context_truncation": result.context_truncation,
@@ -2367,6 +2369,25 @@ def _check_captures(scope: str, cells: list[dict]) -> dict:
     return _entry("7_captures", scope, generations > 0 and not mismatches, [c.get("dir") for c in cells], detail)
 
 
+def _check_thinking(scope: str, cells: list[dict]) -> dict:
+    """Thinking is off per request only (llama-server runs with --reasoning on): every captured
+    payload must say enable_thinking false and no generation may return reasoning."""
+    problems, generations = [], 0
+    for cell in cells:
+        for row in _calls(cell, *_GENERATIONS):
+            generations += 1
+            if "reasoning" not in row:
+                found = ["the call record has no reasoning field"]
+            else:
+                usage = row.get("usage") if isinstance(row.get("usage"), dict) else None
+                found = thinking_problems(row.get("captures") or [], StreamResult(reasoning = row["reasoning"] or "", usage = usage))
+            problems += [{**_where(cell, row), "problem": p} for p in found]
+    if not generations:
+        problems.append({"problem": "no generation calls to check"})
+    detail = {"generation_calls": generations, "problems": problems}
+    return _entry("thinking_off", scope, not problems, [c.get("dir") for c in cells], detail)
+
+
 def _check_forced(scope: str, cells: list[dict], cases: dict[str, Case], pairs: set) -> dict:
     """Check 8: forced compaction only in the tagged case, which exists and is never a natural reset."""
     outside = []
@@ -2508,6 +2529,7 @@ def evaluate_gate(evidence: dict, *, cases: dict[str, Case], answers: dict, conf
                 _check_recall_and_baselines(scope, cells, set(), None),
                 _check_tool_text(scope, {k: v for k, v in groups.items() if any(c["scope"] == "full" for c in v)}),
                 _check_captures(scope, cells),
+                _check_thinking(scope, cells),
             ]
             continue
         ctx = config.contexts[scope]
@@ -2527,6 +2549,7 @@ def evaluate_gate(evidence: dict, *, cases: dict[str, Case], answers: dict, conf
         if any(policy == "summary" for _, policy in pairs):
             entries.append(_check_summary_calls(scope, cells, ctx))
         entries.append(_check_captures(scope, cells))
+        entries.append(_check_thinking(scope, cells))
         entries.append(_check_forced(scope, cells, cases, pairs))
         entries.append(_check_checkpoint_path(scope, cells))
     failed = [f"{e['check']}/{e['scope']}" for e in entries if not e["passed"]]

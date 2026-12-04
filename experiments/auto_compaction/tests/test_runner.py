@@ -998,8 +998,10 @@ class FakeStudio:
             return StreamResult(error = {"message": "context length exceeded"}, done = True)
         with open(self.capture_log, "a", encoding = "utf-8") as handle:
             # The shape studio_server.CaptureLog writes for Studio's own generation path.
+            # What llama-server receives: Studio turns enable_thinking into chat_template_kwargs.
+            sent = {**payload, "chat_template_kwargs": {"enable_thinking": payload["enable_thinking"]}}
             row = {"sequence": len(self.payloads), "transport": "backend_stream",
-                   "url": "http://127.0.0.1:9/v1/chat/completions", "payload": payload}
+                   "url": "http://127.0.0.1:9/v1/chat/completions", "payload": sent}
             handle.write(json.dumps(row) + "\n")
         truncation = None
         if payload.get("compact_context") and sum(m["role"] == "user" for m in payload["messages"]) > 1:
@@ -1066,6 +1068,7 @@ class SmokeRunTests(unittest.TestCase):
         self.assertTrue(entries["4_same_capped_tool_text"]["passed"], entries["4_same_capped_tool_text"]["detail"])
         self.assertTrue(entries["5_oversized_baseline_errors"]["passed"])
         self.assertTrue(entries["7_captures"]["passed"], entries["7_captures"]["detail"])
+        self.assertTrue(entries["thinking_off"]["passed"], entries["thinking_off"]["detail"])
         self.assertIs(entries["8_forced_compaction"]["forced"], True)
         self.assertTrue(entries["8_forced_compaction"]["passed"], entries["8_forced_compaction"]["detail"])
         for entry in entries.values():
@@ -1204,12 +1207,15 @@ class SmokeCliTests(unittest.TestCase):
 # Synthetic evidence for evaluate_gate: one dict per call, as collected from an attempt.
 
 
+THINKING_OFF = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 def gcall(purpose, round_index = None, *, request = None, truncation = None, captures = None, error = None):
     payloads = captures if captures is not None else [{"messages": [{"role": "user", "content": "recent"}]}]
     return {
         "purpose": purpose, "round": round_index, "request": request or {"messages": []},
         "context_truncation": truncation, "error": error, "capture": {"start": 0, "end": len(payloads)},
-        "captures": [{"payload": p} for p in payloads],
+        "captures": [{"payload": {**THINKING_OFF, **p}} for p in payloads], "reasoning": "", "usage": {},
     }
 
 
@@ -1469,6 +1475,19 @@ class GateTests(unittest.TestCase):
         check = check3(leaked)
         self.assertFalse(check["passed"])
         self.assertEqual(check["detail"]["negative_control"]["evidence_in_payloads"], [needles[1]])
+
+    def test_thinking_check_fails_on_reasoning_or_a_payload_that_leaves_thinking_on(self):
+        check = lambda row: self.entry(self.gate([gcell("smoke-recall", "trim", [row])]), "thinking_off")
+        self.assertTrue(check(gcall("final"))["passed"], check(gcall("final")))
+        self.assertFalse(check({**gcall("final"), "reasoning": "Let me think"})["passed"])
+        self.assertFalse(check({**gcall("final"), "usage": {"completion_tokens_details": {"reasoning_tokens": 5}}})["passed"])
+        thinking_on = gcall("final")
+        thinking_on["captures"][0]["payload"]["chat_template_kwargs"] = {}
+        self.assertFalse(check(thinking_on)["passed"])
+        unrecorded = gcall("final")
+        del unrecorded["reasoning"]
+        self.assertFalse(check(unrecorded)["passed"])
+        self.assertFalse(self.entry(self.gate([gcell("smoke-recall", "trim", [])]), "thinking_off")["passed"])
 
     def test_check_7_fails_without_a_capture_range(self):
         row = gcall("final")
