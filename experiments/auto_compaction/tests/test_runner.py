@@ -335,5 +335,23 @@ class OfflineImportTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "")
 
 
+class RunCheckedTests(unittest.TestCase):
+    """The notebook's subprocess runner: output streams through, a non-zero exit stops the run."""
+
+    def test_streams_output_and_returns_on_success(self):
+        out = io.StringIO()
+        runner.run_checked([sys.executable, "-c", "print('one'); print('two')"], out = out)
+        self.assertEqual(out.getvalue().splitlines(), ["one", "two"])
+
+    def test_merges_stderr_and_raises_on_failure(self):
+        out = io.StringIO()
+        with self.assertRaises(runner.CommandFailed) as caught:
+            runner.run_checked(
+                [sys.executable, "-c", "import sys; print('FAILED here', file=sys.stderr); sys.exit(3)"], out = out
+            )
+        self.assertIn("FAILED here", out.getvalue())
+        self.assertIn("exit 3", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

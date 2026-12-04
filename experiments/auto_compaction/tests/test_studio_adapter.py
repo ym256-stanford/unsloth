@@ -1,10 +1,13 @@
 """Request builders, SSE parsing and saved-row metadata. Pure: no server, no network."""
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from experiments.auto_compaction.studio_adapter import (
     AdapterError,
+    StreamResult,
     GpuMemorySampler,
     assistant_row,
     baseline_completion_payload,
@@ -14,11 +17,15 @@ from experiments.auto_compaction.studio_adapter import (
     llama_server_flag_problems,
     load_payload,
     merge_context_truncation,
+    model_revision_problems,
+    negative_control_problems,
     native_completion_payload,
     parse_memory_used,
     parse_sse_lines,
+    preflight_record_problems,
     stored_row,
     summarize_measurements,
+    thinking_problems,
     tool_exchange_row,
     tool_history_problems,
     turn_measurement,
@@ -626,7 +633,9 @@ class SummarizeMeasurementsTests(unittest.TestCase):
             call("constrained_a", "turn_c", 103, prompt_rate = 500, decode_rate = 32),
         ]
         self.summary = summarize_measurements(
-            self.calls,
+            [{**c, "run_id": "r"} for c in self.calls],
+            run_id = "r",
+            expected_contexts = ["constrained_a", "constrained_b"],
             preflight = {"constrained_a": {"load_seconds": 194.8}, "constrained_b": {"load_seconds": 40.2}},
             gpu_peak_mib = [17100],
             startup = {"setup_seconds": 600.0, "launch_seconds": 12.5},
@@ -659,17 +668,144 @@ class SummarizeMeasurementsTests(unittest.TestCase):
 
     def test_over_the_ceiling_is_flagged(self):
         over = summarize_measurements(
-            [], preflight = {}, gpu_peak_mib = None, startup = {},
+            [], run_id = "r", expected_contexts = ["constrained_a"], preflight = {}, gpu_peak_mib = None, startup = {},
             session = {"started": 0.0, "now": 9000.0, "ceiling_hours": 2.0},
         )
         self.assertIs(over["session"]["within_ceiling"], False)
         self.assertEqual(over["contexts"], {})
+        self.assertTrue(over["problems"], "an empty record must not look complete")
 
     def test_calls_without_rates_are_left_out_of_medians(self):
         calls = [call("constrained_a", "first", 1), {**call("constrained_a", "x", 2), "predicted_per_second": None, "prompt_per_second": None}, call("constrained_a", "y", 3, decode_rate = 40, prompt_rate = 700)]
-        warm = summarize_measurements(calls, preflight = {}, gpu_peak_mib = None, startup = {}, session = {"started": 0, "now": 0, "ceiling_hours": 1})["contexts"]["constrained_a"]["warm"]
+        calls = [{**c, "run_id": "r"} for c in calls]
+        warm = summarize_measurements(calls, run_id = "r", expected_contexts = ["constrained_a"], preflight = {}, gpu_peak_mib = None, startup = {}, session = {"started": 0, "now": 0, "ceiling_hours": 1})["contexts"]["constrained_a"]["warm"]
         self.assertEqual(warm["calls"], 1)  # "x" has no rates; "first" is the cold call
         self.assertEqual(warm["median_predicted_per_second"], 40)
+
+
+REV = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
+SNAP = f"/root/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/{REV}"
+
+
+class PreflightRecordTests(unittest.TestCase):
+    def write(self, tmp, name, record):
+        (Path(tmp) / "preflight").mkdir(exist_ok = True)
+        (Path(tmp) / "preflight" / f"{name}.json").write_text(json.dumps(record), encoding = "utf-8")
+
+    def test_a_clean_record_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, "constrained_a", {"problems": []})
+            self.assertEqual(preflight_record_problems(Path(tmp), "constrained_a"), [])
+
+    def test_recorded_problems_are_returned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, "constrained_a", {"problems": ["installed release_tag is b12966-mix-e49c75f"]})
+            problems = preflight_record_problems(Path(tmp), "constrained_a")
+            self.assertEqual(len(problems), 1)
+            self.assertIn("b12966", problems[0])
+
+    def test_a_missing_or_broken_record_is_a_problem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("preflight", preflight_record_problems(Path(tmp), "constrained_b")[0])
+            (Path(tmp) / "preflight").mkdir()
+            (Path(tmp) / "preflight" / "constrained_b.json").write_text("{", encoding = "utf-8")
+            self.assertTrue(preflight_record_problems(Path(tmp), "constrained_b"))
+            self.write(tmp, "constrained_b", {"no_problems_key": True})
+            self.assertTrue(preflight_record_problems(Path(tmp), "constrained_b"))
+
+
+class ModelRevisionTests(unittest.TestCase):
+    def cmd(self, snapshot = SNAP, mmproj = True):
+        cmd = ["llama-server", "-m", f"{snapshot}/Qwen3.8-27B-UD-Q4_K_XL.gguf", "-c", "2048"]
+        if mmproj:
+            cmd += ["--mmproj", f"{snapshot}/mmproj-F16.gguf"]
+        return cmd
+
+    def test_the_pinned_snapshot_passes(self):
+        self.assertEqual(model_revision_problems(self.cmd(), revision = REV), [])
+
+    def test_another_snapshot_is_refused(self):
+        other = SNAP.replace(REV, "0" * 40)
+        problems = model_revision_problems(self.cmd(other), revision = REV)
+        self.assertTrue(any("0" * 40 in p for p in problems))
+        mixed = self.cmd()[:-1] + [f"{other}/mmproj-F16.gguf"]
+        self.assertTrue(any("--mmproj" in p for p in model_revision_problems(mixed, revision = REV)))
+
+    def test_unpinned_or_missing_model_is_refused(self):
+        self.assertTrue(model_revision_problems(self.cmd(), revision = None))
+        self.assertTrue(model_revision_problems(["llama-server", "-c", "2048"], revision = REV))
+        self.assertEqual(model_revision_problems(self.cmd(mmproj = False), revision = REV), [])
+
+
+class NegativeControlTests(unittest.TestCase):
+    def test_a_control_that_checkpointed_and_recalled_counts(self):
+        self.assertEqual(negative_control_problems({"checkpoint_started": True, "recalled_chunks": 2}), [])
+
+    def test_a_control_without_a_search_proves_nothing(self):
+        self.assertTrue(negative_control_problems({"checkpoint_started": True, "recalled_chunks": 0}))
+        self.assertTrue(negative_control_problems({"checkpoint_started": False, "recalled_chunks": 2}))
+        self.assertTrue(negative_control_problems(None))
+
+
+class ThinkingTests(unittest.TestCase):
+    def payload(self, enable = False):
+        return {"payload": {"messages": [], "chat_template_kwargs": {"enable_thinking": enable, "preserve_thinking": True}}}
+
+    def result(self, reasoning = "", reasoning_tokens = 0):
+        usage = {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}
+        return StreamResult(text = "ok", reasoning = reasoning, usage = usage)
+
+    def test_thinking_off_everywhere_passes(self):
+        self.assertEqual(thinking_problems([self.payload(), self.payload()], self.result()), [])
+
+    def test_a_payload_that_allows_thinking_is_refused(self):
+        self.assertTrue(thinking_problems([self.payload(), self.payload(enable = True)], self.result()))
+        self.assertTrue(thinking_problems([{"payload": {"messages": []}}], self.result()))
+
+    def test_reasoning_output_is_refused(self):
+        self.assertTrue(thinking_problems([self.payload()], self.result(reasoning = "hmm")))
+        self.assertTrue(thinking_problems([self.payload()], self.result(reasoning_tokens = 12)))
+
+
+class MeasurementRunTests(unittest.TestCase):
+    def summarize(self, calls, **kwargs):
+        return summarize_measurements(
+            calls,
+            run_id = kwargs.pop("run_id", "run-2"),
+            expected_contexts = kwargs.pop("expected_contexts", ["constrained_a", "constrained_b"]),
+            preflight = {},
+            gpu_peak_mib = [1],
+            startup = {},
+            session = {"started": 0, "now": 0, "ceiling_hours": 1},
+        )
+
+    def test_calls_from_another_run_are_ignored(self):
+        calls = [
+            {**call("constrained_a", "short_control", 1, decode_rate = 11), "run_id": "run-1"},
+            {**call("constrained_a", "short_control", 2, decode_rate = 22), "run_id": "run-2"},
+        ]
+        summary = self.summarize(calls)
+        self.assertEqual(summary["contexts"]["constrained_a"]["first_call"]["predicted_per_second"], 22)
+        self.assertEqual(summary["calls_used"], 1)
+
+    def test_a_complete_run_has_no_problems(self):
+        calls = [
+            {**call(ctx, label, wall, checkpoint = label == "turn_a"), "run_id": "run-2"}
+            for ctx, base in (("constrained_a", 0), ("constrained_b", 10))
+            for label, wall in (("short_control", base + 1), ("turn_a", base + 2), ("turn_b", base + 3))
+        ]
+        self.assertEqual(self.summarize(calls)["problems"], [])
+
+    def test_missing_contexts_checkpoints_and_timings_are_problems(self):
+        calls = [{**call("constrained_a", "short_control", 1, prompt_rate = None, decode_rate = None), "run_id": "run-2"}]
+        problems = "\n".join(self.summarize(calls)["problems"])
+        self.assertIn("constrained_b", problems)
+        self.assertIn("checkpoint", problems)
+        self.assertIn("timings", problems)
+
+    def test_an_empty_record_says_so(self):
+        problems = self.summarize([])["problems"]
+        self.assertTrue(any("no calls" in p for p in problems))
 
 
 if __name__ == "__main__":

@@ -31,6 +31,28 @@ class ConfigError(ValueError):
     """A config that would let the run silently measure something other than the plan."""
 
 
+class CommandFailed(RuntimeError):
+    """A notebook step's subprocess exited non-zero; the run must stop there."""
+
+
+def run_checked(argv: Sequence[str], *, out = None, cwd: Optional[str] = None) -> None:
+    """Run a step (preflight, the live tests) with stdout and stderr streamed line by line, and
+    raise CommandFailed on a non-zero exit. The notebook uses this instead of ``!cmd``, whose
+    exit code Colab would otherwise ignore, so a failed preflight stops "Run all"."""
+    import subprocess
+
+    stream = out if out is not None else sys.stdout
+    with subprocess.Popen(
+        list(argv), stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True, bufsize = 1, cwd = cwd
+    ) as proc:
+        for line in proc.stdout:
+            stream.write(line)
+            stream.flush()
+        code = proc.wait()
+    if code != 0:
+        raise CommandFailed(f"{' '.join(str(a) for a in argv)}: exit {code}")
+
+
 @dataclass(frozen = True)
 class ContextConfig:
     name: str

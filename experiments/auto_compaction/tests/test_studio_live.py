@@ -91,6 +91,9 @@ class Day1GateTests(unittest.TestCase):
         if not matches:
             raise AssertionError(f"loaded context {loaded} is not a constrained size; run preflight first")
         cls.ctx = matches[0]
+        failed = sa.preflight_record_problems(cls.config.experiment_dir, cls.ctx.name)
+        if failed:
+            raise AssertionError("preflight did not pass; refusing to run the gate: " + "; ".join(failed))
         cls.clock = int(time.time() * 1000)
 
     # helpers
@@ -147,6 +150,7 @@ class Day1GateTests(unittest.TestCase):
         """One line per completion in <ctx>-calls.jsonl, read by the notebook's measurement record."""
         truncation = result.context_truncation or {}
         line = {
+            "run_id": os.environ.get("AUTO_COMPACTION_RUN_ID"),
             "context": self.ctx.name,
             "label": label,
             "wall_time": time.time(),
@@ -178,6 +182,7 @@ class Day1GateTests(unittest.TestCase):
         result = self.client.stream_completion(payload)
         self.log_call(label, result)
         captured = captured_since(self.capture_log, before)
+        self.assertEqual(sa.thinking_problems(captured, result), [], f"{label}: thinking was not off")
         if result.error and allow_error:
             return rows, result, captured, None, False
         self.assertIsNone(result.error, f"completion failed: {result.error}")
@@ -285,6 +290,7 @@ class Day1GateTests(unittest.TestCase):
             thread_id, rows, "What was the vault code for the archive room that you found earlier?", label = "negative_control"
         )
         self.record("negative_control", {"truncation": result.context_truncation, "answer": result.text, "captured": captured})
+        self.assertEqual(sa.negative_control_problems(result.context_truncation), [], "the control tested nothing")
         self.assertNotIn(SECRET, result.text)
         for record in captured:
             self.assertNotIn(SECRET, payload_text(record), "another thread's archive leaked into this one")
@@ -381,12 +387,17 @@ class Day1GateTests(unittest.TestCase):
             )
 
     def test_7_other_thread_cannot_recall_the_tool_result(self):
+        overflow = self.out / f"{self.ctx.name}-tool_overflow.json"
+        recalled = overflow.is_file() and json.loads(overflow.read_text(encoding = "utf-8")).get("tool_result_recalled") is True
+        if not recalled:
+            self.skipTest("test_5 did not recall the tool result here, so a 'cannot recall' control would prove nothing")
         thread_id = self.new_thread("day1 tool negative control")
         rows = self.scripted_rows(thread_id, self.pairs_to_overflow())
         rows, result, captured, _, _ = self.native_turn(
             thread_id, rows, TOOL_QUESTION, studio_tool_history = True, label = "tool_negative_control"
         )
         self.record("tool_negative_control", {"truncation": result.context_truncation, "answer": result.text, "captured": captured})
+        self.assertEqual(sa.negative_control_problems(result.context_truncation), [], "the control tested nothing")
         self.assertNotIn(TOOL_SECRET, result.text)
         for record in captured:
             self.assertNotIn(TOOL_SECRET, payload_text(record), "another thread's tool result leaked into this one")

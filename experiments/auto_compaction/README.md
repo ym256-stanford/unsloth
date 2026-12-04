@@ -43,11 +43,16 @@ Model work happens only in Colab: open `notebooks/colab.ipynb` and run it top to
 
 - Budgets match Studio's own formula: 2,048 → 1,536 prompt tokens, 4,096 → 3,584 (512 output).
 - Explicit context sizes only. Auto, 0 or anything Studio would resize is rejected.
-- One slot, speculative decoding off, thinking off, context shift off, all checked against
-  what actually loaded (status and the llama-server command line), not just what was asked for.
+- One slot, speculative decoding off, context shift off and the pinned model snapshot, all
+  checked against what actually loaded (status and the llama-server command line, whose `-m`
+  path must be the `model.revision` snapshot), not just what was asked for. Thinking is off per
+  request, so every captured payload must say `enable_thinking: false` and no reasoning may
+  come back.
 - One llama.cpp release and one GPU type (`environment` in the config). Greedy output only
   repeats on the same build and GPU. The notebook refuses another GPU and installs the pinned
   release; preflight checks both against what is on disk and records them in the manifest.
+- A failed preflight stops the notebook, and the live tests refuse to run on one. Negative
+  controls count only if the control thread really checkpointed and searched its archive.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
 - Studio's home, database, archive and credentials live under the experiment directory. Never
   under `~/.unsloth/studio`.

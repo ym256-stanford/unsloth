@@ -244,6 +244,79 @@ def gpu_pin_problems(gpus: list[dict], *, name: str, compute_capability: str) ->
     return problems
 
 
+def model_revision_problems(cmd: list[str], *, revision: Optional[str]) -> list[str]:
+    """Studio loads by repo name (no revision field), so the pin is checked where it lands:
+    the -m (and --mmproj) path must sit in the Hugging Face cache snapshot of that commit."""
+    if not revision:
+        return ["model.revision is not pinned in the config"]
+
+    def value(names: tuple[str, ...]) -> Optional[str]:
+        for index, arg in enumerate(cmd):
+            if arg in names and index + 1 < len(cmd):
+                return cmd[index + 1]
+            for name in names:
+                if name.startswith("--") and arg.startswith(name + "="):
+                    return arg.split("=", 1)[1]
+        return None
+
+    needle = f"/snapshots/{revision}/"
+    problems = []
+    model = value(("-m", "--model"))
+    if model is None:
+        problems.append("llama-server has no -m model path")
+    elif needle not in model:
+        problems.append(f"llama-server -m is {model}, not the pinned snapshot {revision}")
+    mmproj = value(("--mmproj", "-mm"))
+    if mmproj is not None and needle not in mmproj:
+        problems.append(f"llama-server --mmproj is {mmproj}, not the pinned snapshot {revision}")
+    return problems
+
+
+def preflight_record_problems(experiment_dir: Path, context_name: str) -> list[str]:
+    """What preflight found for one size, read back by the live tests so they refuse to run on
+    a runtime preflight failed (a missing or unreadable record counts as a failure)."""
+    path = Path(experiment_dir) / "preflight" / f"{context_name}.json"
+    if not path.is_file():
+        return [f"preflight/{context_name}.json is missing: run preflight for {context_name} first"]
+    try:
+        record = json.loads(path.read_text(encoding = "utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"preflight/{context_name}.json is unreadable: {exc}"]
+    problems = record.get("problems") if isinstance(record, dict) else None
+    if not isinstance(problems, list):
+        return [f"preflight/{context_name}.json has no problems list"]
+    return [f"preflight {context_name}: {problem}" for problem in problems]
+
+
+def negative_control_problems(truncation: Optional[dict]) -> list[str]:
+    """A different-thread control only proves isolation if that thread really searched its
+    archive: it must have checkpointed and recalled something (just not the secret)."""
+    fit = truncation or {}
+    problems = []
+    if fit.get("checkpoint_started") is not True:
+        problems.append("the control thread did not checkpoint, so its archive was never searched")
+    if int(fit.get("recalled_chunks") or 0) <= 0:
+        problems.append("the control recalled nothing, so 'not found' proves nothing")
+    return problems
+
+
+def thinking_problems(captured: list[dict], result: "StreamResult") -> list[str]:
+    """Thinking is off only per request (llama-server runs with --reasoning on), so every
+    captured generation payload must say enable_thinking false and nothing may come back as
+    reasoning."""
+    problems = []
+    for index, record in enumerate(captured):
+        kwargs = (record.get("payload") or {}).get("chat_template_kwargs") or {}
+        if kwargs.get("enable_thinking") is not False:
+            problems.append(f"payload {record.get('sequence', index)} does not set enable_thinking false")
+    if result.reasoning:
+        problems.append(f"the reply carried {len(result.reasoning)} characters of reasoning")
+    details = (result.usage or {}).get("completion_tokens_details") or {}
+    if (details.get("reasoning_tokens") or 0) > 0:
+        problems.append(f"usage reports {details['reasoning_tokens']} reasoning tokens")
+    return problems
+
+
 def read_prebuilt_info(llama_server_path: str) -> Optional[dict]:
     """UNSLOTH_PREBUILT_INFO.json in the llama-server binary's directory or a parent of it."""
     here = Path(llama_server_path).resolve().parent
@@ -483,15 +556,22 @@ def _median(values: list) -> Optional[float]:
 def summarize_measurements(
     calls: list[dict],
     *,
+    run_id: str,
+    expected_contexts: list[str],
     preflight: dict,
     gpu_peak_mib: Optional[list[int]],
     startup: dict,
     session: dict,
 ) -> dict:
-    """The Day 1 cost record: per context, the first call after load against the warm calls
-    after it; the first checkpoint in the process (it also loads the archive's embedder)
-    against later ones; load, startup, peak memory and session hours against the ceiling."""
-    ordered = sorted(calls, key = lambda c: c.get("wall_time") or 0)
+    """The Day 1 cost record for one notebook run (lines from other runs are ignored): per
+    context, the first call after load against the warm calls after it; the first checkpoint in
+    the process apart from later ones (it may carry one-time archive setup, though Studio also
+    prewarms its embedder in the background after earlier threaded requests); load, startup,
+    peak memory and session hours against the ceiling. ``problems`` names anything missing,
+    so an incomplete record never reads as a complete one."""
+    ordered = sorted(
+        (c for c in calls if c.get("run_id") == run_id), key = lambda c: c.get("wall_time") or 0
+    )
     contexts: dict = {}
     for name in dict.fromkeys(c["context"] for c in ordered):
         mine = [c for c in ordered if c["context"] == name]
@@ -515,7 +595,20 @@ def summarize_measurements(
         if c.get("checkpoint_started") is True
     ]
     hours = round((session["now"] - session["started"]) / 3600.0, 2)
+    problems = []
+    if not ordered:
+        problems.append(f"no calls recorded for run {run_id}")
+    for name in expected_contexts:
+        if name not in contexts:
+            problems.append(f"{name}: no calls in this run")
+        elif contexts[name]["first_call"].get("predicted_per_second") is None and not contexts[name]["warm"]["calls"]:
+            problems.append(f"{name}: no llama.cpp timings in any call")
+    if not checkpoints:
+        problems.append("no checkpoint call in this run, so no checkpoint overhead")
     return {
+        "run_id": run_id,
+        "calls_used": len(ordered),
+        "problems": problems,
         "contexts": contexts,
         "checkpoint_overhead": {
             "first_in_process": checkpoints[0] if checkpoints else None,
@@ -909,6 +1002,7 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
             problems.append(f"expected one llama-server process, found {len(cmdlines)}")
         else:
             problems += llama_server_flag_problems(cmdlines[0], context_length = ctx.context_length)
+            problems += model_revision_problems(cmdlines[0], revision = config.model.revision)
         prebuilt = read_prebuilt_info(cmdlines[0][0]) if len(cmdlines) == 1 else None
         pins = llama_cpp_pins(status, prebuilt, release = env.llama_cpp_release)
         problems += pins["problems"] + gpu_problems
