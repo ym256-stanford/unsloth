@@ -21,6 +21,7 @@ which posts to llama-server itself. Both write one JSONL with a shared `sequence
 | `datasets.py` | Cases with gold answers kept apart, case hashes, the smoke fixtures | Day 2 |
 | `configs/run.yaml`, `configs/summary_prompt.txt` | Budgets, model, runtime pins, tuning candidates; the Summary prompt | Day 1; prompt Day 2 |
 | `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells (optional now) and Day 2 smoke cells |
+| `notebooks/inspect_drive.ipynb` | Reads a finished run's gate and call logs from Drive on a CPU runtime, after the GPU session is gone; writes nothing | Day 2 |
 | `tests/` | Pure CPU tests plus `test_studio_live.py` (Day 1 gate and Day 2 `smoke/gate.json` check, Colab only) | Day 1 and Day 2 |
 | `scoring.py`, `report.py`, further `configs/*_prompt.txt` | Scoring and report | Days 3–6 |
 

@@ -1777,6 +1777,39 @@ class NotebookTests(unittest.TestCase):
         self.assertIn("int(NOTEBOOK_STARTED)", self.code("int_raw = dict(raw, experiment_id="))
 
 
+class InspectNotebookTests(unittest.TestCase):
+    """notebooks/inspect_drive.ipynb: reads a finished run's records from Drive on a CPU runtime,
+    after the GPU session (and its /content) is gone."""
+
+    def setUp(self):
+        folder = Path(__file__).resolve().parents[1] / "notebooks"
+        self.nb = json.loads((folder / "inspect_drive.ipynb").read_text(encoding = "utf-8"))
+        self.main = json.loads((folder / "colab.ipynb").read_text(encoding = "utf-8"))
+        self.code = ["".join(c["source"]) for c in self.nb["cells"] if c["cell_type"] == "code"]
+
+    def test_every_code_cell_parses(self):
+        import ast
+
+        for src in self.code:
+            lines = [re.sub(r"^(\s*\w+\s*=\s*)!.*$", r"\1[]", l) for l in src.splitlines()]
+            ast.parse("\n".join(l for l in lines if not l.lstrip().startswith(("!", "%"))))
+
+    def test_it_needs_no_gpu(self):
+        self.assertNotIn("accelerator", self.nb["metadata"])
+
+    def test_it_reads_the_gate_from_drive_and_checks_out_the_main_notebooks_ref(self):
+        joined = "\n".join(self.code)
+        self.assertIn("config.durable_root / config.experiment_id", joined)
+        self.assertIn('"gate.json"', joined)
+        ref = lambda nb: re.search(r'^REF = "([^"]+)"', "".join(nb["cells"][1]["source"]), re.M).group(1)
+        self.assertEqual(ref(self.nb), ref(self.main))
+
+    def test_it_writes_nothing(self):
+        for src in self.code:
+            for verb in ("write_text", "write_bytes", '"w"', "'w'", "unlink", "rmtree", "mkdir", "rm -", "flush_and_unmount"):
+                self.assertNotIn(verb, src)
+
+
 def _clean_environment(config) -> None:
     """The environment record a clean preflight leaves (studio_adapter._write_environment)."""
     config.experiment_dir.mkdir(parents = True, exist_ok = True)
