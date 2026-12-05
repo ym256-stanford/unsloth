@@ -1810,6 +1810,11 @@ class InspectNotebookTests(unittest.TestCase):
         self.assertIn("search_conversation", joined)
         self.assertIn("git -C unsloth-inspect pull", joined)  # a rerun picks up new cells' code
 
+    def test_it_prints_what_search_conversation_returned(self):
+        joined = "\n".join(self.code)
+        self.assertIn("search_conversation returned", joined)
+        self.assertIn("archived_messages", joined)
+
     def test_it_writes_nothing(self):
         for src in self.code:
             for verb in ("write_text", "write_bytes", '"w"', "'w'", "unlink", "rmtree", "mkdir", "rm -", "flush_and_unmount"):
