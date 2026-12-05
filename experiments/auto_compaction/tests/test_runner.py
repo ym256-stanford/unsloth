@@ -1804,6 +1804,12 @@ class InspectNotebookTests(unittest.TestCase):
         ref = lambda nb: re.search(r'^REF = "([^"]+)"', "".join(nb["cells"][1]["source"]), re.M).group(1)
         self.assertEqual(ref(self.nb), ref(self.main))
 
+    def test_it_shows_whether_native_was_offered_and_used_search_conversation(self):
+        joined = "\n".join(self.code)
+        self.assertIn('"captures.jsonl"', joined)
+        self.assertIn("search_conversation", joined)
+        self.assertIn("git -C unsloth-inspect pull", joined)  # a rerun picks up new cells' code
+
     def test_it_writes_nothing(self):
         for src in self.code:
             for verb in ("write_text", "write_bytes", '"w"', "'w'", "unlink", "rmtree", "mkdir", "rm -", "flush_and_unmount"):
