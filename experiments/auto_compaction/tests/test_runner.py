@@ -1840,6 +1840,13 @@ class NotebookTests(unittest.TestCase):
         # Drive keeps completed cells across sessions, so a fixed id would refuse on a rerun.
         self.assertIn("int(NOTEBOOK_STARTED)", self.code("int_raw = dict(raw, experiment_id="))
 
+    def test_the_smoke_sections_resume_completed_cells(self):
+        # A rerun in a new session must reuse the cells Drive already holds; without --resume the
+        # smoke command refuses to score a completed cell twice.
+        for scope in ("constrained_a", "constrained_b", "full"):
+            with self.subTest(scope):
+                self.assertIn('"--resume"', self.code(f'"smoke", "--config", RUN_CONFIG, "--context", "{scope}"'))
+
 
 class InspectNotebookTests(unittest.TestCase):
     """notebooks/inspect_drive.ipynb: reads a finished run's records from Drive on a CPU runtime,
