@@ -1378,6 +1378,13 @@ TERMINAL_STATUSES = ("completed", "failed", "cannot_fit", "invalid_protocol")
 _GENERATIONS = ("bookkeeping", "final", "summary")
 _RECALL_TAG = "<recalled_conversation>"
 _RECALL_BLOCK = re.compile(r"<recalled_conversation>.*?</recalled_conversation>", re.S)
+# Studio's search_conversation (core/inference/tools.py) refuses before searching when its
+# retrieval room holds less than one archive chunk (core/rag/config.py CHUNK_TOKENS). The room is
+# retrieval_budget(..., reply_returns=True) in core/inference/context_window.py: the prompt budget
+# left after the prompt, capped at half the prompt budget.
+STUDIO_SEARCH_TOOL = "search_conversation"
+STUDIO_NO_ROOM_TEXT = "There is no room left in this context to search earlier conversation."
+STUDIO_CHUNK_TOKENS = 500
 SUMMARY_PROMPT_PATH = Path(__file__).resolve().parent / "configs" / "summary_prompt.txt"
 
 
@@ -1908,7 +1915,7 @@ class SmokeRun:
         path = self._write("gate.json", gate)
         mine = [e for e in gate["entries"] if e["scope"] == scope]
         for entry in mine:
-            print(f"{'PASS' if entry['passed'] else 'FAIL'} {entry['check']} [{scope}]", flush = True)
+            print(gate_line(entry), flush = True)
         print(f"gate: {path} ({'all pass' if gate['passed'] else 'not yet all pass: ' + ', '.join(gate['failed'])})")
         if self.failures:
             return 1
@@ -1919,6 +1926,14 @@ class SmokeRun:
 
 
 # --- smoke evidence and gate ----------------------------------------------------------------
+
+
+def gate_line(entry: dict) -> str:
+    """One printed line per gate entry, naming any Studio finding the check recorded instead of failing."""
+    line = f"{'PASS' if entry['passed'] else 'FAIL'} {entry['check']} [{entry['scope']}]"
+    for finding in (entry.get("detail") or {}).get("findings") or []:
+        line += f"\n    finding {finding.get('kind')}: {finding.get('summary')}"
+    return line
 
 
 def _read_json(path: Path) -> Optional[Any]:
@@ -2160,18 +2175,77 @@ def _check_checkpoints(scope: str, cells: list[dict], case: Case) -> dict:
                   {"natural_resets": resets, "rounds": rounds, "problems": problems})
 
 
-def _check_recall_and_baselines(scope: str, cells: list[dict], pairs: set, oversized: Optional[dict]) -> dict:
+def _search_results(payload: Any) -> list[str]:
+    """What search_conversation returned in this turn: the tool messages after the last user
+    message that answer a search_conversation call."""
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    messages = [m for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default = -1)
+    ids, results = set(), []
+    for message in messages[last_user + 1:]:
+        for call in message.get("tool_calls") or []:
+            if (call.get("function") or {}).get("name") == STUDIO_SEARCH_TOOL:
+                ids.add(call.get("id"))
+        if message.get("role") == "tool" and (message.get("tool_call_id") in ids or message.get("name") == STUDIO_SEARCH_TOOL):
+            results.append(_message_text(message))
+    return results
+
+
+def _no_room_finding(cell: Optional[dict], ctx: Optional[ContextConfig]) -> tuple[Optional[dict], Optional[str]]:
+    """A Native miss that is Studio's own room rule, not a harness fault: on the final turn every
+    search_conversation call got Studio's no-room refusal, and the room was really under one
+    archive chunk. The room is computed from the final fit's prompt size, an upper bound (Studio
+    counts the model's tool call too), so a refusal with room for a chunk stays a failure.
+    Returns the finding, or why there is none."""
+    rows = _calls(cell, "final")
+    if ctx is None or not rows:
+        return None, None
+    row = rows[-1]
+    captures = row.get("captures") or []
+    results = _search_results(captures[-1].get("payload")) if captures else []
+    if not results:
+        return None, None
+    if not all(STUDIO_NO_ROOM_TEXT in text for text in results):
+        return None, "search_conversation returned results on the final turn"
+    after = (row.get("context_truncation") or {}).get("prompt_tokens_after")
+    if not isinstance(after, int) or isinstance(after, bool):
+        return None, "search_conversation refused for room, but the final turn recorded no prompt_tokens_after to check it"
+    room = max(0, min(ctx.prompt_budget - after, ctx.prompt_budget // 2))
+    if room >= STUDIO_CHUNK_TOKENS:
+        return None, (f"search_conversation refused for room, but about {room} tokens were left, "
+                      f"enough for a {STUDIO_CHUNK_TOKENS}-token chunk")
+    return {
+        "kind": "native_search_no_room",
+        "summary": (f"Native cannot search its archive after a checkpoint here: about {room} tokens of "
+                    f"retrieval room, under one {STUDIO_CHUNK_TOKENS}-token chunk, so Studio's "
+                    f"{STUDIO_SEARCH_TOOL} refused before searching. A Studio limit, not a harness fault."),
+        "room_upper_bound": room, "chunk_tokens": STUDIO_CHUNK_TOKENS,
+        "prompt_budget": ctx.prompt_budget, "prompt_tokens_after": after,
+        "tool_results": results, "prediction": _result(cell).get("prediction"),
+        "evidence": cell.get("dir"),
+    }, None
+
+
+def _check_recall_and_baselines(scope: str, cells: list[dict], pairs: set, oversized: Optional[dict],
+                                ctx: Optional[ContextConfig] = None) -> dict:
     """Check 2: Native recalls the planted fact; no baseline call carries a thread or ever has a
-    recalled block in what llama-server received."""
-    problems, violations = [], []
+    recalled block in what llama-server received. The one miss that passes is Studio's own room
+    rule (``_no_room_finding``), recorded under ``findings``."""
+    problems, violations, findings = [], [], []
     detail: dict[str, Any] = {}
     recall = None
     if ("smoke-recall", "native") in pairs:
         recall = _find(cells, "smoke-recall", "native")
         result = _result(recall)
         detail["recall"] = {k: result.get(k) for k in ("status", "score", "prediction")}
-        if result.get("status") != "completed" or result.get("score") is not True:
+        if result.get("status") != "completed":
             problems.append("Native did not recall the planted fact")
+        elif result.get("score") is not True:
+            finding, why = _no_room_finding(recall, ctx)
+            if finding:
+                findings.append(finding)
+            else:
+                problems += ["Native did not recall the planted fact", *([why] if why else [])]
     baselines = [c for c in cells if c["policy"] != "native"]
     rows = [(c, row) for c in baselines for row in c.get("calls") or []]
     if oversized:
@@ -2184,7 +2258,7 @@ def _check_recall_and_baselines(scope: str, cells: list[dict], pairs: set, overs
         for capture in row.get("captures") or []:
             if _RECALL_TAG in _payload_text(capture.get("payload")):
                 violations.append({**_where(cell, row), "problem": f"captured payload holds {_RECALL_TAG}"})
-    detail.update(baseline_calls_checked = len(rows), violations = violations, problems = problems)
+    detail.update(baseline_calls_checked = len(rows), violations = violations, problems = problems, findings = findings)
     evidence = [c.get("dir") for c in [recall, *baselines] if c] + [(oversized or {}).get("path")]
     return _entry("2_recall_and_clean_baselines", scope, not problems and not violations, evidence, detail)
 
@@ -2546,7 +2620,7 @@ def evaluate_gate(evidence: dict, *, cases: dict[str, Case], answers: dict, conf
         oversized = (evidence.get("oversized") or {}).get(scope)
         if ("smoke-three-checkpoints", "native") in pairs:
             entries.append(_check_checkpoints(scope, cells, cases["smoke-three-checkpoints"]))
-        entries.append(_check_recall_and_baselines(scope, cells, pairs, oversized))
+        entries.append(_check_recall_and_baselines(scope, cells, pairs, oversized, ctx))
         if ("smoke-short", "native") in pairs:
             entries.append(_check_short_control(scope, cells, pairs))
         if ("smoke-tool", "native") in pairs:
@@ -2570,6 +2644,10 @@ def evaluate_gate(evidence: dict, *, cases: dict[str, Case], answers: dict, conf
         "tuning": dataclasses.asdict(replay_tuning(config.tuning)),
         "generated_at": time.time(),
         "entries": entries,
+        # Studio behaviour a check recorded instead of failing (for the report), with evidence.
+        "findings": [
+            {"check": e["check"], "scope": e["scope"], **f} for e in entries for f in e["detail"].get("findings") or []
+        ],
         "fixtures": _fixtures(all_cells, evidence.get("full")),
     }
 

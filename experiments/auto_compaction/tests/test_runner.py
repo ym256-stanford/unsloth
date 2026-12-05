@@ -1568,6 +1568,70 @@ class GateTests(unittest.TestCase):
         self.assertFalse(check["passed"])
         self.assertEqual(len(check["detail"]["violations"]), 2)
 
+    NO_ROOM = "There is no room left in this context to search earlier conversation."
+
+    def unrecalled(self, *, prompt_after = 1315, results = (NO_ROOM,)):
+        """A Native recall cell whose final turn searched the archive: one search_conversation call
+        per result, each answered by that result, after the planted question."""
+        exchange = [{"role": "user", "content": "What is the vault code?"}]
+        for n, text in enumerate(results):
+            exchange += [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"c{n}", "type": "function", "function": {"name": "search_conversation", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": f"c{n}", "content": text},
+            ]
+        truncation = {"checkpoint": {"id": "cp"}, "checkpoint_started": False, "fits": True, "dropped_messages": 54}
+        if prompt_after is not None:
+            truncation["prompt_tokens_after"] = prompt_after
+        final = gcall("final", truncation = truncation, captures = [{"messages": exchange[:1]}, {"messages": exchange}])
+        return gcell("smoke-recall", "native", [final], score = False, prediction = "That is not available.")
+
+    def test_native_search_refused_for_room_passes_check_2_as_a_finding(self):
+        # 2,048: 1,536-token prompt budget, 1,315 used; Studio's retrieval room is
+        # min(1536 - 1315, 1536 // 2) = 221, under one 500-token archive chunk, so its
+        # search_conversation refuses before searching. That is Studio's limit, recorded, not failed.
+        gate = self.gate([self.unrecalled()])
+        check = self.entry(gate, "2_recall_and_clean_baselines")
+        self.assertTrue(check["passed"], check)
+        finding = check["detail"]["findings"][0]
+        self.assertEqual(finding["kind"], "native_search_no_room")
+        self.assertEqual((finding["room_upper_bound"], finding["chunk_tokens"]), (221, 500))
+        self.assertEqual((finding["prompt_budget"], finding["prompt_tokens_after"]), (1536, 1315))
+        self.assertEqual(finding["tool_results"], [self.NO_ROOM])
+        self.assertEqual(finding["prediction"], "That is not available.")
+        self.assertEqual([(f["check"], f["scope"], f["kind"]) for f in gate["findings"]],
+                         [("2_recall_and_clean_baselines", "constrained_a", "native_search_no_room")])
+
+    def test_native_search_refused_with_room_for_a_chunk_still_fails_check_2(self):
+        # 900 used leaves min(636, 768) = 636 tokens: room for a chunk, so the refusal is not
+        # Studio's room rule and the miss is a failure (at 4,096 Native has to recall).
+        check = self.entry(self.gate([self.unrecalled(prompt_after = 900)]), "2_recall_and_clean_baselines")
+        self.assertFalse(check["passed"])
+        self.assertEqual(check["detail"]["findings"], [])
+        self.assertIn("636", " ".join(check["detail"]["problems"]))
+
+    def test_gate_line_names_a_recorded_finding(self):
+        entry = self.entry(self.gate([self.unrecalled()]), "2_recall_and_clean_baselines")
+        line = runner.gate_line(entry)
+        self.assertTrue(line.startswith("PASS 2_recall_and_clean_baselines [constrained_a]"), line)
+        self.assertIn("finding native_search_no_room", line)
+        self.assertIn("about 221 tokens", line)
+        clean = self.entry(self.gate([gcell("smoke-recall", "native")]), "2_recall_and_clean_baselines")
+        self.assertEqual(runner.gate_line(clean), "PASS 2_recall_and_clean_baselines [constrained_a]")
+
+    def test_native_miss_without_studio_room_refusal_still_fails_check_2(self):
+        cases = {
+            "no search": self.unrecalled(results = ()),
+            "a later search returned results": self.unrecalled(results = (self.NO_ROOM, "turn 1: the vault code is ...")),
+            "no prompt size recorded": self.unrecalled(prompt_after = None),
+        }
+        for name, cell in cases.items():
+            with self.subTest(name):
+                check = self.entry(self.gate([cell]), "2_recall_and_clean_baselines")
+                self.assertFalse(check["passed"], check)
+                self.assertEqual(check["detail"]["findings"], [])
+                self.assertIn("Native did not recall the planted fact", check["detail"]["problems"])
+
 
 class LiveCounterTests(unittest.TestCase):
     def test_count_text_subtracts_empty_user_message_and_logs_counts(self):

@@ -68,6 +68,12 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
   and the run manifest keeps the release and GPU model from it (a clean preflight is required).
 - A failed preflight stops the notebook, and the live tests refuse to run on one. Negative
   controls count only if the control thread really checkpointed and searched its archive.
+- A gate check passes a miss only when the saved records prove it is Studio's own behaviour, and
+  then it records it under `findings` in `gate.json` for the report. One case so far (user
+  decision, 2026-12-04): at 2,048, after a checkpoint, the retrieval room is under one 500-token
+  archive chunk, so Studio's `search_conversation` refuses before searching and Native cannot
+  recall. Check 2 accepts that only if every search on the final turn got Studio's refusal and the
+  final turn's `prompt_tokens_after` puts the room under a chunk; at 4,096 Native must recall.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
 - Tool results are capped once, before any policy, using Studio's own tokenizer: to cap a result
   the harness counts it, so `POST /api/inference/chat/count_tokens` does see the uncapped original.
