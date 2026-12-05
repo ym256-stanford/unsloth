@@ -269,15 +269,29 @@ def _render_message(message: dict) -> list[str]:
     return lines
 
 
-def summary_request(prompt_template: str, previous: str, chunk: list[dict]) -> list[dict]:
-    """System message with the fixed prompt, then one user message with summary and turns."""
+# The prompt states the summary's limit, in tokens and in words. Day 2 smoke summaries ran 1.4-1.8
+# tokens per word (identifiers cost more), so the word limit is half the token allocation.
+SUMMARY_ALLOCATION_FIELD = "{allocation}"
+SUMMARY_WORDS_FIELD = "{words}"
+SUMMARY_WORDS_PER_TOKEN = 0.5
+
+
+def summary_request(prompt_template: str, previous: str, chunk: list[dict], allocation: int) -> list[dict]:
+    """System message with the fixed prompt, its ``{allocation}`` (tokens) and ``{words}`` filled in,
+    then one user message with summary and turns. A prompt that does not state the allocation is
+    refused: the model cannot keep to a limit it is never told."""
+    if SUMMARY_ALLOCATION_FIELD not in prompt_template:
+        raise ValueError(f"the summary prompt must state its limit with {SUMMARY_ALLOCATION_FIELD}")
+    system = prompt_template.replace(SUMMARY_ALLOCATION_FIELD, str(allocation)).replace(
+        SUMMARY_WORDS_FIELD, str(int(allocation * SUMMARY_WORDS_PER_TOKEN))
+    )
     turns = "\n".join(line for message in chunk for line in _render_message(message))
     body = (
         f"<previous_summary>\n{previous}\n</previous_summary>\n"
         f"<new_turns>\n{turns}\n</new_turns>"
     )
     return [
-        {"role": "system", "content": prompt_template},
+        {"role": "system", "content": system},
         {"role": "user", "content": body},
     ]
 
@@ -324,7 +338,7 @@ def summary_fit(
             chunk: list[Group] = []
             for group in groups[state.consumed_groups : target]:
                 request = summary_request(
-                    prompt_template, state.text, _flatten(chunk + [group])
+                    prompt_template, state.text, _flatten(chunk + [group]), allocation
                 )
                 tokens = count(request)
                 if tokens <= budget:
@@ -341,7 +355,7 @@ def summary_fit(
                         },
                     )
                 break
-            request = summary_request(prompt_template, state.text, _flatten(chunk))
+            request = summary_request(prompt_template, state.text, _flatten(chunk), allocation)
             text, record = summarize(request, allocation)
             state.text = text
             state.calls.append(record)

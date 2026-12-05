@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 from pathlib import Path, PurePosixPath
 
 from experiments.auto_compaction import runner
@@ -444,7 +445,7 @@ class ReplayTestBase(unittest.TestCase):
         source, _ = prepare_case(case, ctx, words)
         return OfflineReplay(
             case, ctx, policy, count_messages, generate, self.records.append, self.config.tuning,
-            source = source, count_text = words, runtime = self.config.runtime, summary_prompt = "Summarize.",
+            source = source, count_text = words, runtime = self.config.runtime, summary_prompt = "Summarize in {allocation} tokens.",
         )
 
 
@@ -715,6 +716,19 @@ class ArtifactStoreTests(unittest.TestCase):
             handle.write("{}\n")
         self.assertFalse(self._done())
         self.assertEqual(self.store.begin("case-a", "constrained_a", "trim", **self.hashes).number, 2)
+
+    def test_summary_attempt_made_with_another_prompt_is_not_complete(self):
+        attempt = self.store.begin("case-a", "constrained_a", "summary", **self.hashes, policy_hash = "prompt-1")
+        attempt.log_call(_record())
+        attempt.complete({"answer": "x"})
+        done = lambda **kw: self.store.is_completed("case-a", "constrained_a", "summary", **self.hashes, **kw)
+        self.assertTrue(done(policy_hash = "prompt-1"))
+        self.assertFalse(done(policy_hash = "prompt-2"))
+        self.assertFalse(done())
+        # A record from before the prompt was tracked has no policy_hash: not complete for any prompt.
+        self._finish()
+        self.assertTrue(self._done())
+        self.assertFalse(self._done(policy_hash = "prompt-1"))
 
     def test_changed_case_or_config_hash_reruns(self):
         self._finish()
@@ -1080,6 +1094,18 @@ class SmokeRunTests(unittest.TestCase):
         self.assertIn("score", result)
         gate = json.loads((self.config.experiment_dir / "smoke" / "gate.json").read_text())
         self.assertFalse(gate["passed"])
+
+    def test_resume_reruns_summary_cells_after_the_summary_prompt_changes(self):
+        prompt = self.root / "summary_prompt.txt"
+        prompt.write_text("Summarize in {allocation} tokens.", encoding = "utf-8")
+        with mock.patch.object(runner, "SUMMARY_PROMPT_PATH", prompt):
+            self.smoke()
+            prompt.write_text("Summarize in at most {allocation} tokens, {words} words.", encoding = "utf-8")
+            self.smoke(resume = True)
+        for case_id, policy in runner.SMOKE_MATRIX["constrained_a"]:
+            with self.subTest(case = case_id, policy = policy):
+                attempts = sorted(p.name for p in self.cell_dir(case_id, policy).glob("attempt-*"))
+                self.assertEqual(attempts, ["attempt-1", "attempt-2"] if policy == "summary" else ["attempt-1"])
 
     def test_resume_skips_completed_cells_and_refuses_without_it(self):
         self.smoke(stop_after = 1)
@@ -1691,6 +1717,16 @@ class LiveCounterTests(unittest.TestCase):
             runner.LiveCounter(other, max_tokens = 512, sleep = sleeps.append).count([])
         self.assertEqual(sleeps, [])
 
+    def test_summary_replay_refuses_a_prompt_without_its_limit(self):
+        config = validate_config(sample_config())
+        case = toy_case(tools = False)
+        ctx = ctx_with(60)
+        source, _ = prepare_case(case, ctx, words)
+        for prompt in (None, "Summarize within the token allocation."):
+            with self.subTest(prompt), self.assertRaises(ValueError):
+                OfflineReplay(case, ctx, "summary", count_messages, lambda p: None, [].append, config.tuning,
+                              source = source, count_text = words, runtime = config.runtime, summary_prompt = prompt)
+
     def test_summary_calls_send_the_output_allowance_not_the_allocation(self):
         config = validate_config(sample_config())
         records, sent = [], []
@@ -1699,7 +1735,7 @@ class LiveCounterTests(unittest.TestCase):
         ctx = ctx_with(60)
         source, _ = prepare_case(case, ctx, words)
         replay = OfflineReplay(case, ctx, "summary", count_messages, generate, records.append, config.tuning,
-                               source = source, count_text = words, runtime = config.runtime, summary_prompt = "Sum.")
+                               source = source, count_text = words, runtime = config.runtime, summary_prompt = "{allocation}")
         for index in range(len(case.rounds)):
             replay.observe(index)
         summaries = [r for r in records if r["purpose"] == "summary"]
@@ -1846,6 +1882,17 @@ class NotebookTests(unittest.TestCase):
         for scope in ("constrained_a", "constrained_b", "full"):
             with self.subTest(scope):
                 self.assertIn('"--resume"', self.code(f'"smoke", "--config", RUN_CONFIG, "--context", "{scope}"'))
+
+
+class SummaryPromptTests(unittest.TestCase):
+    def test_the_shipped_summary_prompt_states_the_limit(self):
+        from experiments.auto_compaction.policies import summary_request
+
+        text = runner.SUMMARY_PROMPT_PATH.read_text(encoding = "utf-8")
+        rendered = summary_request(text, "", [], 256)[0]["content"]
+        self.assertIn("256 tokens", rendered)
+        self.assertIn("128 words", rendered)
+        self.assertNotIn("{", rendered)
 
 
 class InspectNotebookTests(unittest.TestCase):

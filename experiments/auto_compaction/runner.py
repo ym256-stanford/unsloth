@@ -40,6 +40,7 @@ from experiments.auto_compaction.policies import (
     CannotFit,
     CappedText,
     Counter,
+    SUMMARY_ALLOCATION_FIELD,
     MaskState,
     SummaryState,
     TextCounter,
@@ -767,6 +768,8 @@ class OfflineReplay(_Rounds):
             raise ValueError(f"OfflineReplay runs trim, mask or summary, not {policy!r}")
         if policy == "summary" and not summary_prompt:
             raise ValueError("summary needs its prompt template")
+        if policy == "summary" and SUMMARY_ALLOCATION_FIELD not in summary_prompt:
+            raise ValueError(f"the summary prompt must state its limit with {SUMMARY_ALLOCATION_FIELD}")
         self.ctx = ctx
         self.policy = policy
         self.count = count
@@ -1001,6 +1004,12 @@ def config_hash(config: Config) -> str:
     return hashlib.sha256(_canonical(tree).encode("utf-8")).hexdigest()
 
 
+def policy_hash(policy: str, summary_prompt: str) -> Optional[str]:
+    """What a completed attempt must match beyond its case and config: Summary's prompt file is
+    not in the config, so it is hashed here. Editing it reruns the Summary cells and only those."""
+    return hashlib.sha256(summary_prompt.encode("utf-8")).hexdigest() if policy == "summary" else None
+
+
 def _secret_name(key: Any) -> bool:
     return any(marker in str(key).lower() for marker in _SECRET_KEYS)
 
@@ -1190,7 +1199,8 @@ class ArtifactStore:
         _require_mounted(self.durable_root)
 
     def begin(
-        self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str, suite: str = ""
+        self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str, suite: str = "",
+        policy_hash: Optional[str] = None,
     ) -> Attempt:
         earlier = self._attempts(case_id, context, policy)
         number = earlier[-1][0] + 1 if earlier else 1
@@ -1203,17 +1213,22 @@ class ArtifactStore:
             "experiment": self.experiment_id, "suite": suite, "case": case_id,
             "policy": policy, "context": context,
         }
-        return Attempt(self, directory, number, identity, {"case_hash": case_hash, "config_hash": config_hash})
+        hashes = {"case_hash": case_hash, "config_hash": config_hash}
+        if policy_hash is not None:
+            hashes["policy_hash"] = policy_hash
+        return Attempt(self, directory, number, identity, hashes)
 
     def completed_attempt(
-        self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str
+        self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str,
+        policy_hash: Optional[str] = None,
     ) -> Optional[Path]:
-        """The newest attempt (either side) whose completion manifest matches and verifies."""
+        """The newest attempt (either side) whose completion manifest matches and verifies.
+        ``policy_hash`` (see ``policy_hash``) must match too; a manifest without one matches only None."""
         best: Optional[tuple[int, Path]] = None
         for path in self._all_attempt_dirs(case_id, context, policy):
             try:
                 done = json.loads((path / "complete.json").read_text(encoding = "utf-8"))
-                if done["case_hash"] == case_hash and done["config_hash"] == config_hash:
+                if done["case_hash"] == case_hash and done["config_hash"] == config_hash and done.get("policy_hash") == policy_hash:
                     if _verifies(path, done["files"]) and "result.json" in done["files"]:
                         number = int(done.get("attempt") or 0)
                         if best is None or number > best[0]:
@@ -1222,8 +1237,14 @@ class ArtifactStore:
                 continue
         return best[1] if best else None
 
-    def is_completed(self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str) -> bool:
-        return self.completed_attempt(case_id, context, policy, case_hash = case_hash, config_hash = config_hash) is not None
+    def is_completed(
+        self, case_id: str, context: str, policy: str, *, case_hash: str, config_hash: str,
+        policy_hash: Optional[str] = None,
+    ) -> bool:
+        found = self.completed_attempt(
+            case_id, context, policy, case_hash = case_hash, config_hash = config_hash, policy_hash = policy_hash
+        )
+        return found is not None
 
     def cell_cost(self, case_id: str, context: str, policy: str) -> dict:
         """Cost over every attempt, failed ones included. Unknown usage is counted, never zero."""
@@ -1599,7 +1620,8 @@ class SmokeRun:
 
     def _done(self, case: Case, context: str, policy: str) -> bool:
         return self.store.is_completed(
-            case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest
+            case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest,
+            policy_hash = policy_hash(policy, self.summary_prompt),
         )
 
     def _logger(self, attempt: Attempt) -> CallLog:
@@ -1649,6 +1671,7 @@ class SmokeRun:
             attempt = self.store.begin(
                 case.case_id, ctx.name, policy,
                 case_hash = case_hash(case), config_hash = self.config_digest, suite = case.suite,
+                policy_hash = policy_hash(policy, self.summary_prompt),
             )
         except Exception as exc:  # noqa: BLE001 - infrastructure: report and continue
             self._infra(where, exc)
@@ -1984,11 +2007,13 @@ def collect_smoke_evidence(config: Config, store: Optional[ArtifactStore] = None
     store = store or ArtifactStore(config.experiment_dir, config.durable_root, experiment_id = config.experiment_id)
     cases = {case.case_id: case for case in smoke_cases(config.runtime.seed)[0]}
     digest = config_hash(config)
+    summary_prompt = SUMMARY_PROMPT_PATH.read_text(encoding = "utf-8")
     cells = []
     for scope in SMOKE_SCOPES:
         for case_id, context, policy in smoke_cells(config, scope):
             directory = store.completed_attempt(
-                case_id, context, policy, case_hash = case_hash(cases[case_id]), config_hash = digest
+                case_id, context, policy, case_hash = case_hash(cases[case_id]), config_hash = digest,
+                policy_hash = policy_hash(policy, summary_prompt),
             )
             result = _read_json(directory / "result.json") if directory else None
             if directory is None:

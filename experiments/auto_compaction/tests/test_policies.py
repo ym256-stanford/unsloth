@@ -291,7 +291,7 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(state.trim.evicted_groups, 2)
 
 
-TEMPLATE = "T1 T2 T3"
+TEMPLATE = "T1 T2 {allocation}"  # three words once the allocation is filled in
 
 
 def uniq_transcript(n: int):
@@ -459,8 +459,8 @@ class SummaryTests(unittest.TestCase):
             msg("tool", "out", "r", tool_call_id = "t1", name = "f"),
             msg("assistant", "done", "a"),
         ]
-        request = summary_request("PROMPT", "", chunk)
-        self.assertEqual(request[0], {"role": "system", "content": "PROMPT"})
+        request = summary_request("PROMPT {allocation}", "", chunk, 256)
+        self.assertEqual(request[0], {"role": "system", "content": "PROMPT 256"})
         self.assertEqual(request[1]["role"], "user")
         body = request[1]["content"]
         self.assertIn("<previous_summary>\n\n</previous_summary>", body)
@@ -468,6 +468,24 @@ class SummaryTests(unittest.TestCase):
             "<new_turns>\nuser: hi\ntool_call f({\"x\": 1})\ntool_result f: out\nassistant: done\n</new_turns>",
             body,
         )
+
+    def test_summary_request_states_the_allocation_in_tokens_and_words(self):
+        # Day 2 smoke: a prompt that only said "within the token allocation" got 260-332-token
+        # summaries against 256. Summaries ran 1.4-1.8 tokens per word, so the word limit is half.
+        request = summary_request("Fit in {allocation} tokens, at most {words} words.", "", [], 256)
+        self.assertEqual(request[0]["content"], "Fit in 256 tokens, at most 128 words.")
+        self.assertEqual(summary_request("{allocation}/{words}", "", [], 512)[0]["content"], "512/256")
+
+    def test_summary_request_refuses_a_prompt_without_the_allocation(self):
+        with self.assertRaises(ValueError):
+            summary_request("Stay within the token allocation.", "", [], 256)
+
+    def test_summary_fit_tells_the_model_its_allocation(self):
+        prefix, groups = uniq_transcript(6)
+        fake = FakeSummarizer()
+        run_summary(prefix, groups, SummaryState(), fake, allocation = 8)
+        self.assertTrue(fake.requests)
+        self.assertEqual({r[0]["content"] for r in fake.requests}, {"T1 T2 8"})
 
 
 if __name__ == "__main__":

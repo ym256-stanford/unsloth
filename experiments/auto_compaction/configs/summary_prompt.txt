@@ -8,4 +8,4 @@ Preserve, in this priority order:
 
 Drop greetings, repetition, and details that no later turn could need. Do not invent anything that is not in the previous summary or the new turns.
 
-Write only the updated summary as plain text, with no preface and no commentary. Stay concise and within the token allocation for your answer; if space is short, keep the higher-priority items and shorten the rest.
+Write only the updated summary as plain text, with no preface and no commentary. The summary must fit in {allocation} tokens: write at most {words} words. If space is short, keep the higher-priority items and shorten the rest.

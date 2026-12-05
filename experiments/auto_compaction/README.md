@@ -75,6 +75,11 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
   recall. Check 2 accepts that only if every search on the final turn got Studio's refusal and the
   final turn's `prompt_tokens_after` puts the room under a chunk; at 4,096 Native must recall.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
+- The Summary prompt states its limit: `configs/summary_prompt.txt` must contain `{allocation}`
+  (filled with the token allocation) and may contain `{words}` (half of it, since Day 2 summaries
+  ran 1.4–1.8 tokens per word). A prompt without `{allocation}` is refused. Generation still gets
+  the full output allowance, so an overrun is counted and reported as `summary_over_allocation`
+  rather than cut off.
 - Tool results are capped once, before any policy, using Studio's own tokenizer: to cap a result
   the harness counts it, so `POST /api/inference/chat/count_tokens` does see the uncapped original.
   That call only tokenizes. It carries no thread, is not captured, archived or saved, and generates
@@ -83,7 +88,8 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
 - Durable results go to the authorized Drive folder (`durable_root`) only. An attempt counts as
   complete only once its files are copied there and every checksum verifies, with
   `complete.json` written last. Resume trusts that record alone: an attempt whose files are
-  missing or changed, or that was made with other data or config, is not complete, and the cell
+  missing or changed, or that was made with other data or config (or, for Summary, another
+  summary prompt), is not complete, and the cell
   reruns as a fresh attempt with every earlier attempt's cost still counted. Durable attempt
   folders are never overwritten.
 - Studio's home, database, archive and credentials live under the experiment directory. Never
