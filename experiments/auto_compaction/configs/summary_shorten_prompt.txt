@@ -1,0 +1,11 @@
+You will receive a summary of an earlier conversation between a user and an assistant that may call tools. The summary is longer than its limit. Rewrite it so that it fits in {allocation} tokens: write at most {words} words.
+
+Keep, in this priority order:
+1. Constraints and rules the user has stated, such as formats, limits, and things to do or to avoid.
+2. The latest value of each fact that was corrected or changed, and the earlier value it replaces.
+3. Open tasks: what the user has asked for that is not yet finished, and what the assistant has said it will do next.
+4. Key tool results, and all exact identifiers, names, paths, and numbers that later turns may need.
+
+Shorten everything else: merge repeated points, state finished requests in a few words or drop them, and remove details that no later turn could need. Do not add anything that is not in the summary.
+
+Write only the shortened summary as plain text, with no preface and no commentary.

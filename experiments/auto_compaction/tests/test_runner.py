@@ -446,6 +446,7 @@ class ReplayTestBase(unittest.TestCase):
         return OfflineReplay(
             case, ctx, policy, count_messages, generate, self.records.append, self.config.tuning,
             source = source, count_text = words, runtime = self.config.runtime, summary_prompt = "Summarize in {allocation} tokens.",
+            shorten_prompt = "Shorten to {allocation} tokens.",
         )
 
 
@@ -1143,6 +1144,18 @@ class SmokeRunTests(unittest.TestCase):
                 attempts = sorted(p.name for p in self.cell_dir(case_id, policy).glob("attempt-*"))
                 self.assertEqual(attempts, ["attempt-1", "attempt-2"] if policy == "summary" else ["attempt-1"])
 
+    def test_resume_reruns_summary_cells_after_the_shorten_prompt_changes(self):
+        shorten = self.root / "summary_shorten_prompt.txt"
+        shorten.write_text("Shorten to {allocation} tokens.", encoding = "utf-8")
+        with mock.patch.object(runner, "SUMMARY_SHORTEN_PROMPT_PATH", shorten):
+            self.smoke()
+            shorten.write_text("Shorten to at most {words} words.{allocation}", encoding = "utf-8")
+            self.smoke(resume = True)
+        for case_id, policy in runner.SMOKE_MATRIX["constrained_a"]:
+            with self.subTest(case = case_id, policy = policy):
+                attempts = sorted(p.name for p in self.cell_dir(case_id, policy).glob("attempt-*"))
+                self.assertEqual(attempts, ["attempt-1", "attempt-2"] if policy == "summary" else ["attempt-1"])
+
     def test_resume_skips_completed_cells_and_refuses_without_it(self):
         self.smoke(stop_after = 1)
         first = runner.SMOKE_MATRIX["constrained_a"][0]
@@ -1761,7 +1774,47 @@ class LiveCounterTests(unittest.TestCase):
         for prompt in (None, "Summarize within the token allocation."):
             with self.subTest(prompt), self.assertRaises(ValueError):
                 OfflineReplay(case, ctx, "summary", count_messages, lambda p: None, [].append, config.tuning,
-                              source = source, count_text = words, runtime = config.runtime, summary_prompt = prompt)
+                              source = source, count_text = words, runtime = config.runtime, summary_prompt = prompt,
+                              shorten_prompt = "{allocation}")
+
+    def test_summary_replay_refuses_a_shorten_prompt_without_its_limit(self):
+        config = validate_config(sample_config())
+        case = toy_case(tools = False)
+        ctx = ctx_with(60)
+        source, _ = prepare_case(case, ctx, words)
+        for shorten in (None, "Make the summary shorter."):
+            with self.subTest(shorten), self.assertRaises(ValueError):
+                OfflineReplay(case, ctx, "summary", count_messages, lambda p: None, [].append, config.tuning,
+                              source = source, count_text = words, runtime = config.runtime,
+                              summary_prompt = "{allocation}", shorten_prompt = shorten)
+
+    def test_an_overrun_summary_is_shortened_and_both_calls_are_logged(self):
+        config = validate_config(sample_config())
+        tuning = dataclasses.replace(config.tuning, summary_allocations = (4,))
+        records = []
+
+        def generate(payload):
+            update = "<previous_summary>" in payload["messages"][1]["content"]
+            return StreamResult(text = "a b c d e f g" if update else "x y", finish_reason = "stop")
+
+        case = toy_case(tools = False)
+        ctx = ctx_with(80)  # the toy case's middle group needs 61 with a two-word summary
+        source, _ = prepare_case(case, ctx, words)
+        replay = OfflineReplay(case, ctx, "summary", count_messages, generate, records.append, tuning,
+                               source = source, count_text = words, runtime = config.runtime,
+                               summary_prompt = "{allocation}", shorten_prompt = "Shorten {allocation}")
+        for index in range(len(case.rounds)):
+            replay.observe(index)
+        summaries = [r for r in records if r["purpose"] == "summary"]
+        self.assertEqual([r["step"] for r in summaries][:2], ["update", "shorten"])
+        shorten = summaries[1]
+        self.assertEqual(shorten["request"]["messages"][0]["content"], "Shorten 4")
+        self.assertEqual(shorten["allocation"], 4)
+        self.assertEqual(shorten["request"]["max_tokens"], ctx.max_output_tokens)
+        # Check 6 matches every summary request to the count that cleared it before it went.
+        counted = [r["request"]["messages"] for r in records if r["purpose"] == "count"]
+        self.assertIn(shorten["request"]["messages"], counted)
+        self.assertEqual(replay.state.text, "x y")
 
     def test_summary_calls_send_the_output_allowance_not_the_allocation(self):
         config = validate_config(sample_config())
@@ -1771,7 +1824,8 @@ class LiveCounterTests(unittest.TestCase):
         ctx = ctx_with(60)
         source, _ = prepare_case(case, ctx, words)
         replay = OfflineReplay(case, ctx, "summary", count_messages, generate, records.append, config.tuning,
-                               source = source, count_text = words, runtime = config.runtime, summary_prompt = "{allocation}")
+                               source = source, count_text = words, runtime = config.runtime, summary_prompt = "{allocation}",
+                               shorten_prompt = "{allocation}")
         for index in range(len(case.rounds)):
             replay.observe(index)
         summaries = [r for r in records if r["purpose"] == "summary"]
@@ -1921,6 +1975,22 @@ class NotebookTests(unittest.TestCase):
 
 
 class SummaryPromptTests(unittest.TestCase):
+    def test_the_shipped_shorten_prompt_states_the_limit(self):
+        from experiments.auto_compaction.policies import shorten_request
+
+        text = runner.SUMMARY_SHORTEN_PROMPT_PATH.read_text(encoding = "utf-8")
+        rendered = shorten_request(text, "a summary", 256)[0]["content"]
+        self.assertIn("256 tokens", rendered)
+        self.assertIn("128 words", rendered)
+        self.assertNotIn("{", rendered)
+
+    def test_policy_hash_covers_both_summary_prompts_and_only_summary(self):
+        base = runner.policy_hash("summary", "update {allocation}", "shorten {allocation}")
+        self.assertNotEqual(base, runner.policy_hash("summary", "update2 {allocation}", "shorten {allocation}"))
+        self.assertNotEqual(base, runner.policy_hash("summary", "update {allocation}", "shorten2 {allocation}"))
+        self.assertEqual(base, runner.policy_hash("summary", "update {allocation}", "shorten {allocation}"))
+        self.assertIsNone(runner.policy_hash("trim", "update {allocation}", "shorten {allocation}"))
+
     def test_the_shipped_summary_prompt_states_the_limit(self):
         from experiments.auto_compaction.policies import summary_request
 

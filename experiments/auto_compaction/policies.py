@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 Counter = Callable[[list[dict]], int]
 TextCounter = Callable[[str], int]
@@ -234,8 +234,9 @@ def mask_fit(
     return trim_fit(prefix, masked, state.trim, budget = budget, count = count, k_mode = k_mode)
 
 
-Summarize = Callable[[list[dict], int], tuple[str, dict]]
-"""(request messages, max_tokens) -> (summary text, call record)."""
+Summarize = Callable[..., tuple[str, dict]]
+"""(request messages, allocation, *, step) -> (summary text, call record). ``step`` is
+``"update"`` for a rolling update and ``"shorten"`` for the one shorten request."""
 
 SUMMARY_HEADER = "Summary of earlier conversation:\n"
 
@@ -276,15 +277,20 @@ SUMMARY_WORDS_FIELD = "{words}"
 SUMMARY_WORDS_PER_TOKEN = 0.5
 
 
-def summary_request(prompt_template: str, previous: str, chunk: list[dict], allocation: int) -> list[dict]:
-    """System message with the fixed prompt, its ``{allocation}`` (tokens) and ``{words}`` filled in,
-    then one user message with summary and turns. A prompt that does not state the allocation is
-    refused: the model cannot keep to a limit it is never told."""
+def _limit_prompt(prompt_template: str, allocation: int) -> str:
+    """The prompt with its ``{allocation}`` (tokens) and ``{words}`` filled in. A prompt that does not
+    state the allocation is refused: the model cannot keep to a limit it is never told."""
     if SUMMARY_ALLOCATION_FIELD not in prompt_template:
         raise ValueError(f"the summary prompt must state its limit with {SUMMARY_ALLOCATION_FIELD}")
-    system = prompt_template.replace(SUMMARY_ALLOCATION_FIELD, str(allocation)).replace(
+    return prompt_template.replace(SUMMARY_ALLOCATION_FIELD, str(allocation)).replace(
         SUMMARY_WORDS_FIELD, str(int(allocation * SUMMARY_WORDS_PER_TOKEN))
     )
+
+
+def summary_request(prompt_template: str, previous: str, chunk: list[dict], allocation: int) -> list[dict]:
+    """System message with the fixed prompt (limit filled in), then one user message with the
+    previous summary and the new turns."""
+    system = _limit_prompt(prompt_template, allocation)
     turns = "\n".join(line for message in chunk for line in _render_message(message))
     body = (
         f"<previous_summary>\n{previous}\n</previous_summary>\n"
@@ -293,6 +299,15 @@ def summary_request(prompt_template: str, previous: str, chunk: list[dict], allo
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": body},
+    ]
+
+
+def shorten_request(prompt_template: str, summary: str, allocation: int) -> list[dict]:
+    """The one retry for a summary over its allocation: the shorten prompt (limit filled in), then
+    the summary to rewrite."""
+    return [
+        {"role": "system", "content": _limit_prompt(prompt_template, allocation)},
+        {"role": "user", "content": f"<summary>\n{summary}\n</summary>"},
     ]
 
 
@@ -310,6 +325,7 @@ def summary_fit(
     count_text: TextCounter,
     summarize: Summarize,
     prompt_template: str,
+    shorten_template: str,
     allocation: int,
     threshold: float,
     recent: int,
@@ -321,10 +337,13 @@ def summary_fit(
     ``threshold * budget``, every live group except the newest ``recent`` is summarized in
     chronological chunks of complete groups, each chunk's request (previous summary +
     chunk + instructions) counting at most ``budget``. A group whose request alone does
-    not fit raises CannotFit (``group_too_large_for_summary``); a summary over
-    ``allocation`` raises ``summary_over_allocation``. If the result is still over
-    ``budget``, the oldest retained groups are summarized too, down to the newest group;
-    if that group alone does not fit, CannotFit (``newest_group_over_budget``).
+    not fit raises CannotFit (``group_too_large_for_summary``). A summary over ``allocation``
+    gets one shorten request (``shorten_template``, counted within ``budget`` first) and is
+    replaced by the result if that fits; otherwise ``summary_over_allocation``. A summary cut
+    at max_tokens gets no retry, since shortening it would silently drop its lost end.
+    If the result is still over ``budget``, the oldest retained groups are summarized too,
+    down to the newest group; if that group alone does not fit, CannotFit
+    (``newest_group_over_budget``).
 
     Inputs are never mutated. ``state`` is updated as each chunk is consumed, so a
     CannotFit raised later leaves the earlier consumed chunks recorded.
@@ -332,6 +351,16 @@ def summary_fit(
 
     def build() -> list[dict]:
         return list(prefix) + _summary_block(state.text) + _flatten(groups[state.consumed_groups :])
+
+    def overrun(text: str, record: Any) -> Optional[dict]:
+        """Why ``text`` is over its allocation, or None. A summary cut at max_tokens would recount
+        as fitting, so the length stop decides."""
+        used = count_text(text)
+        if isinstance(record, dict) and record.get("finish_reason") == "length":
+            return {"reason": "summary_over_allocation", "finish_reason": "length", "tokens": used, "allocation": allocation}
+        if used > allocation:
+            return {"reason": "summary_over_allocation", "tokens": used, "allocation": allocation}
+        return None
 
     def consume(target: int) -> None:
         while state.consumed_groups < target:
@@ -356,21 +385,30 @@ def summary_fit(
                     )
                 break
             request = summary_request(prompt_template, state.text, _flatten(chunk), allocation)
-            text, record = summarize(request, allocation)
+            text, record = summarize(request, allocation, step = "update")
             state.text = text
             state.calls.append(record)
             state.consumed_groups += len(chunk)
-            used = count_text(text)
-            if isinstance(record, dict) and record.get("finish_reason") == "length":
-                # Cut at max_tokens: a recount of the cut text would pass, so the length stop decides.
+            over = overrun(text, record)
+            if over is None:
+                continue
+            if "finish_reason" in over:
+                raise CannotFit("summary was cut at max_tokens", over)
+            request = shorten_request(shorten_template, text, allocation)
+            tokens = count(request)
+            if tokens > budget:
                 raise CannotFit(
-                    "summary was cut at max_tokens",
-                    {"reason": "summary_over_allocation", "finish_reason": "length", "tokens": used, "allocation": allocation},
+                    "summary is over its token allocation and its shorten request is over budget",
+                    {**over, "shorten_request_tokens": tokens, "budget": budget},
                 )
-            if used > allocation:
+            text, record = summarize(request, allocation, step = "shorten")
+            state.text = text
+            state.calls.append(record)
+            still = overrun(text, record)
+            if still is not None:
                 raise CannotFit(
-                    "summary is over its token allocation",
-                    {"reason": "summary_over_allocation", "tokens": used, "allocation": allocation},
+                    "summary is over its token allocation after one shorten request",
+                    {**still, "before_shorten": over["tokens"]},
                 )
 
     messages = build()

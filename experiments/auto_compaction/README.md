@@ -19,7 +19,7 @@ which posts to llama-server itself. Both write one JSONL with a shared `sequence
 | `studio_server.py` | Isolated loopback Studio launch and the prompt-capture hooks | Day 1 |
 | `policies.py` | Turn groups, the shared tool-result cap, Trim, Mask and the rolling Summary | Day 2 |
 | `datasets.py` | Cases with gold answers kept apart, case hashes, the smoke fixtures | Day 2 |
-| `configs/run.yaml`, `configs/summary_prompt.txt` | Budgets, model, runtime pins, tuning candidates; the Summary prompt | Day 1; prompt Day 2 |
+| `configs/run.yaml`, `configs/summary_prompt.txt`, `configs/summary_shorten_prompt.txt` | Budgets, model, runtime pins, tuning candidates; the Summary update and shorten prompts | Day 1; prompts Day 2 |
 | `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells (optional now) and Day 2 smoke cells |
 | `notebooks/inspect_drive.ipynb` | Reads a finished run's gate and call logs from Drive on a CPU runtime, after the GPU session is gone; writes nothing | Day 2 |
 | `tests/` | Pure CPU tests plus `test_studio_live.py` (Day 1 gate and Day 2 `smoke/gate.json` check, Colab only) | Day 1 and Day 2 |
@@ -75,11 +75,17 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
   recall. Check 2 accepts that only if every search on the final turn got Studio's refusal and the
   final turn's `prompt_tokens_after` puts the room under a chunk; at 4,096 Native must recall.
 - Baselines send `context_overflow="error"` with no thread or tools, so no hidden Native compaction.
-- The Summary prompt states its limit: `configs/summary_prompt.txt` must contain `{allocation}`
-  (filled with the token allocation) and may contain `{words}` (half of it, since Day 2 summaries
-  ran 1.4–1.8 tokens per word). A prompt without `{allocation}` is refused. Generation still gets
-  the full output allowance, so an overrun is counted and reported as `summary_over_allocation`
-  rather than cut off.
+- The Summary prompts state their limit: `configs/summary_prompt.txt` (each rolling update) and
+  `configs/summary_shorten_prompt.txt` (the retry) must contain `{allocation}` (filled with the
+  token allocation) and may contain `{words}` (half of it, since Day 2 summaries ran 1.4–1.8
+  tokens per word). A prompt without `{allocation}` is refused. Generation still gets the full
+  output allowance, so nothing is cut off.
+- A summary over its allocation gets one shorten request (user decision, 2026-12-05: Day 2
+  updates carried the previous summary forward and grew past the limit, 99 → 200 words against
+  128). The request is counted within the budget like every Summary request; the shortened text
+  replaces the summary if it fits, and otherwise the cell is `summary_over_allocation` with the
+  length before and after. A summary cut at max_tokens gets no retry, since shortening it would
+  silently drop its lost end. Both calls are logged as `summary`, with `step` `update` or `shorten`.
 - Tool results are capped once, before any policy, using Studio's own tokenizer: to cap a result
   the harness counts it, so `POST /api/inference/chat/count_tokens` does see the uncapped original.
   That call only tokenizes. It carries no thread, is not captured, archived or saved, and generates
@@ -89,7 +95,7 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
   complete only once its files are copied there and every checksum verifies, with
   `complete.json` written last. Resume trusts that record alone: an attempt whose files are
   missing or changed, or that was made with other data or config (or, for Summary, another
-  summary prompt), is not complete, and the cell
+  update or shorten prompt), is not complete, and the cell
   reruns as a fresh attempt with every earlier attempt's cost still counted. Durable attempt
   folders are never overwritten. A resumed run may come from a later commit (Day 2 reran only
   the Summary cells after the prompt fix), so `manifest.json` lists every commit that wrote it

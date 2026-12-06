@@ -14,6 +14,7 @@ from experiments.auto_compaction.policies import (
     SummaryState,
     TrimState,
     mask_fit,
+    shorten_request,
     summary_fit,
     summary_request,
     trim_fit,
@@ -292,6 +293,7 @@ class MaskTests(unittest.TestCase):
 
 
 TEMPLATE = "T1 T2 {allocation}"  # three words once the allocation is filled in
+SHORTEN_TEMPLATE = "Shorten to {allocation} tokens, {words} words."
 
 
 def uniq_transcript(n: int):
@@ -304,16 +306,23 @@ def uniq_transcript(n: int):
 
 
 class FakeSummarizer:
-    def __init__(self, text = None):
+    """``text`` answers update requests; ``shortened`` answers shorten requests (default: ``text``)."""
+
+    def __init__(self, text = None, shortened = None):
         self.requests: list[list[dict]] = []
         self.allocations: list[int] = []
+        self.steps: list[str] = []
         self.text = text
+        self.shortened = shortened
 
-    def __call__(self, request, allocation):
+    def __call__(self, request, allocation, *, step):
         self.requests.append(request)
         self.allocations.append(allocation)
+        self.steps.append(step)
+        if step == "shorten" and self.shortened is not None:
+            return self.shortened, {"n": len(self.requests), "step": step}
         text = self.text if self.text is not None else "S" + str(len(self.requests))
-        return text, {"n": len(self.requests)}
+        return text, {"n": len(self.requests), "step": step}
 
     def group_ids(self, i: int) -> list[int]:
         import re
@@ -331,6 +340,7 @@ def run_summary(prefix, groups, state, summarize, *, budget = 60, threshold = 0.
         count_text = words,
         summarize = summarize,
         prompt_template = TEMPLATE,
+        shorten_template = SHORTEN_TEMPLATE,
         allocation = allocation,
         threshold = threshold,
         recent = recent,
@@ -386,26 +396,74 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(fake.allocations, [8, 8])
         self.assertEqual(state.consumed_groups, 4)
 
-    def test_summary_over_allocation_is_cannot_fit(self):
+    def test_summary_still_over_allocation_after_shortening_is_cannot_fit(self):
         prefix, groups = uniq_transcript(6)
-        fake = FakeSummarizer(text = "word " * 20)
+        fake = FakeSummarizer(text = "word " * 20, shortened = "word " * 9)
         state = SummaryState()
         with self.assertRaises(CannotFit) as caught:
             run_summary(prefix, groups, state, fake, allocation = 5)
         self.assertEqual(caught.exception.detail["reason"], "summary_over_allocation")
         self.assertEqual(caught.exception.detail["allocation"], 5)
-        self.assertEqual(caught.exception.detail["tokens"], 20)
+        self.assertEqual(caught.exception.detail["tokens"], 9)
+        self.assertEqual(caught.exception.detail["before_shorten"], 20)
+        self.assertEqual(fake.steps, ["update", "shorten"])
+        self.assertEqual(len(state.calls), 2)
+
+    def test_summary_over_allocation_is_shortened_once_and_kept_when_it_fits(self):
+        # Day 2 smoke: each rolling update carried the previous summary forward and grew past its
+        # allocation (99, 136, 171, 200 words against 128). One shorten request rewrites it.
+        prefix, groups = uniq_transcript(6)
+        fake = FakeSummarizer(text = "long " * 20, shortened = "short summary")
+        state = SummaryState()
+        out = run_summary(prefix, groups, state, fake, allocation = 5)
+        self.assertEqual(fake.steps, ["update", "shorten"])
+        self.assertEqual(state.text, "short summary")
+        self.assertEqual(out[1]["content"], "Summary of earlier conversation:\nshort summary")
+        self.assertEqual([c["step"] for c in state.calls], ["update", "shorten"])
+        shorten = fake.requests[1]
+        self.assertEqual(shorten[0]["content"], "Shorten to 5 tokens, 2 words.")
+        self.assertEqual(shorten[1]["content"], "<summary>\n" + "long " * 20 + "\n</summary>")
+
+    def test_shorten_request_is_counted_within_the_budget_before_it_goes(self):
+        prefix, groups = uniq_transcript(6)
+        counted: list[list[dict]] = []
+        fake = FakeSummarizer(text = "long " * 20, shortened = "ok")
+        summary_fit(
+            prefix, groups, SummaryState(), budget = 60,
+            count = lambda m: counted.append(m) or count_words(m), count_text = words, summarize = fake,
+            prompt_template = TEMPLATE, shorten_template = SHORTEN_TEMPLATE, allocation = 5,
+            threshold = 0.8, recent = 2,
+        )
+        self.assertIn(fake.requests[1], counted)
+
+    def test_shorten_request_over_budget_is_cannot_fit_without_a_call(self):
+        prefix, groups = uniq_transcript(6)
+        fake = FakeSummarizer(text = "long " * 70)
+        with self.assertRaises(CannotFit) as caught:
+            run_summary(prefix, groups, SummaryState(), fake, allocation = 5)
+        self.assertEqual(caught.exception.detail["reason"], "summary_over_allocation")
+        self.assertGreater(caught.exception.detail["shorten_request_tokens"], 60)
+        self.assertEqual(fake.steps, ["update"])
+
+    def test_summary_within_allocation_is_not_shortened(self):
+        prefix, groups = uniq_transcript(6)
+        fake = FakeSummarizer()
+        run_summary(prefix, groups, SummaryState(), fake, allocation = 8)
+        self.assertTrue(fake.steps)
+        self.assertEqual(set(fake.steps), {"update"})
 
     def test_summary_cut_at_max_tokens_is_over_allocation(self):
         prefix, groups = uniq_transcript(6)
         fake = FakeSummarizer(text = "short")
         fake_call = fake.__call__
-        cut = lambda request, allocation: (fake_call(request, allocation)[0], {"finish_reason": "length"})
+        cut = lambda request, allocation, *, step: (fake_call(request, allocation, step = step)[0], {"finish_reason": "length"})
         state = SummaryState()
         with self.assertRaises(CannotFit) as caught:
             run_summary(prefix, groups, state, cut, allocation = 5)
         self.assertEqual(caught.exception.detail["reason"], "summary_over_allocation")
         self.assertEqual(caught.exception.detail["finish_reason"], "length")
+        # A cut summary has lost its end: shortening it would drop that silently, so no retry.
+        self.assertEqual(fake.steps, ["update"])
 
     def test_unfit_atomic_group_for_summary_is_cannot_fit(self):
         messages = [msg("system", "s", "sys")]
@@ -479,6 +537,17 @@ class SummaryTests(unittest.TestCase):
     def test_summary_request_refuses_a_prompt_without_the_allocation(self):
         with self.assertRaises(ValueError):
             summary_request("Stay within the token allocation.", "", [], 256)
+
+    def test_shorten_request_states_the_allocation_in_tokens_and_words(self):
+        request = shorten_request("Shorten to {allocation} tokens, {words} words.", "the summary", 256)
+        self.assertEqual(request, [
+            {"role": "system", "content": "Shorten to 256 tokens, 128 words."},
+            {"role": "user", "content": "<summary>\nthe summary\n</summary>"},
+        ])
+
+    def test_shorten_request_refuses_a_prompt_without_the_allocation(self):
+        with self.assertRaises(ValueError):
+            shorten_request("Make it shorter.", "the summary", 256)
 
     def test_summary_fit_tells_the_model_its_allocation(self):
         prefix, groups = uniq_transcript(6)

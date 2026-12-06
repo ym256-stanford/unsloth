@@ -760,16 +760,19 @@ class OfflineReplay(_Rounds):
         count_text: TextCounter,
         runtime: RuntimeConfig,
         summary_prompt: Optional[str] = None,
+        shorten_prompt: Optional[str] = None,
         capture_position: Optional[CapturePosition] = None,
     ):
         super().__init__(case, source)
         self.capture_position = capture_position
         if policy not in ("trim", "mask", "summary"):
             raise ValueError(f"OfflineReplay runs trim, mask or summary, not {policy!r}")
-        if policy == "summary" and not summary_prompt:
-            raise ValueError("summary needs its prompt template")
-        if policy == "summary" and SUMMARY_ALLOCATION_FIELD not in summary_prompt:
-            raise ValueError(f"the summary prompt must state its limit with {SUMMARY_ALLOCATION_FIELD}")
+        if policy == "summary":
+            for name, prompt in (("summary", summary_prompt), ("shorten", shorten_prompt)):
+                if not prompt:
+                    raise ValueError(f"summary needs its {name} prompt template")
+                if SUMMARY_ALLOCATION_FIELD not in prompt:
+                    raise ValueError(f"the {name} prompt must state its limit with {SUMMARY_ALLOCATION_FIELD}")
         self.ctx = ctx
         self.policy = policy
         self.count = count
@@ -778,6 +781,7 @@ class OfflineReplay(_Rounds):
         self.log = log
         self.runtime = runtime
         self.summary_prompt = summary_prompt
+        self.shorten_prompt = shorten_prompt
         self.tuning = replay_tuning(tuning)
         self.state: Any = {
             "trim": TrimState,
@@ -806,10 +810,11 @@ class OfflineReplay(_Rounds):
         )
         return tokens
 
-    def _summarize(self, request: list[dict], allocation: int) -> tuple[str, dict]:
+    def _summarize(self, request: list[dict], allocation: int, *, step: str) -> tuple[str, dict]:
         """Generate with the full output allowance, not the allocation: a summary cut at
-        max_tokens would recount as fitting. summary_fit rejects one that overruns (by count, or
-        by a ``length`` stop, which the record's ``finish_reason`` carries)."""
+        max_tokens would recount as fitting. summary_fit shortens or rejects one that overruns (by
+        count, or by a ``length`` stop, which the record's ``finish_reason`` carries). ``step``
+        ("update" or "shorten") is recorded; both are Summary calls to the gate."""
         payload = baseline_completion_payload(
             request, max_tokens = self.ctx.max_output_tokens, seed = self.runtime.seed,
             temperature = self.runtime.temperature,
@@ -818,6 +823,7 @@ class OfflineReplay(_Rounds):
         record = _call_record("summary", self.round, payload, result, elapsed)
         record["capture"] = capture
         record["allocation"] = allocation
+        record["step"] = step
         self.log(record)
         if result.error:
             raise ReplayError(f"summary call failed: {result.error}", record)
@@ -842,6 +848,7 @@ class OfflineReplay(_Rounds):
             count_text = self.count_text,
             summarize = self._summarize,
             prompt_template = self.summary_prompt,
+            shorten_template = self.shorten_prompt,
             allocation = t.allocation,
             threshold = t.threshold,
             recent = t.recent,
@@ -1004,10 +1011,14 @@ def config_hash(config: Config) -> str:
     return hashlib.sha256(_canonical(tree).encode("utf-8")).hexdigest()
 
 
-def policy_hash(policy: str, summary_prompt: str) -> Optional[str]:
-    """What a completed attempt must match beyond its case and config: Summary's prompt file is
-    not in the config, so it is hashed here. Editing it reruns the Summary cells and only those."""
-    return hashlib.sha256(summary_prompt.encode("utf-8")).hexdigest() if policy == "summary" else None
+def policy_hash(policy: str, summary_prompt: str, shorten_prompt: str) -> Optional[str]:
+    """What a completed attempt must match beyond its case and config: Summary's two prompt files
+    (the rolling update and the one shorten request) are not in the config, so they are hashed
+    here. Editing either reruns the Summary cells and only those."""
+    if policy != "summary":
+        return None
+    prompts = {"summary_prompt": summary_prompt, "shorten_prompt": shorten_prompt}
+    return hashlib.sha256(_canonical(prompts).encode("utf-8")).hexdigest()
 
 
 def _secret_name(key: Any) -> bool:
@@ -1411,6 +1422,7 @@ STUDIO_SEARCH_TOOL = "search_conversation"
 STUDIO_NO_ROOM_TEXT = "There is no room left in this context to search earlier conversation."
 STUDIO_CHUNK_TOKENS = 500
 SUMMARY_PROMPT_PATH = Path(__file__).resolve().parent / "configs" / "summary_prompt.txt"
+SUMMARY_SHORTEN_PROMPT_PATH = Path(__file__).resolve().parent / "configs" / "summary_shorten_prompt.txt"
 
 
 def smoke_cells(config: Config, scope: str) -> list[tuple[str, str, str]]:
@@ -1607,6 +1619,7 @@ class SmokeRun:
         self.cases = {case.case_id: case for case in cases}
         self.config_digest = config_hash(config)
         self.summary_prompt = SUMMARY_PROMPT_PATH.read_text(encoding = "utf-8")
+        self.shorten_prompt = SUMMARY_SHORTEN_PROMPT_PATH.read_text(encoding = "utf-8")
         self.smoke_dir = config.experiment_dir / "smoke"
         self.failures: list[dict] = []
         self.completed = 0
@@ -1625,7 +1638,7 @@ class SmokeRun:
     def _done(self, case: Case, context: str, policy: str) -> bool:
         return self.store.is_completed(
             case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest,
-            policy_hash = policy_hash(policy, self.summary_prompt),
+            policy_hash = policy_hash(policy, self.summary_prompt, self.shorten_prompt),
         )
 
     def _logger(self, attempt: Attempt) -> CallLog:
@@ -1664,7 +1677,7 @@ class SmokeRun:
         return OfflineReplay(
             case, ctx, policy, lambda messages: counter.count(messages, log = False), self.client.stream_completion,
             log, self.config.tuning, source = source, count_text = counter.count_text, runtime = self.config.runtime,
-            summary_prompt = self.summary_prompt, capture_position = position,
+            summary_prompt = self.summary_prompt, shorten_prompt = self.shorten_prompt, capture_position = position,
         )
 
     def _run_cell(self, case: Case, ctx: ContextConfig, policy: str) -> bool:
@@ -1675,7 +1688,7 @@ class SmokeRun:
             attempt = self.store.begin(
                 case.case_id, ctx.name, policy,
                 case_hash = case_hash(case), config_hash = self.config_digest, suite = case.suite,
-                policy_hash = policy_hash(policy, self.summary_prompt),
+                policy_hash = policy_hash(policy, self.summary_prompt, self.shorten_prompt),
             )
         except Exception as exc:  # noqa: BLE001 - infrastructure: report and continue
             self._infra(where, exc)
@@ -2012,12 +2025,13 @@ def collect_smoke_evidence(config: Config, store: Optional[ArtifactStore] = None
     cases = {case.case_id: case for case in smoke_cases(config.runtime.seed)[0]}
     digest = config_hash(config)
     summary_prompt = SUMMARY_PROMPT_PATH.read_text(encoding = "utf-8")
+    shorten_prompt = SUMMARY_SHORTEN_PROMPT_PATH.read_text(encoding = "utf-8")
     cells = []
     for scope in SMOKE_SCOPES:
         for case_id, context, policy in smoke_cells(config, scope):
             directory = store.completed_attempt(
                 case_id, context, policy, case_hash = case_hash(cases[case_id]), config_hash = digest,
-                policy_hash = policy_hash(policy, summary_prompt),
+                policy_hash = policy_hash(policy, summary_prompt, shorten_prompt),
             )
             result = _read_json(directory / "result.json") if directory else None
             if directory is None:
