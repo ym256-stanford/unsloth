@@ -1319,7 +1319,7 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
         raise ValueError(f"preflight reports disagree on llama_cpp_installed_tag: {tags}")
     environment = _verified_environment(config)
     manifest = {
-        "commit": commit,
+        "commits": [commit],
         "environment": environment,
         "model": {
             "repo": config.model.repo,
@@ -1339,9 +1339,13 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
         sides.append(Path(config.durable_root) / config.experiment_id / "manifest.json")
     existing = next((json.loads(p.read_text(encoding = "utf-8")) for p in sides if p.exists()), None)
     if existing is not None:
+        # A resumed run may come from a later commit: keep each commit once, oldest first.
+        # Manifests from before the list held one "commit".
+        old_commits = existing.get("commits") or [existing["commit"]]
+        manifest["commits"] = old_commits + [c for c in manifest["commits"] if c not in old_commits]
         differing = sorted(
             k for k in set(existing) | set(manifest)
-            if k != "cases" and existing.get(k) != manifest.get(k)
+            if k not in ("cases", "commit", "commits") and existing.get(k) != manifest.get(k)
         )
         old_cases = existing.get("cases", {})
         differing += sorted(

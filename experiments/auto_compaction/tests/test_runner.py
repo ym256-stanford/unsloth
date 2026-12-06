@@ -872,7 +872,7 @@ class ArtifactStoreTests(unittest.TestCase):
         data = json.loads(path.read_text())
         self.assertEqual(path, self.config.experiment_dir / "manifest.json")
         self.assertEqual(data["llama_cpp_installed_tag"], "b123")
-        self.assertEqual(data["commit"], "abc")
+        self.assertEqual(data["commits"], ["abc"])
         self.assertEqual(data["seed"], self.config.runtime.seed)
         self.assertEqual(data["cases"], {"c": "h"})
         self.assertEqual(data["config_hash"], config_hash(self.config))
@@ -947,10 +947,46 @@ class ArtifactStoreTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mtime_ns, before)
         write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"d": "h2"})
         self.assertEqual(json.loads(durable.read_text())["cases"], {"c": "h", "d": "h2"})
-        with self.assertRaisesRegex(ValueError, "commit"):
-            write_manifest(config, commit = "zzz", preflight_dir = pre, cases = {})
         with self.assertRaisesRegex(ValueError, "cases.c"):
             write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "changed"})
+
+    def test_manifest_lists_every_commit_that_resumed_the_experiment(self):
+        # A resumed run may come from a later commit (Day 2: the Summary prompt fix); the
+        # manifest keeps each commit once, oldest first, and still refuses any other change.
+        pre = self.root / "pre"
+        pre.mkdir()
+        (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b1"}}))
+        config, _ = self._durable_store()
+        _clean_environment(config)
+        write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        path = write_manifest(config, commit = "def", preflight_dir = pre, cases = {"c": "h"})
+        write_manifest(config, commit = "def", preflight_dir = pre, cases = {})
+        durable = self.root / "drive" / config.experiment_id / "manifest.json"
+        for side in (path, durable):
+            self.assertEqual(json.loads(side.read_text())["commits"], ["abc", "def"])
+        with self.assertRaisesRegex(ValueError, "cases.c"):
+            write_manifest(config, commit = "ghi", preflight_dir = pre, cases = {"c": "changed"})
+        self.assertEqual(json.loads(durable.read_text())["commits"], ["abc", "def"])
+
+    def test_manifest_with_a_single_commit_is_extended_on_resume(self):
+        # Manifests written before the commit list kept one "commit"; a later commit extends it.
+        pre = self.root / "pre"
+        pre.mkdir()
+        (pre / "a.json").write_text(json.dumps({"status": {"llama_cpp_installed_tag": "b1"}}))
+        config, _ = self._durable_store()
+        _clean_environment(config)
+        path = write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        old = json.loads(path.read_text())
+        old["commit"] = old.pop("commits")[0]
+        durable = self.root / "drive" / config.experiment_id / "manifest.json"
+        for side in (path, durable):
+            side.write_text(json.dumps(old))
+        write_manifest(config, commit = "abc", preflight_dir = pre, cases = {"c": "h"})
+        self.assertEqual(json.loads(durable.read_text())["commits"], ["abc"])
+        write_manifest(config, commit = "def", preflight_dir = pre, cases = {"c": "h"})
+        data = json.loads(durable.read_text())
+        self.assertEqual(data["commits"], ["abc", "def"])
+        self.assertNotIn("commit", data)
 
     def test_config_hash_ignores_locations(self):
         a, _ = self._durable_store("one")

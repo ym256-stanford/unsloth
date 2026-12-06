@@ -91,7 +91,9 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
   missing or changed, or that was made with other data or config (or, for Summary, another
   summary prompt), is not complete, and the cell
   reruns as a fresh attempt with every earlier attempt's cost still counted. Durable attempt
-  folders are never overwritten.
+  folders are never overwritten. A resumed run may come from a later commit (Day 2 reran only
+  the Summary cells after the prompt fix), so `manifest.json` lists every commit that wrote it
+  under `commits`, oldest first, and still refuses any other difference.
 - Studio's home, database, archive and credentials live under the experiment directory. Never
   under `~/.unsloth/studio`.
 - Weights, data, run artifacts, credentials and notebook outputs stay out of Git (`.gitignore`).
