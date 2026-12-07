@@ -82,7 +82,8 @@ def check_answer(answer: Answer, output: str) -> bool:
     if answer.checker == "all_of":
         return all(n in output for n in needles)
     if answer.checker == "none_of":
-        return not any(n in output for n in needles)
+        # An empty answer proves nothing: the negative control needs a real "not available".
+        return bool(output.strip()) and not any(n in output for n in needles)
     if answer.checker == "nonempty":
         return bool(output.strip())
     raise ValueError(f"unknown checker {answer.checker!r}")

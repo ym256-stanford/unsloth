@@ -123,6 +123,11 @@ class SmokeCaseTests(unittest.TestCase):
         for needle in answers["smoke-tool"].expected.split("\n"):
             self.assertNotIn(needle, json.dumps(negative.source))
 
+    def test_none_of_fails_empty_output(self):
+        for output in ("", "  \n"):
+            self.assertFalse(check_answer(Answer("x", "A\nB", "none_of"), output))
+        self.assertTrue(check_answer(Answer("x", "A\nB", "none_of"), "not available"))
+
     def test_check_answer(self):
         self.assertTrue(check_answer(Answer("x", "A\nB", "all_of"), "it was A then B"))
         self.assertFalse(check_answer(Answer("x", "A\nB", "all_of"), "it was A"))
