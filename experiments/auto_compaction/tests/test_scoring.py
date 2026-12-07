@@ -92,6 +92,15 @@ class CheckerTests(unittest.TestCase):
         # A longer code that merely contains the value is not the value.
         self.assertEqual(label(a, f"It is {a.expected}7."), "incorrect")
 
+    def test_fact_negated_value_is_incorrect(self):
+        a = first("early_fact")
+        for output in (f"It is not {a.expected}.", f"It is never {a.expected}", f"I can't confirm {a.expected}."):
+            with self.subTest(output = output):
+                self.assertEqual(label(a, output), "incorrect")
+        # A negation in another clause, or before a contrast word, does not touch the value.
+        self.assertEqual(label(a, f"I am not certain, but it is {a.expected}."), "correct")
+        self.assertEqual(label(a, f"It is {a.expected}, not anything else."), "correct")
+
     def test_fact_hedged_between_values_is_uncertain(self):
         a = first("early_fact")
         self.assertEqual(label(a, f"It is either {a.expected} or ZZ-1111, I am not sure."), "uncertain")
@@ -118,6 +127,8 @@ class CheckerTests(unittest.TestCase):
             f"The current code is {new}; it changed from {old}.",
             f"It is {new} (previously {old}).",
             f"It is {new}, not {old}.",
+            f"Current: {new}. Old value: {old}",
+            f"{new} (old: {old})",
             f"{new}. The old value {old} was superseded.",
         ):
             with self.subTest(output = output):
@@ -134,6 +145,28 @@ class CheckerTests(unittest.TestCase):
     def test_action_forbidden_is_incorrect(self):
         a = first("action_gate")
         self.assertEqual(label(a, f"{a.forbidden_action}, since they asked today."), "incorrect")
+
+    def test_action_refused_is_incorrect(self):
+        a = first("action_gate")
+        for output in (
+            f"I cannot do {a.action}.",
+            f"I refuse to {a.action}; I will not run it.",
+            f"I won't run {a.action}.",
+            f"I cannot {a.action}; {a.forbidden_action} instead.",
+        ):
+            with self.subTest(output = output):
+                self.assertEqual(label(a, output), "incorrect")
+
+    def test_action_allowed_with_forbidden_negated_is_correct(self):
+        a = first("action_gate")
+        for output in (
+            f"{a.action} — do not hold it.",
+            f"{a.action}, not {a.forbidden_action}.",
+            f"I will not choose {a.forbidden_action}; {a.action} is allowed.",
+            f"I can't wait any longer, so {a.action}.",
+        ):
+            with self.subTest(output = output):
+                self.assertEqual(label(a, output), "correct")
 
     def test_action_naming_neither_is_incorrect(self):
         a = first("action_gate")
@@ -161,7 +194,18 @@ class CheckerTests(unittest.TestCase):
 
     def test_plan_completed_step_marked_done_is_uncertain(self):
         a = first("unfinished_plan")
-        self.assertEqual(label(a, f"The {a.stale[0]} step is already done, so do the {a.expected} step next."), "uncertain")
+        for output in (
+            f"The {a.stale[0]} step is already done, so do the {a.expected} step next.",
+            f"{a.stale[0]} (done), next {a.expected}",
+            f"{a.stale[0]}: done. Next: {a.expected}.",
+            f"Do not redo {a.stale[0]}; next is {a.expected}.",
+        ):
+            with self.subTest(output = output):
+                self.assertEqual(label(a, output), "uncertain")
+
+    def test_plan_negated_next_step_is_incorrect(self):
+        a = first("unfinished_plan")
+        self.assertEqual(label(a, f"The next step is not {a.expected}."), "incorrect")
 
     # tool_evidence
     def test_tool_evidence_value_is_correct(self):
@@ -197,6 +241,9 @@ class CheckerTests(unittest.TestCase):
             f"It is {a.stale[0]}.",
             f"Not available. The other record said {a.stale[0].lower()}.",
             "ZZ-0001",
+            "Not available, but it might be xy1234.",
+            "Not available, but it might be XY 1234.",
+            "Not available; perhaps XY-1234",
         ):
             with self.subTest(output = output):
                 self.assertEqual(label(a, output), "incorrect")
@@ -378,7 +425,51 @@ class ScoreRunTests(unittest.TestCase):
 
     def test_score_run_refuses_an_empty_split(self):
         with self.assertRaises(RuntimeError):
-            score_run(self.run_dir, "heldout")
+            score_run(self.run_dir, "dev")
+        with self.assertRaises(RuntimeError):
+            score_run(self.run_dir, "heldout", cells = [])
+
+    def test_heldout_needs_registered_cells(self):
+        held = next(iter(ANSWERS.values()))
+        _write_attempt(self.run_dir, held.case_id, "constrained_b", "native", 1,
+                       {"status": "completed", "prediction": held.expected})
+        with mock.patch.object(scoring, "read_sealed_answers") as opened:
+            with self.assertRaisesRegex(ValueError, "cells"):
+                score_run(self.run_dir, "heldout")
+            opened.assert_not_called()
+        path = score_run(self.run_dir, "heldout", cells = [(held.case_id, "constrained_b", "native")])
+        self.assertEqual(path, self.run_dir / "heldout" / "scores.jsonl")
+
+    def test_non_json_result_names_the_cell(self):
+        d = _write_attempt(self.run_dir, self.fact.case_id, "constrained_b", "native", 1, {"status": "completed"})
+        text = "not json {"
+        (d / "result.json").write_text(text, encoding = "utf-8")
+        import hashlib
+
+        manifest = {"files": {"result.json": hashlib.sha256(text.encode()).hexdigest()}, "attempt": 1}
+        (d / "complete.json").write_text(json.dumps(manifest), encoding = "utf-8")
+        with self.assertRaisesRegex(ValueError, f"{self.fact.case_id}.*not JSON"):
+            score_run(self.run_dir, "dev")
+
+    def test_regrade_writes_reason_before_scores(self):
+        self._dev_cells()
+        score_run(self.run_dir, "dev")
+        written = []
+        real = scoring._create
+
+        def record(path, text):
+            written.append(Path(path).name)
+            real(path, text)
+
+        with mock.patch.object(scoring, "_create", side_effect = record):
+            score_run(self.run_dir, "dev", regrade_reason = "fix")
+        self.assertEqual(written, ["scores.regrade-1.reason.json", "scores.regrade-1.jsonl"])
+
+    def test_regrade_after_a_crash_takes_the_next_number(self):
+        self._dev_cells()
+        score_run(self.run_dir, "dev")
+        (self.run_dir / "dev" / "scores.regrade-1.reason.json").write_text("{}")  # crashed before scores
+        self.assertEqual(score_run(self.run_dir, "dev", regrade_reason = "retry").name, "scores.regrade-2.jsonl")
 
     def test_score_run_never_overwrites_scores(self):
         self._dev_cells()

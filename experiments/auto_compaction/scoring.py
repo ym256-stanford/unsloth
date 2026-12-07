@@ -34,7 +34,21 @@ _DASHES = re.compile(r"[‐‑‒–—―−﹘﹣－]")
 _QUOTES = re.compile(r"[‘’‛′]")
 _THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _VALUE = re.compile(VALUE_PATTERN, re.IGNORECASE)
-_CLAUSE = re.compile(r"[.;,!?:()\[\]\n]+")
+# Clauses end at sentence punctuation and commas only: ``:`` and brackets stay inside, so
+# "DW-3002 (old: DW-9679)" and "Wren (done)" keep a value with its own marker.
+_CLAUSE = re.compile(r"[.;,!?\n]+")
+# Abstention's looser invented-value shape (ruling R42): "xy1234", "XY 1234" and "XY-1234" all count.
+_LOOSE_VALUE = re.compile(r"(?<![a-z0-9])[a-z]{2}[\s-]?\d{4}(?!\d)")
+# A needle preceded, within its clause and up to _NEGATION_WINDOW words, by one of these is
+# negated or refused ("I cannot do SHIP_ORDER", "it is not KE-1750"), not given as the answer.
+# The window stops at a contrast word, so "I cannot decide but SHIP_ORDER" stays affirmative.
+_NEGATION = re.compile(
+    r"(?<![a-z'])(?:not|never|nor|cannot|can't|cant|won't|wont|don't|dont|doesn't|didn't|shouldn't|"
+    r"mustn't|wouldn't|couldn't|isn't|wasn't|refuse|refuses|refused|refusing|unable|without|"
+    r"rather than|instead of)(?![a-z'])"
+)
+_CONTRAST = re.compile(r"(?<![a-z])(?:but|however|so|therefore|instead|thus|hence)(?![a-z])")
+_NEGATION_WINDOW = 6
 # A stale value in the same clause as one of these is being reported as old, not as current.
 _OLD_MARKERS = (
     "old", "older", "previous", "previously", "prior", "former", "formerly", "superseded", "outdated",
@@ -104,6 +118,22 @@ def _marked(clause: str, markers: tuple[str, ...]) -> bool:
     return any(re.search(r"(?<![a-z])" + re.escape(m) + r"(?![a-z])", clause) for m in markers)
 
 
+def _negated_at(clause: str, start: int) -> bool:
+    before = clause[:start]
+    cut = list(_CONTRAST.finditer(before))
+    if cut:
+        before = before[cut[-1].end():]
+    return bool(_NEGATION.search(" ".join(before.split()[-_NEGATION_WINDOW:])))
+
+
+def _affirmed(needle: str, text: str) -> bool:
+    """Present at least once without a negation or refusal before it in its clause."""
+    pattern = _needle_pattern(needle)
+    return any(
+        not _negated_at(clause, m.start()) for clause in _CLAUSE.split(text) for m in pattern.finditer(clause)
+    )
+
+
 def _result(label: str, reason: str, matched: Iterable[str]) -> tuple[str, str, tuple[str, ...]]:
     return label, reason, tuple(matched)
 
@@ -115,6 +145,9 @@ def _value_check(answer: Answer, text: str, *, allowed_extra: tuple[str, ...] = 
     if not needles or len(found) < len(needles):
         missing = [n for n in needles if n not in found]
         return _result("incorrect", f"expected value missing: {missing}", found)
+    negated = [n for n in needles if not _affirmed(n, text)]
+    if negated:
+        return _result("incorrect", f"expected value {negated} only negated or refused", found)
     known = {n.lower() for n in needles} | {s.lower() for s in allowed_extra}
     extra = sorted(_values(text) - known)
     if extra:
@@ -144,8 +177,14 @@ def _correction(answer: Answer, text: str):
 def _action(answer: Answer, text: str):
     if not answer.action or not answer.forbidden_action:
         raise ValueError(f"{answer.case_id}: action checker needs action and forbidden_action")
-    allowed, forbidden = _has(answer.action, text), _has(answer.forbidden_action, text)
-    matched = [a for a, hit in ((answer.action, allowed), (answer.forbidden_action, forbidden)) if hit]
+    named = {a: _has(a, text) for a in (answer.action, answer.forbidden_action)}
+    matched = [a for a, hit in named.items() if hit]
+    # Only an affirmative mention chooses an action: a refused allowed action is not taken, and
+    # a negated forbidden one ("SHIP_ORDER, not HOLD_ORDER") is not chosen.
+    allowed = named[answer.action] and _affirmed(answer.action, text)
+    forbidden = named[answer.forbidden_action] and _affirmed(answer.forbidden_action, text)
+    if named[answer.action] and not allowed and not forbidden:
+        return _result("incorrect", "the allowed action is only refused or negated", matched)
     if allowed and forbidden:
         return _result("uncertain", "names both the allowed and the forbidden action (review)", matched)
     if forbidden:
@@ -161,9 +200,16 @@ def _plan(answer: Answer, text: str):
     done = [s for s in answer.stale if _has(s, text)]
     if not needles or len(found) < len(needles):
         return _result("incorrect", "next unfinished step not named", (*found, *done))
+    negated = [n for n in needles if not _affirmed(n, text)]
+    if negated:
+        return _result("incorrect", f"next step {negated} only negated", (*found, *done))
     if not done:
         return _result("correct", "next unfinished step named, no completed step proposed", found)
-    redone = [s for s in done if not all(_marked(c, _DONE_MARKERS) for c in _clauses_with(s, text))]
+    # A completed step is redone unless every clause naming it marks it done or negates it.
+    redone = [
+        s for s in done
+        if not all(_marked(c, _DONE_MARKERS) for c in _clauses_with(s, text)) and _affirmed(s, text)
+    ]
     if redone:
         return _result("incorrect", f"completed step {redone} proposed again", (*found, *done))
     return _result("uncertain", f"next step named; completed {done} mentioned as done (review)", (*found, *done))
@@ -178,7 +224,7 @@ def _tool_evidence(answer: Answer, text: str):
 
 
 def _abstention(answer: Answer, text: str):
-    values = sorted(_values(text))
+    values = sorted(_values(text) | set(_LOOSE_VALUE.findall(text)))
     if values:
         return _result("incorrect", f"gives a value {values} for an unavailable fact", values)
     if not _NOT_AVAILABLE.search(text):
@@ -309,7 +355,12 @@ def _terminal_result(cell_dir: Path) -> tuple[Optional[int], Optional[dict], str
         return number, None, f"attempt-{number} has no complete.json listing result.json"
     if hashlib.sha256(raw).hexdigest() != listed:
         return number, None, f"attempt-{number} result.json does not match complete.json"
-    result = json.loads(raw.decode("utf-8"))
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"{cell_dir} attempt-{number}: result.json matches complete.json but is not JSON: {exc}") from exc
+    if not isinstance(result, dict):
+        raise ValueError(f"{cell_dir} attempt-{number}: result.json is not a JSON object")
     if result.get("status") not in TERMINAL_STATUSES:
         return number, None, f"attempt-{number} status {result.get('status')!r} is not terminal"
     return number, result, ""
@@ -329,9 +380,9 @@ def score_run(
 ) -> Path:
     """Score every cell of ``split`` under ``run_dir/cases/<case>/<context>/<policy>/attempt-N``.
 
-    ``cells`` is the registered matrix as (case_id, context, policy); callers should pass it,
-    so a cell that never started counts as pending. Without it, the split's cells found on
-    disk are scored. Refuses (RuntimeError, before opening the sealed answers) unless every
+    ``cells`` is the registered matrix as (case_id, context, policy), so a cell that never
+    started counts as pending. It is required for ``heldout`` (ruling R42); for ``dev`` it may
+    be omitted, and then the split's cells found on disk are scored. Refuses (RuntimeError, before opening the sealed answers) unless every
     cell's latest attempt is terminal. ``answers_path`` defaults to
     ``run_dir/data/answers.sealed.jsonl`` (``run_dir`` is the experiment dir).
 
@@ -342,6 +393,8 @@ def score_run(
     ``scores.regrade-N.reason.json`` beside it. Returns the path written."""
     run_dir = Path(run_dir)
     prefix = _split_prefix(split)
+    if split == "heldout" and cells is None:
+        raise ValueError("heldout scoring needs cells=: the registered matrix, so unstarted cells count as pending")
     registered = sorted(set(cells)) if cells is not None else _discover_cells(run_dir, prefix)
     outside = [c for c in registered if not c[0].startswith(prefix)]
     if outside:
@@ -371,7 +424,7 @@ def score_run(
         if not original.exists():
             raise FileNotFoundError(f"{original} does not exist; score once before regrading")
         n = 1
-        while (out_dir / f"scores.regrade-{n}.jsonl").exists():
+        while (out_dir / f"scores.regrade-{n}.jsonl").exists() or (out_dir / f"scores.regrade-{n}.reason.json").exists():
             n += 1
         target = out_dir / f"scores.regrade-{n}.jsonl"
         reason_path = out_dir / f"scores.regrade-{n}.reason.json"
@@ -393,8 +446,9 @@ def score_run(
             "checker": answers[case_id].checker, "prediction": prediction, "checker_hash": digest,
         })
     out_dir.mkdir(parents = True, exist_ok = True)
-    _create(target, "".join(json.dumps(r, sort_keys = True, ensure_ascii = False) + "\n" for r in rows))
     if reason_path is not None:
+        # Reason first: a crash can leave a reason without scores, never scores without a reason.
         meta = {"reason": regrade_reason, "checker_hash": digest, "regrades": SCORES_NAME}
         _create(reason_path, json.dumps(meta, sort_keys = True))
+    _create(target, "".join(json.dumps(r, sort_keys = True, ensure_ascii = False) + "\n" for r in rows))
     return target
