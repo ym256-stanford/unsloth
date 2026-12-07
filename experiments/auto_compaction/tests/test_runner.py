@@ -3289,7 +3289,10 @@ def _frozen_environment(root: Path, *, split_files: int = 0) -> tuple[dict, runn
     common = {"generation": runner._generation_id(config), "config_hash": config_hash(config)}
     for step in runner.TUNING_ORDER:
         runner._write_record(config, f"{runner.TUNING_DIR}/{step}.json", {"step": step, "winner": winners[step], **common})
-    runner._write_record(config, runner.CONFIRMATION_NAME, {"choice": winners, **common})
+    checkpoints = {f"{c.case_id}/{context}": {"observed": 3, "below_min": False}
+                   for c in runner.read_diagnostic_cases(config, "dev") for context in runner.CONSTRAINED}
+    runner._write_record(config, runner.CONFIRMATION_NAME, {
+        "choice": winners, "native_checkpoints": checkpoints, "invalid_protocol": [], **common})
     runner._write_record(config, runner.PROJECTION_NAME, {
         "fits": True, "heldout_policies": list(config.policies), "matrix": {"native/constrained_a": 24},
         "cuts": [], "projected_hours": 5.0, "remaining_s": 25000.0, "ceiling_hours": 8.0, **common,
@@ -3322,6 +3325,23 @@ class FreezeBase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.raw, self.config, self.model_files = _frozen_environment(self.root)
+        # The harness checkout counts as clean unless a test says otherwise (R57).
+        self.git_status = mock.patch.object(runner, "_harness_porcelain", return_value = "")
+        self.git_status.start()
+        self.addCleanup(self.git_status.stop)
+
+    def edit_confirmation(self, **changes):
+        drive = self.config.durable_root / self.config.experiment_id
+        for side in (self.config.experiment_dir, drive):
+            path = side / runner.CONFIRMATION_NAME
+            record = json.loads(path.read_text())
+            for key, value in changes.items():
+                if key == "observed":
+                    for cell, count in value.items():
+                        record["native_checkpoints"][cell]["observed"] = count
+                else:
+                    record[key] = value
+            path.write_text(json.dumps(record))
 
     def freeze(self, config = None, **kw) -> dict:
         return runner.freeze(config or self.config, commit = kw.pop("commit", FREEZE_COMMIT), **kw)
@@ -3508,6 +3528,81 @@ class FreezeTests(FreezeBase):
             self.freeze()
         self.assertTrue(any("checksum" in p for p in self.check()))
 
+    def test_freeze_refuses_dev_native_cells_below_min_checkpoints_unless_accepted(self):
+        cells = sorted(json.loads((self.config.experiment_dir / runner.CONFIRMATION_NAME).read_text())["native_checkpoints"])
+        self.edit_confirmation(observed = {cells[0]: 2, cells[1]: None})
+        with self.assertRaises(runner.FreezeRefused) as caught:
+            self.freeze()
+        message = str(caught.exception)
+        self.assertIn(f"{cells[0]}/native (2)", message)
+        self.assertIn(f"{cells[1]}/native (None)", message)
+        self.assertIn("--accept-below-min-checkpoints", message)
+        for blank in ("", "   "):
+            with self.subTest(reason = blank), self.assertRaises(runner.FreezeRefused) as caught:
+                self.freeze(accept_below_min = blank)
+            self.assertIn("non-blank", str(caught.exception))
+        for side in self.sides():
+            self.assertFalse((side / "freeze.json").exists())
+        reason = "user, 2026-12-07: 4,096 reaches 2 checkpoints at 13,500 tokens; reported, not regenerated"
+        self.freeze(accept_below_min = reason)
+        checkpoints = self.frozen()["checkpoints"]
+        self.assertEqual(checkpoints["accepted_below_min_reason"], reason)
+        self.assertEqual(checkpoints["dev_native_below_min"], [
+            {"cell": f"{cells[0]}/native", "observed": 2}, {"cell": f"{cells[1]}/native", "observed": None}])
+        self.assertEqual(checkpoints["min_checkpoints"], 3)
+        self.assertEqual(self.check(), [])
+        # Through the CLI: a blank reason is refused, the recorded one is a no-op.
+        path = self.root / "run.json"
+        path.write_text(json.dumps(self.raw))
+        with mock.patch.object(runner, "_checkout_commit", return_value = FREEZE_COMMIT):
+            for value, code in (("  ", 1), (reason, 0)):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    self.assertEqual(runner.main(["freeze", "--config", str(path), "--accept-below-min-checkpoints", value]),
+                                     code, err.getvalue())
+
+    def test_freeze_refuses_invalid_protocol_confirmation_cells_with_no_override(self):
+        bad = ["confirmation:c1/constrained_a/trim"]
+        self.edit_confirmation(invalid_protocol = bad)
+        for accept in (None, "a reason"):
+            with self.subTest(accept = accept), self.assertRaises(runner.FreezeRefused) as caught:
+                self.freeze(accept_below_min = accept)
+            self.assertIn("invalid_protocol", str(caught.exception))
+            self.assertIn(bad[0], str(caught.exception))
+
+    def test_freeze_and_check_refuse_uncommitted_harness_changes(self):
+        for status, fragment in ((" M experiments/auto_compaction/runner.py\n", "uncommitted"),
+                                 ("?? experiments/auto_compaction/new.py\n", "new.py"), (None, "git status")):
+            with self.subTest(status = status), mock.patch.object(runner, "_harness_porcelain", return_value = status):
+                with self.assertRaises(runner.FreezeRefused) as caught:
+                    self.freeze()
+                self.assertIn(fragment, str(caught.exception))
+        self.freeze()
+        with mock.patch.object(runner, "_harness_porcelain", return_value = " M experiments/auto_compaction/scoring.py\n"):
+            problems = self.check()
+        self.assertTrue(any(p.startswith("pins.commit") and "scoring.py" in p for p in problems), problems)
+        self.assertEqual(self.check(), [])
+
+    def test_harness_status_runs_git_on_the_harness_directory(self):
+        self.git_status.stop()
+        run = mock.Mock(return_value = subprocess.CompletedProcess([], 0, stdout = "", stderr = ""))
+        with mock.patch("subprocess.run", run):
+            self.assertEqual(runner._harness_porcelain(), "")
+        self.assertEqual(run.call_args.args[0], ["git", "status", "--porcelain", "--", "experiments/auto_compaction"])
+        self.git_status.start()
+
+    def test_freeze_refuses_a_model_path_with_dotdot(self):
+        snapshot = self.model_files[0].parent
+        sneaky = f"{snapshot}/../UD-Q4_K_XL/m.gguf"
+        for context in runner.CONSTRAINED:
+            path = self.config.experiment_dir / "preflight" / f"{context}.json"
+            record = json.loads(path.read_text())
+            record["llama_server_cmdlines"][0][-1] = sneaky
+            path.write_text(json.dumps(record))
+        with self.assertRaises(runner.FreezeRefused) as caught:
+            self.freeze()
+        self.assertIn("'..'", str(caught.exception))
+
     def test_freeze_cli(self):
         path = self.root / "run.json"
         path.write_text(json.dumps(self.raw))
@@ -3645,6 +3740,8 @@ class FreezeMismatchTests(FreezeBase):
             ("sealed answers", sealed, "data.sealed_answers_sha256", None),
             ("generator target_tokens", None, "data.target_tokens", other_config("diagnostics", "target_tokens", 14000)),
             ("generator seed", None, "data.seed", other_config("diagnostics", "seed", 1)),
+            ("min_checkpoints", None, "diagnostics.min_checkpoints", other_config("diagnostics", "min_checkpoints", 2)),
+            ("gpu_hours_budget", None, "diagnostics.gpu_hours_budget", other_config("diagnostics", "gpu_hours_budget", 9)),
             ("checker", patched(runner.scoring, "checker_hash", lambda: "0" * 64), "checkers.checker_hash", None),
             ("validity source", patched(runner.inspect, "getsource", edited_source), "checkers.validity_source_sha256", None),
             ("summary prompt", prompt_file("SUMMARY_PROMPT_PATH"), "policies.summary_policy_hash", None),

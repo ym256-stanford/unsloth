@@ -4411,6 +4411,49 @@ def _checkout_commit() -> Optional[str]:
     return _git_commit(Path(__file__).resolve().parents[2])
 
 
+HARNESS_DIR = "experiments/auto_compaction"
+
+
+def _harness_porcelain() -> Optional[str]:
+    """``git status --porcelain -- experiments/auto_compaction`` of the checkout (None if git fails):
+    the commit pin means nothing if the harness has uncommitted or untracked changes (R57)."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["git", "status", "--porcelain", "--", HARNESS_DIR], cwd = Path(__file__).resolve().parents[2],
+                             capture_output = True, text = True, timeout = 30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def harness_change_problems() -> list[str]:
+    status = _harness_porcelain()
+    if status is None:
+        return [f"pins.commit: cannot read git status of {HARNESS_DIR}"]
+    if status.strip():
+        changed = [line.strip() for line in status.splitlines() if line.strip()]
+        return [f"pins.commit: {HARNESS_DIR} has uncommitted or untracked changes: {changed[:10]}"]
+    return []
+
+
+def dev_checkpoint_shortfall(config: Config) -> list[dict]:
+    """Every dev Native cell (Native runs once, in the fixed group every tuning step and the
+    confirmation reuse; the confirmation record lists their observed checkpoints) below
+    ``diagnostics.min_checkpoints``, with its count (None when never observed)."""
+    record = _read_record(config, CONFIRMATION_NAME)
+    observed = (record or {}).get("native_checkpoints") if isinstance(record, dict) else None
+    if not isinstance(observed, dict) or not observed:
+        raise ValueError(f"{CONFIRMATION_NAME} records no dev Native checkpoint counts")
+    minimum = config.diagnostics.min_checkpoints
+    out = []
+    for cell in sorted(observed):
+        count = (observed[cell] or {}).get("observed")
+        if not _is_count(count) or count < minimum:
+            out.append({"cell": f"{cell}/native", "observed": count})
+    return out
+
+
 def _gguf_parts(model: Path) -> list[Path]:
     """The file llama-server's ``-m`` names and, for a split GGUF (``-00001-of-0000N.gguf``), every
     part beside it, which llama.cpp loads too."""
@@ -4446,6 +4489,9 @@ def model_file_paths(config: Config) -> list[Path]:
         cmd = [str(arg) for arg in cmdlines[0]]
         problems += [f"{path.name}: {p}" for p in model_revision_problems(cmd, revision = config.model.revision)]
         model = _flag_value(cmd, ("-m", "--model"))
+        for flag, value in (("-m", model), ("--mmproj", _flag_value(cmd, ("--mmproj", "-mm")))):
+            if value and ".." in PurePosixPath(value).parts:
+                problems.append(f"{path.name}: {flag} {value} has a '..' component")
         if model and config.model.gguf_variant not in model.split(f"/snapshots/{config.model.revision}/", 1)[-1]:
             problems.append(f"{path.name}: -m {model} is not the {config.model.gguf_variant} variant")
         loaded.add((model, _flag_value(cmd, ("--mmproj", "-mm"))))
@@ -4549,7 +4595,7 @@ def _get_path(tree: Any, path: str) -> Any:
     return tree
 
 
-def _freeze_sections(config: Config, commit: Optional[str], *, model: Optional[dict] = None) -> tuple[dict, dict[str, str], list[Path]]:
+def _freeze_sections(config: Config, commit: Optional[str], *, accepted_reason: Optional[str] = None) -> tuple[dict, dict[str, str], list[Path]]:
     """freeze.json's content recomputed from disk now, the fields that could not be computed (and
     why), and the model files hashed. The model files are hashed exactly once here (R53)."""
     paths: list[Path] = []
@@ -4574,6 +4620,11 @@ def _freeze_sections(config: Config, commit: Optional[str], *, model: Optional[d
         ("pins.commit", commit_pin),
         ("pins.requirements_lock_sha256", lambda: _sha256_file(REQUIREMENTS_LOCK_PATH)),
         ("pins.config_hash", lambda: config_hash(config)),
+        ("diagnostics", lambda: {"min_checkpoints": config.diagnostics.min_checkpoints,
+                                 "gpu_hours_budget": config.diagnostics.gpu_hours_budget}),
+        ("checkpoints", lambda: {"min_checkpoints": config.diagnostics.min_checkpoints,
+                                 "dev_native_below_min": dev_checkpoint_shortfall(config),
+                                 "accepted_below_min_reason": accepted_reason}),
         ("exclusion_rule", lambda: EXCLUSION_RULE),
         ("scope", lambda: _freeze_scope(config)),
     ]
@@ -4656,7 +4707,7 @@ def _durable_record(config: Config, name: str, what: str) -> dict:
     return local
 
 
-def _freeze_preconditions(config: Config) -> None:
+def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = None) -> None:
     """Refuse unless development is complete, durable and of this generation and config, Full's
     fit is recorded, and the projection says the (post-cut) held-out matrix fits (R54)."""
     if config.durable_root is None:
@@ -4678,6 +4729,21 @@ def _freeze_preconditions(config: Config) -> None:
         raise FreezeRefused(f"the tuning winners {winners} are not candidates: {exc}") from exc
     if records["confirmation"].get("choice") != winners:
         raise FreezeRefused(f"the confirmation ran at {records['confirmation'].get('choice')}, not the tuning winners {winners}")
+    invalid = records["confirmation"].get("invalid_protocol")
+    if not isinstance(invalid, list):
+        raise FreezeRefused(f"{CONFIRMATION_NAME} has no invalid_protocol list")
+    if invalid:
+        raise FreezeRefused(f"the confirmation has {len(invalid)} invalid_protocol cell(s), which no override "
+                            f"accepts (R55): {invalid}; each cell's validity.json says why")
+    try:
+        short = dev_checkpoint_shortfall(config)
+    except ValueError as exc:
+        raise FreezeRefused(str(exc)) from exc
+    if short and accept_below_min is None:
+        listed = ", ".join(f"{c['cell']} ({c['observed']})" for c in short)
+        raise FreezeRefused(f"dev Native cells below {config.diagnostics.min_checkpoints} observed checkpoints: {listed}. "
+                            "Regenerate under a new experiment_id, or freeze with --accept-below-min-checkpoints "
+                            "\"<reason>\" (R55)")
     if projection.get("fits") is not True:
         raise FreezeRefused(f"{PROJECTION_NAME} says the held-out matrix does not fit the budget even after its cuts "
                             f"{[c.get('cut') for c in projection.get('cuts') or []]}: bring it to the user")
@@ -4700,7 +4766,7 @@ def _freeze_preconditions(config: Config) -> None:
                             f"the config says seed {d.seed} target {d.target_tokens}")
 
 
-def freeze(config: Config, *, commit: Optional[str] = None) -> dict:
+def freeze(config: Config, *, commit: Optional[str] = None, accept_below_min: Optional[str] = None) -> dict:
     """``runner freeze``: pin everything a held-out run depends on in ``freeze/freeze.json``.
 
     Refuses (FreezeRefused) unless every tuning step and the confirmation pass are recorded and
@@ -4709,9 +4775,14 @@ def freeze(config: Config, *, commit: Optional[str] = None) -> dict:
     written, before the local one. The same content again is a no-op (or restores a missing side
     from the other, byte for byte); other content raises FreezeMismatch naming every differing
     field. A side holding freeze.json without complete.json never froze and is overwritten."""
+    if accept_below_min is not None and not accept_below_min.strip():
+        raise FreezeRefused("--accept-below-min-checkpoints needs a non-blank reason")
     _require_mounted(config.durable_root)
-    _freeze_preconditions(config)
-    content, failed, paths = _freeze_sections(config, commit)
+    changes = harness_change_problems()
+    if changes:
+        raise FreezeRefused("; ".join(changes))
+    _freeze_preconditions(config, accept_below_min = accept_below_min)
+    content, failed, paths = _freeze_sections(config, commit, accepted_reason = accept_below_min)
     if failed:
         raise FreezeRefused("; ".join(f"{field}: {why}" for field, why in failed.items()))
     text = json.dumps(content, sort_keys = True, indent = 1, ensure_ascii = False)
@@ -4769,7 +4840,9 @@ def check_freeze(config: Config, *, commit: Optional[str] = None) -> list[str]:
     if len(set(texts)) > 1:
         return ["the local and Drive freeze.json differ"]
     frozen = json.loads(texts[0])
-    now, failed, _ = _freeze_sections(config, commit)
+    problems += harness_change_problems()
+    reason = _get_path(frozen, "checkpoints.accepted_below_min_reason")
+    now, failed, _ = _freeze_sections(config, commit, accepted_reason = reason if isinstance(reason, str) else None)
     for field, why in failed.items():
         problems.append(f"{field}: cannot recompute: {why}")
         if field == "pins":
@@ -4780,9 +4853,9 @@ def check_freeze(config: Config, *, commit: Optional[str] = None) -> list[str]:
     return problems + freeze_diff(frozen, now)
 
 
-def freeze_cli(config: Config) -> int:
+def freeze_cli(config: Config, *, accept_below_min: Optional[str] = None) -> int:
     try:
-        result = freeze(config)
+        result = freeze(config, accept_below_min = accept_below_min)
     except FreezeRefused as exc:
         print(f"freeze refused: {exc}", file = sys.stderr)
         return 1
@@ -4937,6 +5010,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command.add_argument("--resume", action = "store_true")
             command.add_argument("--base-url", default = None)
             command.add_argument("--capture-log", default = None)
+        if name == "freeze":
+            command.add_argument("--accept-below-min-checkpoints", default = None, metavar = "REASON",
+                                 help = "freeze although dev Native cells are below min_checkpoints; the reason is recorded")
         if name == "preflight":
             command.add_argument("--base-url", default = None)
             command.add_argument("--context", choices = CONSTRAINED, default = None)
@@ -4978,7 +5054,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config, calibrate = args.calibrate, fit_full = args.full_fit, base_url = args.base_url
         )
     if args.command == "freeze":
-        return freeze_cli(config)
+        return freeze_cli(config, accept_below_min = args.accept_below_min_checkpoints)
     if args.command == "run":
         return run_cli(
             config, suite = args.suite, split = args.split, resume = args.resume, base_url = args.base_url,
