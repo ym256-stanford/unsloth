@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import hashlib
 import io
 import json
 import re
@@ -86,7 +87,7 @@ def sample_config() -> dict:
             "gpu_name": "A100",
             "gpu_compute_capability": "8.0",
         },
-        "diagnostics": {"seed": 3407, "target_tokens": 13500, "min_checkpoints": 3},
+        "diagnostics": {"seed": 3407, "target_tokens": 13500, "min_checkpoints": 3, "gpu_hours_budget": 8},
     }
 
 
@@ -336,7 +337,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(config.contexts["constrained_a"].prompt_budget, 1536)
         # Day 3 runs under its own id (R43); Day 2's day2-smoke records never resume under it.
         self.assertEqual(config.experiment_id, "day3-diagnostics")
-        self.assertEqual(config.diagnostics, runner.DiagnosticsConfig(seed = 3407, target_tokens = 13500, min_checkpoints = 3))
+        self.assertEqual(config.diagnostics, runner.DiagnosticsConfig(
+            seed = 3407, target_tokens = 13500, min_checkpoints = 3, gpu_hours_budget = 8.0))
 
 
 class OfflineImportTests(unittest.TestCase):
@@ -2266,7 +2268,7 @@ class DiagnosticsConfigTests(unittest.TestCase):
     def test_diagnostics_section_is_validated(self):
         self.assertEqual(
             validate_config(sample_config()).diagnostics,
-            runner.DiagnosticsConfig(seed = 3407, target_tokens = 13500, min_checkpoints = 3),
+            runner.DiagnosticsConfig(seed = 3407, target_tokens = 13500, min_checkpoints = 3, gpu_hours_budget = 8.0),
         )
         raw = sample_config()
         del raw["diagnostics"]
@@ -2275,7 +2277,8 @@ class DiagnosticsConfigTests(unittest.TestCase):
         raw["diagnostics"]["extra"] = 1
         self.assertRejected(raw, "diagnostics: unknown key")
         for key, bad in (("seed", True), ("seed", -1), ("seed", "3407"), ("target_tokens", 13500.0),
-                         ("min_checkpoints", 0), ("min_checkpoints", True)):
+                         ("min_checkpoints", 0), ("min_checkpoints", True), ("gpu_hours_budget", 0),
+                         ("gpu_hours_budget", True), ("gpu_hours_budget", "8"), ("gpu_hours_budget", -1.5)):
             with self.subTest(key = key, bad = bad):
                 raw = sample_config()
                 raw["diagnostics"][key] = bad
@@ -2294,7 +2297,7 @@ class DiagnosticsConfigTests(unittest.TestCase):
         # cells (matched by config_hash) must stay valid now that run.yaml has the section.
         raw = sample_config()
         other = copy.deepcopy(raw)
-        other["diagnostics"] = {"seed": 1, "target_tokens": 14000, "min_checkpoints": 2}
+        other["diagnostics"] = {"seed": 1, "target_tokens": 14000, "min_checkpoints": 2, "gpu_hours_budget": 3}
         self.assertEqual(config_hash(validate_config(raw)), config_hash(validate_config(other)))
 
 
@@ -2584,3 +2587,505 @@ class FullFitTests(unittest.TestCase):
         self.assertFalse(record["fit"])
         self.assertEqual(record["outcome"]["full"], "dropped")
         self.assertTrue(any("below the longest input" in p for p in record["problems"]), record["problems"])
+
+
+# --- Day 3 Task 4: diagnostic run and coordinate tuning on development ----------------------
+
+FAKE_FULL_WINDOW = 32768
+
+
+def _tuning_config() -> runner.TuningConfig:
+    return validate_config(sample_config()).tuning
+
+
+def _row(case_id, policy, context = "constrained_a", *, label = "incorrect", status = "completed") -> dict:
+    return {"case_id": case_id, "policy": policy, "context": context, "label": label, "status": status,
+            "reason": "", "matched": [], "attempt": 1, "prediction": "x"}
+
+
+def _result_with(correct: int, attempted: int, tokens: int, value) -> dict:
+    rows = [_row(f"diag-dev-c{i}", "trim", label = "correct" if i < correct else "incorrect") for i in range(attempted)]
+    return runner.candidate_result(value, {"trim_k": value}, rows, {"prompt_tokens": tokens, "completion_tokens": 0,
+                                                                  "calls": 1, "calls_with_unknown_usage": 0})
+
+
+class ThinkingStudio(FakeStudio):
+    """Returns reasoning text for one case's final answers: a thinking-off violation."""
+
+    def __init__(self, capture_log: Path, marker: str):
+        super().__init__(capture_log)
+        self.marker = marker
+
+    def stream_completion(self, payload, **kw):
+        result = super().stream_completion(payload, **kw)
+        text = json.dumps(payload.get("messages"))
+        if self.marker in text and payload.get("context_overflow") == "error" and not result.error:
+            return dataclasses.replace(result, reasoning = "Let me think about this.")
+        return result
+
+
+class TuningPlanTests(unittest.TestCase):
+    def test_tuning_steps_follow_fixed_order_and_fix_earlier_winners(self):
+        self.assertEqual(runner.TUNING_ORDER, ("trim_k", "recent_turns", "summary_allocations", "summary_thresholds"))
+        tuning = _tuning_config()
+        first = runner.tuning_candidates(tuning, "trim_k", {})
+        self.assertEqual(first, [
+            {"trim_k": "one_group", "recent_turns": 1, "summary_allocations": 256, "summary_thresholds": 0.75},
+            {"trim_k": "half_evictable", "recent_turns": 1, "summary_allocations": 256, "summary_thresholds": 0.75},
+        ])
+        # Earlier winners stay fixed; later keys stay at their first candidate.
+        second = runner.tuning_candidates(tuning, "recent_turns", {"trim_k": "half_evictable"})
+        self.assertEqual([c["recent_turns"] for c in second], [1, 3])
+        self.assertTrue(all(c["trim_k"] == "half_evictable" and c["summary_allocations"] == 256 for c in second))
+        last = runner.tuning_candidates(
+            tuning, "summary_thresholds", {"trim_k": "one_group", "recent_turns": 3, "summary_allocations": 512}
+        )
+        self.assertEqual([(c["recent_turns"], c["summary_allocations"], c["summary_thresholds"]) for c in last],
+                         [(3, 512, 0.75), (3, 512, 0.9)])
+        with self.assertRaises(ValueError):
+            runner.tuning_candidates(tuning, "summary_allocations", {"trim_k": "one_group"})  # M not chosen yet
+        # replay_tuning: None keeps Day 2's first candidates; a choice overrides single keys only.
+        self.assertEqual(replay_tuning(tuning), replay_tuning(tuning, None))
+        picked = replay_tuning(tuning, {"recent_turns": 3})
+        self.assertEqual((picked.recent, picked.k_mode, picked.allocation, picked.threshold), (3, "one_group", 256, 0.75))
+        for bad in ({"recent_turns": 2}, {"system_prefix_reserve": 256}):
+            with self.subTest(bad = bad), self.assertRaises(ValueError):
+                replay_tuning(tuning, bad)
+
+    def test_step_reruns_only_affected_policies(self):
+        config = validate_config(sample_config())
+        cases = diagnostic_cases(3407, "dev")[0]
+        expected = {
+            "trim_k": {"trim", "mask"}, "recent_turns": {"mask", "summary"},
+            "summary_allocations": {"summary"}, "summary_thresholds": {"summary"},
+        }
+        counts = {"trim_k": 20, "recent_turns": 20, "summary_allocations": 16, "summary_thresholds": 16}
+        winners: dict = {}
+        for step in runner.TUNING_ORDER:
+            with self.subTest(step = step):
+                groups = runner.dev_stage_plan(config, cases, winners, step, full_included = True)
+                candidates = [g for g in groups if g["run"] != runner.FIXED_RUN]
+                self.assertEqual([g["run"] for g in candidates],
+                                 [f"{step}/{v}" for v in getattr(config.tuning, step)])
+                self.assertEqual({p for g in candidates for _, _, p in g["cells"]}, expected[step])
+                self.assertEqual(sum(len(g["cells"]) for g in candidates), counts[step])
+                # Native and Full run once, with the first step, and are reused afterwards.
+                fixed = [g for g in groups if g["run"] == runner.FIXED_RUN]
+                self.assertEqual(len(fixed), 1 if step == "trim_k" else 0)
+                if fixed:
+                    self.assertEqual({p for _, _, p in fixed[0]["cells"]}, {"native", "full"})
+                    self.assertEqual(len(fixed[0]["cells"]), 16)
+            winners[step] = getattr(config.tuning, step)[0]
+        confirmation = runner.dev_stage_plan(config, cases, winners, "confirmation", full_included = True)
+        self.assertEqual([g["run"] for g in confirmation], [runner.CONFIRMATION_RUN])
+        self.assertEqual({p for _, _, p in confirmation[0]["cells"]}, {"trim", "mask", "summary"})
+        self.assertEqual(len(confirmation[0]["cells"]), 18)
+        self.assertEqual(confirmation[0]["choice"], winners)
+
+    def test_mask_runs_only_on_cases_with_a_source_tool_exchange(self):
+        # R35: eligibility comes from the case's actual tool exchange, never from its "tool" tag.
+        tagged, _ = toy_case(tools = False), None
+        tagged = dataclasses.replace(tagged, tags = ("tool",))
+        untagged = dataclasses.replace(toy_case(tools = True), tags = ())
+        self.assertFalse(runner.has_tool_exchange(tagged))
+        self.assertTrue(runner.has_tool_exchange(untagged))
+        cases = diagnostic_cases(3407, "dev")[0]
+        cells = runner.dev_cells(cases, ("mask",))
+        self.assertEqual({c for c, _, _ in cells}, {"diag-dev-oversized_tool-tail-early"})
+        self.assertEqual({ctx for _, ctx, _ in cells}, set(runner.CONSTRAINED))
+
+    def test_tuning_tie_breaks_on_total_cost_then_first_candidate(self):
+        # Higher dev accuracy wins even when it costs more.
+        better = runner.choose([_result_with(1, 4, 100, "one_group"), _result_with(2, 4, 900, "half_evictable")])
+        self.assertEqual((better["index"], better["value"], better["decided_by"]), (1, "half_evictable", "accuracy"))
+        # Equal accuracy (as a fraction: 1/4 == 2/8): the lower total cost wins.
+        cheaper = runner.choose([_result_with(2, 8, 500, "one_group"), _result_with(1, 4, 499, "half_evictable")])
+        self.assertEqual((cheaper["index"], cheaper["decided_by"]), (1, "total_cost"))
+        # Still tied: the first candidate.
+        first = runner.choose([_result_with(1, 4, 500, "one_group"), _result_with(1, 4, 500, "half_evictable")])
+        self.assertEqual((first["index"], first["decided_by"]), (0, "first_candidate"))
+
+    def test_total_cost_counts_every_generation_call_and_every_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ArtifactStore(Path(tmp) / "run", None, experiment_id = "x")
+            failed = store.begin("diag-dev-a", "constrained_a", "summary", case_hash = "h", config_hash = "c")
+            failed.log_call({"purpose": "summary", "step": "update", "usage": {"prompt_tokens": 7, "completion_tokens": 5}})
+            retry = store.begin("diag-dev-a", "constrained_a", "summary", case_hash = "h", config_hash = "c")
+            for purpose, step, usage in (
+                ("count", None, "unknown"),
+                ("summary", "update", {"prompt_tokens": 100, "completion_tokens": 40}),
+                ("summary", "shorten", {"prompt_tokens": 50, "completion_tokens": 20}),
+                ("bookkeeping", None, {"prompt_tokens": 30, "completion_tokens": 3}),
+                ("final", None, {"prompt_tokens": 200, "completion_tokens": 10}),
+            ):
+                retry.log_call({"purpose": purpose, "step": step, "usage": usage, "elapsed_s": 1.5})
+            usage = runner.cell_usage(store, ("diag-dev-a", "constrained_a", "summary"))
+        self.assertEqual(usage["prompt_tokens"], 7 + 100 + 50 + 30 + 200)
+        self.assertEqual(usage["completion_tokens"], 5 + 40 + 20 + 3 + 10)
+        self.assertEqual(usage["total_tokens"], usage["prompt_tokens"] + usage["completion_tokens"])
+        self.assertEqual(usage["calls"], 5)  # the count call is tokenize-only: timed, not priced
+        self.assertEqual(usage["attempts"], 2)
+        self.assertEqual(usage["by_purpose"]["count"]["calls"], 1)
+        self.assertAlmostEqual(usage["elapsed_s"], 7.5)
+
+    def test_terminal_statuses_agree_with_scoring(self):
+        self.assertEqual(set(runner.TERMINAL_STATUSES), set(scoring.TERMINAL_STATUSES))
+
+
+class CellValidityTests(unittest.TestCase):
+    """Day 2's checks, applied to one cell (validity.json)."""
+
+    def setUp(self):
+        self.ctx = validate_config(sample_config()).contexts["constrained_a"]
+        self.case = toy_case(tools = False)
+        self.tuning = replay_tuning(_tuning_config())
+
+    def check(self, cell, case = None):
+        return runner.cell_validity(cell, case = case or self.case, ctx = self.ctx, tuning = self.tuning)
+
+    def test_a_clean_baseline_cell_passes(self):
+        validity = self.check(gcell("toy", "trim", [gcall("final")]))
+        self.assertTrue(validity["passed"], validity)
+        self.assertEqual(validity["failed"], [])
+        self.assertFalse(validity["checks"]["checkpoint_path"]["applies"])
+
+    def test_each_failing_check_is_named(self):
+        thinking = gcall("final")
+        thinking["reasoning"] = "hmm"
+        thread = gcall("final", request = {"messages": [], "thread_id": "t"})
+        recall = gcall("final", captures = [{"messages": [{"role": "user", "content": "<recalled_conversation>x</recalled_conversation>"}]}])
+        uncaptured = gcall("final")
+        uncaptured["capture"] = {"start": None, "end": None}
+        dropped = gcall("bookkeeping", 0, truncation = {"dropped_messages": 2, "fits": True})
+        for name, cell in (
+            ("thinking_off", gcell("toy", "trim", [thinking])),
+            ("baselines_isolated", gcell("toy", "trim", [thread])),
+            ("baselines_isolated", gcell("toy", "summary", [recall])),
+            ("captures_complete", gcell("toy", "trim", [uncaptured])),
+            ("checkpoint_path", gcell("toy", "native", [dropped, gcall("final")])),
+        ):
+            with self.subTest(check = name, policy = cell["policy"]):
+                validity = self.check(cell)
+                self.assertFalse(validity["passed"])
+                self.assertIn(name, validity["failed"])
+
+    def test_tool_text_parity_hashes_the_generation_request_and_middle_leaks_fail(self):
+        case = toy_case(tools = True)
+        tool = next(m for m in case.source if m["role"] == "tool")
+        capped = "head line of the report\n[... omitted ...]\ntail line of the report"
+        evidence = {tool["id"]: {"capped": True, "capped_text": capped,
+                                 "capped_sha256": hashlib.sha256(capped.encode("utf-8")).hexdigest(),
+                                 "omitted_middle": "MIDDLE-DECOY-TEXT-0001", "head_line": "", "tail_line": ""}}
+
+        def final_with(content):
+            messages = [{"role": "assistant", "tool_calls": [{"id": tool["tool_call_id"]}]},
+                        {"role": "tool", "tool_call_id": tool["tool_call_id"], "content": content}]
+            return gcall("final", request = {"messages": messages}, captures = [{"messages": messages}])
+
+        # A count request carrying the uncapped text is fine (it must see it to cap it).
+        count = gcall("count", request = {"messages": [{"role": "tool", "content": "MIDDLE-DECOY-TEXT-0001"}]})
+        ok = self.check(gcell("toy", "full", [count, final_with(capped)], tool_evidence = evidence), case)
+        self.assertTrue(ok["passed"], ok)
+        self.assertEqual(ok["checks"]["tool_text_parity"]["first_generation_tool_sha256"]["sha256"],
+                         [evidence[tool["id"]]["capped_sha256"]])
+        other = self.check(gcell("toy", "full", [final_with("something else")], tool_evidence = evidence), case)
+        self.assertIn("tool_text_parity", other["failed"])
+        leak = self.check(gcell("toy", "full", [final_with(capped + " MIDDLE-DECOY-TEXT-0001")], tool_evidence = evidence), case)
+        self.assertIn("no_uncapped_middle", leak["failed"])
+        # Mask's placeholder is the one other body a tool result may carry, and only for Mask.
+        masked = self.check(gcell("toy", "mask", [final_with(runner.MASK_PLACEHOLDER)], tool_evidence = evidence), case)
+        self.assertTrue(masked["passed"], masked)
+
+    def test_summary_must_stay_within_its_allocation(self):
+        request = [{"role": "system", "content": "summarize"}, {"role": "user", "content": "turns"}]
+        summary = gcall("summary", 3, request = {"messages": request})
+        summary.update(output = "word " * 300, allocation = 256, step = "update", finish_reason = "stop")
+        counts = [
+            gcall("count", request = {"messages": [{"role": "user", "content": ""}]}),
+            gcall("count", request = {"messages": request}),
+            gcall("count", request = {"messages": [{"role": "user", "content": "word " * 300}]}),
+        ]
+        for row, tokens in zip(counts, (4, 900, 304)):
+            row["tokens"] = tokens
+        over = self.check(gcell("toy", "summary", [*counts, summary, gcall("final")]))
+        self.assertIn("summary_within_allocation", over["failed"])
+        counts[2]["tokens"] = 200
+        within = self.check(gcell("toy", "summary", [*counts, summary, gcall("final")]))
+        self.assertTrue(within["passed"], within)
+        cut = dict(summary, finish_reason = "length")
+        self.assertTrue(self.check(gcell("toy", "summary", [*counts, cut], status = "cannot_fit"))["passed"])
+        self.assertIn("summary_within_allocation", self.check(gcell("toy", "summary", [*counts, cut, gcall("final")]))["failed"])
+        mismatched = dict(summary, allocation = 512)
+        self.assertIn("summary_within_allocation", self.check(gcell("toy", "summary", [*counts, mismatched, gcall("final")]))["failed"])
+
+    def test_native_search_no_room_is_a_finding_not_a_failure(self):
+        refusal = [{"role": "user", "content": "q"},
+                   {"role": "assistant", "tool_calls": [{"id": "s1", "function": {"name": runner.STUDIO_SEARCH_TOOL}}]},
+                   {"role": "tool", "tool_call_id": "s1", "content": runner.STUDIO_NO_ROOM_TEXT}]
+        final = gcall("final", truncation = {"checkpoint": {"id": "c"}, "prompt_tokens_after": 1400},
+                      captures = [{"messages": refusal}])
+        validity = self.check(gcell("toy", "native", [final]))
+        self.assertTrue(validity["passed"], validity)
+        self.assertEqual([f["kind"] for f in validity["findings"]], ["native_search_no_room"])
+
+
+class DevRunTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "drive").mkdir()
+        raw = sample_config()
+        raw["runtime_root"] = str(self.root / "run")
+        raw["durable_root"] = str(self.root / "drive")
+        raw["model"]["revision"] = SMOKE_REVISION
+        self.raw = raw
+        self.config = validate_config(raw)
+        with redirect_stdout(io.StringIO()):
+            runner.generate_diagnostics(self.config)
+            runner._write_record(self.config, runner.FULL_FIT_NAME, {
+                "fit": True, "context_length": FAKE_FULL_WINDOW, "load_seconds": 40.0,
+                "outcome": runner.full_fit_outcome(True, []),
+            })
+        self.capture = self.root / "captured_payloads.jsonl"
+        self.studio = FakeStudio(self.capture)  # the notebook loads 2,048 before dev tuning (R46)
+
+    def dev(self, *, resume = True, studio = None) -> int:
+        studio = studio or self.studio
+        # A capture log per invocation, as each notebook session starts one; keeps the fake fast.
+        self.runs = getattr(self, "runs", 0) + 1
+        studio.capture_log = self.root / f"captured_payloads-{self.runs}.jsonl"
+        tuning = runner.DevTuning(self.config, studio, capture_log = studio.capture_log,
+                                  cmdlines = lambda: FAKE_CMDLINE(studio.context_length))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return tuning.execute(resume = resume)
+
+    def result(self, run, case_id, context, policy) -> dict:
+        cell = self.config.experiment_dir / "dev" / run / "cases" / case_id / context / policy
+        return json.loads(sorted(cell.glob("attempt-*"))[-1].joinpath("result.json").read_text())
+
+    def record(self, name) -> dict:
+        return json.loads((self.config.experiment_dir / name).read_text())
+
+    def test_first_step_runs_fixed_cells_scores_dev_and_records_the_choice(self):
+        self.assertEqual(runner.next_dev_stage(self.config), "trim_k")
+        self.assertEqual(self.dev(), 0)
+        record = self.record("tuning/trim_k.json")
+        self.assertEqual(record["key"], "trim_k")
+        self.assertEqual([r["value"] for r in record["results"]], ["one_group", "half_evictable"])
+        self.assertIn(record["winner"], ("one_group", "half_evictable"))
+        self.assertEqual(record["choice"]["trim_k"], record["winner"])
+        for result in record["results"]:
+            self.assertEqual(result["cells"], 10)  # 4 trim x 2 sizes + 1 mask case x 2 sizes
+        self.assertTrue((self.config.durable_root / self.config.experiment_id / "tuning" / "trim_k.json").is_file())
+        # Native ran on the 2,048 and 4,096 loads, Full on its own window; each cell has validity.json.
+        native = self.result("fixed", "diag-dev-early_fact-user-early", "constrained_b", "native")
+        self.assertEqual(native["status"], "completed")
+        attempt = next((self.config.experiment_dir / "dev" / "fixed" / "cases" / "diag-dev-early_fact-user-early"
+                        / "constrained_b" / "native").glob("attempt-*"))
+        validity = json.loads((attempt / "validity.json").read_text())
+        self.assertTrue(validity["passed"], validity["failed"])
+        self.assertIn("validity.json", json.loads((attempt / "complete.json").read_text())["files"])
+        reused = self.result("fixed", "diag-dev-early_fact-user-early", "constrained_b", "full")
+        self.assertEqual(reused["reused_from"], "constrained_a")
+        self.assertIsNone(self.result("trim_k/one_group", "diag-dev-correction-user-late", "constrained_a", "trim").get("score"))
+        scores = (self.config.experiment_dir / "dev" / "trim_k" / "one_group" / "dev" / "scores.jsonl")
+        self.assertEqual(len(scores.read_text().splitlines()), 10)
+        self.assertEqual(runner.next_dev_stage(self.config), "recent_turns")
+
+    def test_later_steps_fix_the_winner_and_rerun_only_affected_policies(self):
+        with mock.patch.object(runner, "choose", lambda results: {"index": 1, "value": results[1]["value"], "decided_by": "test"}):
+            self.assertEqual(self.dev(), 0)
+            self.assertEqual(self.dev(), 0)
+        self.assertEqual(self.record("tuning/trim_k.json")["winner"], "half_evictable")
+        mask = self.result("recent_turns/3", "diag-dev-oversized_tool-tail-early", "constrained_a", "mask")
+        self.assertEqual((mask["tuning"]["k_mode"], mask["tuning"]["recent"], mask["tuning"]["allocation"]),
+                         ("half_evictable", 3, 256))
+        step2 = self.config.experiment_dir / "dev" / "recent_turns"
+        self.assertEqual({p.name for p in step2.glob("*/cases/*/*/*")}, {"mask", "summary"})
+        natives = list((self.config.experiment_dir / "dev").glob("*/cases/*/*/native/attempt-*")) + \
+            list((self.config.experiment_dir / "dev").glob("*/*/cases/*/*/native/attempt-*"))
+        self.assertEqual(len(natives), 8)  # 4 dev cases x 2 sizes, once
+        self.assertEqual(runner.next_dev_stage(self.config), "summary_allocations")
+
+    def test_invalid_protocol_cell_is_not_scored_as_incorrect(self):
+        probe = next(c.probe for c in diagnostic_cases(3407, "dev")[0] if c.case_id == "diag-dev-correction-user-late")
+        studio = ThinkingStudio(self.capture, probe)
+        self.assertEqual(self.dev(studio = studio), 0)
+        result = self.result("trim_k/one_group", "diag-dev-correction-user-late", "constrained_a", "trim")
+        self.assertEqual(result["status"], "invalid_protocol")
+        self.assertEqual(result["status_before_validity"], "completed")
+        self.assertIn("thinking_off", result["validity"]["failed"])
+        rows = [json.loads(line) for line in
+                (self.config.experiment_dir / "dev" / "trim_k" / "one_group" / "dev" / "scores.jsonl").read_text().splitlines()]
+        row = next(r for r in rows if r["case_id"] == "diag-dev-correction-user-late" and r["policy"] == "trim"
+                   and r["context"] == "constrained_a")
+        self.assertEqual(row["label"], "not_applicable")
+        first = self.record("tuning/trim_k.json")["results"][0]
+        self.assertIn("diag-dev-correction-user-late/constrained_a/trim", first["invalid_protocol"])
+        self.assertEqual(first["attempted"], first["cells"] - len(first["invalid_protocol"]))
+        self.assertEqual(first["labels"].get("not_applicable", 0), 0)
+
+    def test_run_dev_never_opens_heldout(self):
+        self.saved_heldout = self.root / "heldout-cases.jsonl"
+        shutil.copy(self.config.experiment_dir / "data" / "heldout" / "cases.jsonl", self.saved_heldout)
+        for side in (self.config.experiment_dir, self.config.durable_root / self.config.experiment_id):
+            (side / "data" / "heldout" / "cases.jsonl").unlink()
+        refuse = mock.Mock(side_effect = AssertionError("run must read data/dev only, never generate"))
+        with mock.patch.object(runner, "diagnostic_cases", refuse):
+            for stage in (*runner.TUNING_ORDER, "confirmation"):
+                with self.subTest(stage = stage):
+                    self.assertEqual(runner.next_dev_stage(self.config), stage)
+                    self.assertEqual(self.dev(), 0)
+        self.assertEqual(runner.next_dev_stage(self.config), "projection")
+        held = _heldout_only_texts()
+        self.assertTrue(held)
+        sent = self.studio.payloads + self.studio.counted
+        self.assertTrue(sent and all(p.get("messages") for p in sent))
+        everything = "\n".join(runner._payload_text(p) for p in sent)  # raw strings, not JSON-escaped
+        self.assertFalse([t for t in held if t in everything])
+        confirmation = self.record("tuning/confirmation.json")
+        self.assertEqual(len([r for r in confirmation["scores"] if r["run"] == "confirmation"]), 18)
+        self.assertTrue(all("label" in r and "reason" in r for r in confirmation["scores"]))
+        self.assertEqual(set(confirmation["native_checkpoints"]),
+                         {f"{c}/{x}" for c in ("diag-dev-early_fact-user-early", "diag-dev-action_gate-non_user-late",
+                                               "diag-dev-correction-user-late", "diag-dev-oversized_tool-tail-early")
+                          for x in runner.CONSTRAINED})
+        self.assertTrue(all(r["same_prediction"] for r in confirmation["repeats_tuning"]), confirmation["repeats_tuning"])
+        parity = confirmation["tool_text_parity_across_cells"]
+        self.assertEqual(set(parity["cells_by_capped_sha256"]),
+                         {f"diag-dev-oversized_tool-tail-early/{x}" for x in runner.CONSTRAINED})
+        self.assertEqual(parity["differs"], [])
+
+        # The projection comes last and reads the held-out cases' structure only (ids, tool exchange).
+        for side in (self.config.experiment_dir, self.config.durable_root / self.config.experiment_id):
+            shutil.copy(self.saved_heldout, side / "data" / "heldout" / "cases.jsonl")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            record = runner.write_projection(self.config)
+        self.assertEqual(record["matrix"]["native/constrained_a"], 24)
+        self.assertEqual(record["matrix"]["mask/constrained_b"], 8)
+        self.assertEqual(record["matrix"]["full/full"], 16 + 2 * 8)
+        self.assertEqual(record["ceiling_hours"], 8.0)
+        self.assertTrue(record["fits"], record)
+        self.assertEqual(record["cuts"], [])
+        self.assertTrue((self.config.durable_root / self.config.experiment_id / "projection.json").is_file())
+        self.assertEqual(runner.next_dev_stage(self.config), "done")
+
+    def test_resume_is_required_to_skip_done_cells_and_scoring_reads_drive_after_a_restart(self):
+        self.assertEqual(self.dev(), 0)
+        calls = len(self.studio.payloads)
+        # A runtime restart: only Drive survives, and the step's record was lost before it was copied.
+        shutil.rmtree(self.config.experiment_dir / "dev")
+        (self.config.experiment_dir / "tuning" / "trim_k.json").unlink()
+        (self.config.durable_root / self.config.experiment_id / "tuning" / "trim_k.json").unlink()
+        self.assertEqual(self.dev(resume = False), 2)
+        self.assertEqual(self.dev(resume = True), 0)
+        self.assertEqual(len(self.studio.payloads), calls)  # nothing ran twice
+        self.assertTrue((self.config.experiment_dir / "tuning" / "trim_k.json").is_file())
+
+    def test_a_wrong_loaded_context_stops_before_generating(self):
+        class StuckStudio(FakeStudio):
+            def load(self, payload, **kw):
+                return {"status": "loaded"}  # stays at 2,048 whatever is asked
+
+        studio = StuckStudio(self.capture)
+        self.assertEqual(self.dev(studio = studio), 1)
+        sizes = {p["max_tokens"] for p in studio.payloads}
+        self.assertTrue(sizes)
+        self.assertFalse(list((self.config.experiment_dir / "dev").glob("*/cases/*/constrained_b/*/attempt-*")) +
+                         list((self.config.experiment_dir / "dev").glob("*/*/cases/*/constrained_b/*/attempt-*")))
+        self.assertFalse((self.config.experiment_dir / "tuning" / "trim_k.json").exists())
+
+    def test_reused_full_cell_keeps_cannot_fit_and_waits_for_a_missing_first(self):
+        cases = {c.case_id: c for c in runner.read_diagnostic_cases(self.config, "dev")}
+        run = runner.DiagnosticRun(self.config, self.studio, capture_log = self.capture,
+                                   cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length),
+                                   run = runner.FIXED_RUN, choice = None, cases = cases)
+        case = cases["diag-dev-early_fact-user-early"]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertFalse(run._reuse_cell(case, "constrained_b", "constrained_a"))  # first never ran
+        self.assertFalse(run.store._attempts(case.case_id, "constrained_b", "full"))
+        attempt = run.store.begin(case.case_id, "constrained_a", "full", case_hash = case_hash(case),
+                                  config_hash = run.config_digest, policy_hash = run._policy_hash("full"))
+        attempt.complete({"status": "cannot_fit", "prediction": None})
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(run._reuse_cell(case, "constrained_b", "constrained_a"))
+        result = self.result("fixed", case.case_id, "constrained_b", "full")
+        self.assertEqual((result["status"], result["reused_from"]), ("cannot_fit", "constrained_a"))
+
+
+class ProjectionTests(unittest.TestCase):
+    def measured(self, seconds = 60.0):
+        rows = []
+        for policy in ("native", "trim", "mask", "summary"):
+            for context in runner.CONSTRAINED:
+                rows.append({"policy": policy, "context": context, "ran": True,
+                             "by_purpose": {"final": {"calls": 1, "elapsed_s": seconds}}})
+        rows.append({"policy": "full", "context": "constrained_a", "ran": True,
+                     "by_purpose": {"final": {"calls": 1, "elapsed_s": seconds}}})
+        rows.append({"policy": "full", "context": "constrained_b", "ran": False, "by_purpose": {}})
+        return rows
+
+    def project(self, seconds, budget = 8.0, spent = 0.0):
+        heldout = [(f"h{i}", i < 8) for i in range(24)]
+        loads = {"constrained_a": [30.0], "constrained_b": [30.0], "full": [60.0]}
+        return runner.project_heldout(
+            measured = self.measured(seconds), loads = loads, wall_s = spent, heldout = heldout,
+            policies = ("native", "trim", "mask", "summary", "full"), budget_hours = budget,
+        )
+
+    def test_projection_multiplies_measured_cell_time_by_the_heldout_matrix(self):
+        record = self.project(10.0)
+        self.assertEqual(record["matrix"], {
+            "native/constrained_a": 24, "native/constrained_b": 24, "trim/constrained_a": 24,
+            "trim/constrained_b": 24, "mask/constrained_a": 8, "mask/constrained_b": 8,
+            "summary/constrained_a": 24, "summary/constrained_b": 24, "full/full": 32,
+        })
+        cells = 24 * 6 + 16 + 32
+        self.assertAlmostEqual(record["projected_s"], cells * 10.0 + 30 + 30 + 60)
+        self.assertTrue(record["fits"])
+        self.assertEqual(record["cuts"], [])
+        self.assertEqual(record["heldout_policies"], ["native", "trim", "mask", "summary", "full"])
+
+    def test_over_budget_cuts_mask_first_and_logs_why_never_a_validity_gate(self):
+        # 192 held-out cells at 150 s plus loads is 8.03 h against 7.59 h left (dev spent 1,470 s);
+        # without Mask's 16 cells it is 7.37 h, which fits.
+        record = self.project(150.0, budget = 8.0)
+        self.assertAlmostEqual(record["spent_s"], 9 * 150.0 + 120)
+        self.assertAlmostEqual(record["projected_before_cuts_s"], 192 * 150.0 + 120)
+        self.assertAlmostEqual(record["projected_s"], 176 * 150.0 + 120)
+        self.assertEqual([c["cut"] for c in record["cuts"]], ["mask"])
+        self.assertIn("exceeds", record["cuts"][0]["reason"])
+        self.assertNotIn("mask", record["heldout_policies"])
+        self.assertTrue(record["fits"])
+        self.assertEqual(record["validity_gates_cut"], [])
+        hopeless = self.project(1000.0)
+        self.assertFalse(hopeless["fits"])
+        self.assertEqual([c["cut"] for c in hopeless["cuts"]], ["mask"])
+        self.assertIn("stop before freeze", hopeless["next_step"])
+
+
+class RunCliTests(unittest.TestCase):
+    setUp = DevRunTests.setUp
+
+    def test_run_cli_dev_no_longer_says_not_implemented(self):
+        path = self.root / "run.json"
+        path.write_text(json.dumps(self.raw))
+        argv = ["run", "--suite", "diagnostic", "--split", "dev", "--config", str(path), "--capture-log", str(self.capture)]
+        err = io.StringIO()
+        with mock.patch.object(runner, "_studio_client", return_value = self.studio), \
+                mock.patch.object(runner, "running_llama_server_cmdlines", lambda: FAKE_CMDLINE(self.studio.context_length)), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = runner.main(argv)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertNotIn("not implemented", err.getvalue())
+        self.assertTrue((self.config.experiment_dir / "tuning" / "trim_k.json").is_file())
+        for argv, fragment in (
+            (["run", "--suite", "diagnostic", "--split", "heldout", "--config", str(path)], "freeze"),
+            (["run", "--suite", "longmemeval", "--split", "dev", "--config", str(path)], "Day 4"),
+        ):
+            with self.subTest(argv = argv):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    self.assertEqual(runner.main(argv), 2)
+                self.assertIn(fragment, err.getvalue())

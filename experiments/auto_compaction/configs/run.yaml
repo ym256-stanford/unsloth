@@ -74,3 +74,6 @@ diagnostics:
   seed: 3407
   target_tokens: 13500
   min_checkpoints: 3          # fewest Native checkpoints a dev case must reach at each size
+  # Day 3's L4 ceiling (user, 2026-12-07). run --split dev writes projection.json, which holds the
+  # projected held-out matrix to what is left of it and applies the spec's cut order (Mask first).
+  gpu_hours_budget: 8

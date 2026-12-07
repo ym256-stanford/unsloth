@@ -41,8 +41,10 @@ from experiments.auto_compaction.datasets import (
     filler_turn,
     smoke_cases,
 )
+from experiments.auto_compaction import scoring
 from experiments.auto_compaction.scoring import SEALED_ANSWERS, answer_record
 from experiments.auto_compaction.policies import (
+    MASK_PLACEHOLDER,
     CannotFit,
     CappedText,
     Counter,
@@ -178,11 +180,14 @@ class EnvironmentConfig:
 @dataclass(frozen = True)
 class DiagnosticsConfig:
     """What ``generate-diagnostics`` builds: the generator's seed and target source length, and
-    the fewest Native checkpoints a development case must reach at each size before freeze."""
+    the fewest Native checkpoints a development case must reach at each size before freeze.
+    ``gpu_hours_budget`` is Day 3's L4 ceiling, which ``projection.json`` holds the projected
+    held-out matrix to (the spec's cut order applies when it does not fit)."""
 
     seed: int
     target_tokens: int
     min_checkpoints: int
+    gpu_hours_budget: float
 
 
 @dataclass(frozen = True)
@@ -442,7 +447,9 @@ def validate_config(raw: Any) -> Config:
         )
     environment = EnvironmentConfig(release, gpu_name.strip(), capability)
 
-    diag_raw = _section(top["diagnostics"], "diagnostics", ("seed", "target_tokens", "min_checkpoints"))
+    diag_raw = _section(
+        top["diagnostics"], "diagnostics", ("seed", "target_tokens", "min_checkpoints", "gpu_hours_budget")
+    )
     diag_seed = _int(diag_raw["seed"], "diagnostics.seed", minimum = 0)
     target_tokens = _int(diag_raw["target_tokens"], "diagnostics.target_tokens", minimum = LATE_WINDOW[1])
     min_checkpoints = _int(diag_raw["min_checkpoints"], "diagnostics.min_checkpoints")
@@ -453,7 +460,10 @@ def validate_config(raw: Any) -> Config:
             f"diagnostics.target_tokens {target_tokens} cannot reach {min_checkpoints} checkpoints at a "
             f"{largest_budget}-token prompt budget (needs >= {min_checkpoints * largest_budget})"
         )
-    diagnostics = DiagnosticsConfig(diag_seed, target_tokens, min_checkpoints)
+    budget_hours = diag_raw["gpu_hours_budget"]
+    if isinstance(budget_hours, bool) or not isinstance(budget_hours, (int, float)) or not budget_hours > 0:
+        raise ConfigError(f"diagnostics.gpu_hours_budget must be a number of GPU-hours > 0, got {budget_hours!r}")
+    diagnostics = DiagnosticsConfig(diag_seed, target_tokens, min_checkpoints, float(budget_hours))
 
     return Config(
         experiment_id = experiment_id,
@@ -1036,7 +1046,6 @@ def check_durable_root(config: Config, *, device = None) -> Path:
 # --- CLI --------------------------------------------------------------------------------
 
 _LATER = {
-    "run": "Day 3",
     "freeze": "Day 3",
 }
 
@@ -1537,7 +1546,9 @@ SMOKE_SCOPES = (*CONSTRAINED, "full")
 # Forced compaction is a Native mechanism; Full has nothing to force.
 _FULL_SKIPS = ("smoke-forced",)
 GOOD_STATUSES = ("completed", "cannot_fit")
-TERMINAL_STATUSES = ("completed", "failed", "cannot_fit", "invalid_protocol")
+# The same terminal set as scoring.TERMINAL_STATUSES (ruling R40). "interrupted" is written only
+# for a cell given up on (Task 6); an attempt that merely has interrupted.json is still pending.
+TERMINAL_STATUSES = ("completed", "failed", "cannot_fit", "invalid_protocol", "interrupted")
 _GENERATIONS = ("bookkeeping", "final", "summary")
 _RECALL_TAG = "<recalled_conversation>"
 _RECALL_BLOCK = re.compile(r"<recalled_conversation>.*?</recalled_conversation>", re.S)
@@ -3145,6 +3156,1053 @@ def full_fit(
     return record
 
 
+# --- diagnostics: development run, coordinate tuning, confirmation and projection -----------
+
+DEV_DIR = "dev"
+TUNING_DIR = "tuning"
+FIXED_RUN = "fixed"  # Native and Full: never tuned, run once with the first step and reused
+CONFIRMATION_RUN = "confirmation"
+CONFIRMATION_NAME = f"{TUNING_DIR}/confirmation.json"
+PROJECTION_NAME = "projection.json"
+STAGES_NAME = f"{DEV_DIR}/stages.jsonl"
+VALIDITY_NAME = "validity.json"
+# The spec's scope cuts, in order, "based on measured feasibility rather than held-out accuracy".
+# Only the first applies to the diagnostic matrix; the other two are LongMemEval (Day 4) cuts.
+SPEC_CUT_ORDER = ("mask", "full_on_longmemeval", "longmemeval_heldout_40_to_25")
+DENOMINATOR_RULE = (
+    "attempted cells: every registered cell of the candidate (both sizes and every affected policy pooled) "
+    "except invalid_protocol ones, which are excluded from numerator and denominator and listed; "
+    "cannot_fit and failed cells count as unsuccessful"
+)
+COST_RULE = (
+    "prompt plus completion tokens of every generation call of the candidate's cells, every attempt "
+    "included: bookkeeping, summary updates, shortens, final answers and retries; count calls are "
+    "tokenize-only and priced at 0"
+)
+
+
+def has_tool_exchange(case: Case) -> bool:
+    """Whether the case's source holds a real tool exchange: an assistant tool call answered by a
+    tool result. Mask eligibility reads this, never the case's tags (ruling R35)."""
+    calls = {
+        call.get("id") for m in case.source if m.get("role") == "assistant" for call in m.get("tool_calls") or []
+    }
+    return any(m.get("role") == "tool" and m.get("tool_call_id") in calls for m in case.source)
+
+
+def dev_cells(cases: Sequence[Case], policies: Sequence[str]) -> list[tuple[str, str, str]]:
+    """``(case_id, context, policy)`` for ``policies`` over ``cases`` at both constrained sizes.
+    Mask runs only where the case has a source tool exchange."""
+    return [
+        (case.case_id, context, policy)
+        for policy in policies
+        for case in cases
+        if policy != "mask" or has_tool_exchange(case)
+        for context in CONSTRAINED
+    ]
+
+
+def tuning_candidates(tuning: TuningConfig, step: str, winners: dict) -> list[dict]:
+    """One complete choice per candidate of ``step``: earlier keys at their winners, ``step`` at
+    the candidate, later keys at their first candidate."""
+    index = TUNING_ORDER.index(step)
+    missing = [key for key in TUNING_ORDER[:index] if key not in winners]
+    if missing:
+        raise ValueError(f"step {step} needs the winners of {', '.join(missing)} first")
+    out = []
+    for value in getattr(tuning, step):
+        choice = {}
+        for position, key in enumerate(TUNING_ORDER):
+            if key == step:
+                choice[key] = value
+            elif position < index:
+                choice[key] = winners[key]
+            else:
+                choice[key] = getattr(tuning, key)[0]
+        replay_tuning(tuning, choice)  # every value must be one of its key's candidates
+        out.append(choice)
+    return out
+
+
+def step_policies(step: str, policies: Sequence[str]) -> tuple[str, ...]:
+    return tuple(p for p in TUNING_AFFECTS[step] if p in policies)
+
+
+def _final_policy_step(policy: str, policies: Sequence[str]) -> Optional[str]:
+    """The last tuning step that changes ``policy``: its winning run already used the final choice."""
+    steps = [step for step in TUNING_ORDER if policy in step_policies(step, policies)]
+    return steps[-1] if steps else None
+
+
+def candidate_run(step: str, value: Any) -> str:
+    name = str(value)
+    if not _SLUG.match(name):
+        raise ValueError(f"candidate {value!r} of {step} is not a safe directory name")
+    return f"{step}/{name}"
+
+
+def dev_stage_plan(
+    config: Config, cases: Sequence[Case], winners: dict, stage: str, *, full_included: bool
+) -> list[dict]:
+    """The run groups of one development stage, each ``{"run", "choice", "cells"}`` with its own
+    artifact directory ``dev/<run>/``. A tuning step reruns only the policies its key affects,
+    for both candidates; the first step also runs the ``fixed`` group (Native, and Full when it
+    fits), which every later stage reuses. ``confirmation`` reruns the tuned policies at the
+    winning choice."""
+    policies = config.policies
+    if stage == "confirmation":
+        missing = [key for key in TUNING_ORDER if key not in winners]
+        if missing:
+            raise ValueError(f"confirmation needs every tuning step first; missing {', '.join(missing)}")
+        tuned = [p for p in TUNED_POLICIES if p in policies]
+        return [{"run": CONFIRMATION_RUN, "choice": {k: winners[k] for k in TUNING_ORDER}, "cells": dev_cells(cases, tuned)}]
+    if stage not in TUNING_ORDER:
+        raise ValueError(f"not a development run stage: {stage!r}")
+    groups = []
+    if stage == TUNING_ORDER[0]:
+        fixed = ["native"] + (["full"] if full_included and "full" in policies else [])
+        groups.append({"run": FIXED_RUN, "choice": None, "cells": dev_cells(cases, fixed)})
+    affected = step_policies(stage, policies)
+    for choice in tuning_candidates(config.tuning, stage, winners):
+        groups.append({"run": candidate_run(stage, choice[stage]), "choice": choice, "cells": dev_cells(cases, affected)})
+    return groups
+
+
+def _read_record(config: Config, name: str) -> Optional[Any]:
+    """A record under the experiment directory, local first, then Drive's copy."""
+    sides = [config.experiment_dir / name]
+    if config.durable_root is not None:
+        sides.append(Path(config.durable_root) / config.experiment_id / name)
+    for path in sides:
+        data = _read_json(path)
+        if data is not None:
+            return data
+    return None
+
+
+def tuning_winners(config: Config) -> dict:
+    """The winners of the tuning steps recorded so far, in order."""
+    winners = {}
+    for step in TUNING_ORDER:
+        record = _read_record(config, f"{TUNING_DIR}/{step}.json")
+        if not isinstance(record, dict) or "winner" not in record:
+            break
+        winners[step] = record["winner"]
+    return winners
+
+
+def next_dev_stage(config: Config) -> str:
+    """The first development stage without its record: a tuning step (``tuning/<step>.json``),
+    then ``confirmation`` (``tuning/confirmation.json``), then ``projection`` (``projection.json``),
+    else ``done``."""
+    for step in TUNING_ORDER:
+        if not isinstance(_read_record(config, f"{TUNING_DIR}/{step}.json"), dict):
+            return step
+    if not isinstance(_read_record(config, CONFIRMATION_NAME), dict):
+        return "confirmation"
+    if not isinstance(_read_record(config, PROJECTION_NAME), dict):
+        return "projection"
+    return "done"
+
+
+def full_plan(config: Config) -> tuple[bool, Optional[int], str]:
+    """Whether Full has dev cells, at which window, and why: full_fit.json decides (Task 3)."""
+    if "full" not in config.policies:
+        return False, None, "full is not a configured policy"
+    record = _read_record(config, FULL_FIT_NAME)
+    if not isinstance(record, dict):
+        raise ValueError(f"{FULL_FIT_NAME} is missing: run generate-diagnostics --full-fit before dev tuning")
+    outcome = record.get("outcome") or {}
+    if outcome.get("full") != "included" or record.get("fit") is not True:
+        return False, None, f"Full dropped by {FULL_FIT_NAME}: {outcome.get('rule') or record.get('problems')}"
+    size = record.get("context_length")
+    if not _is_count(size):
+        raise ValueError(f"{FULL_FIT_NAME} has no integer context_length")
+    return True, size, f"Full included at {size} ({FULL_FIT_NAME})"
+
+
+def dev_store(config: Config, run: str) -> ArtifactStore:
+    """``dev/<run>/cases/<case>/<context>/<policy>/attempt-N``, the Day 2 layout (ruling R31) under
+    one directory per run group, mirrored on Drive at the same relative path."""
+    return ArtifactStore(
+        config.experiment_dir / DEV_DIR / run, config.durable_root,
+        experiment_id = f"{config.experiment_id}/{DEV_DIR}/{run}",
+    )
+
+
+# --- per-cell validity: Day 2's checks applied to one cell --------------------------------------
+
+
+def _sha(text: Any) -> str:
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def _tool_messages(payload: Any) -> list[dict]:
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    return [m for m in messages if isinstance(m, dict) and m.get("role") == "tool"] if isinstance(messages, list) else []
+
+
+def _middle_needles(case: Case, evidence: dict) -> list[str]:
+    """Text only the capped-away middle of a tool result holds: the gate's centre slice plus every
+    line of 24+ characters that is neither in the capped text nor anywhere else in the case. Any
+    of these in a generation request or a captured payload is a leak (the decoy lives there)."""
+    needles: list[str] = []
+    for message_id, entry in evidence.items():
+        if not entry.get("capped"):
+            continue
+        original = next((str(m.get("content") or "") for m in case.source if m.get("id") == message_id), "")
+        others = "\n".join(str(m.get("content") or "") for m in case.source if m.get("id") != message_id)
+        capped = entry.get("capped_text") or ""
+        if entry.get("omitted_middle"):
+            needles.append(entry["omitted_middle"])
+        for line in original.split("\n"):
+            text = line.strip()
+            if len(text) >= 24 and text not in capped and text not in others and text not in needles:
+                needles.append(text)
+    return needles
+
+
+def _natural_checkpoints(cell: dict) -> int:
+    """Check 1's natural reset: checkpoint_started with archived messages and the checkpoint key, not forced."""
+    count = 0
+    for row in _calls(cell, "bookkeeping"):
+        t = row.get("context_truncation") or {}
+        forced = bool((row.get("request") or {}).get("compact_context"))
+        if t.get("checkpoint_started") is True and _int0(t.get("archived_messages")) > 0 and "checkpoint" in t and not forced:
+            count += 1
+    return count
+
+
+def _summary_problems(cell: dict, ctx: ContextConfig, tuning: Optional[ReplayTuning], answered: bool) -> tuple[list[str], list[dict]]:
+    counts = _calls(cell, "count")
+
+    def counted(messages: Any) -> Optional[int]:
+        found = [r.get("tokens") for r in counts if (r.get("request") or {}).get("messages") == messages]
+        return found[-1] if found and _is_count(found[-1]) else None
+
+    empty = counted([{"role": "user", "content": ""}])
+    rows = _calls(cell, "summary")
+    problems, calls = [], []
+    for index, row in enumerate(rows):
+        where = f"summary call {row.get('call_id')} (round {row.get('round')})"
+        tokens = counted((row.get("request") or {}).get("messages"))
+        info = {**_where(cell, row), "request_tokens": tokens, "allocation": row.get("allocation"), "step": row.get("step")}
+        if row.get("error"):
+            problems.append(f"{where}: error {row.get('error')}")
+        if row.get("finish_reason") == "length" and answered:
+            # Summary itself ends a cut summary as cannot_fit; in a completed cell it must not happen.
+            problems.append(f"{where}: cut at max_tokens")
+        if tokens is None or tokens > ctx.prompt_budget:
+            problems.append(f"{where}: request counted {tokens}, not within the {ctx.prompt_budget}-token budget")
+        if tuning is not None and row.get("allocation") != tuning.allocation:
+            problems.append(f"{where}: allocation {row.get('allocation')}, but this cell's tuning is {tuning.allocation}")
+        accepted = index + 1 >= len(rows) or rows[index + 1].get("step") != "shorten"
+        if accepted and answered:
+            output = counted([{"role": "user", "content": row.get("output") or ""}])
+            used = output - empty if output is not None and empty is not None else None
+            info["summary_tokens"] = used
+            limit = tuning.allocation if tuning is not None else row.get("allocation")
+            if used is None:
+                problems.append(f"{where}: the kept summary was never counted")
+            elif _is_count(limit) and used > limit:
+                problems.append(f"{where}: kept summary is {used} tokens, over its {limit}-token allocation")
+        calls.append(info)
+    return problems, calls
+
+
+def cell_validity(cell: dict, *, case: Case, ctx: ContextConfig, tuning: Optional[ReplayTuning]) -> dict:
+    """Day 2's validity checks for one cell (``cell`` in ``collect_smoke_evidence``'s shape): the
+    checkpoint path (Native), baselines isolated, captures complete, thinking off, tool text
+    parity (the generation requests, never a count request: ruling R32), no uncapped middle,
+    Summary within its allocation. ``native_search_no_room`` is recorded as a finding, not a
+    failure. A cell failing any applicable check is ``invalid_protocol``."""
+    policy = cell["policy"]
+    result = _result(cell)
+    status = result.get("status")
+    answered = status == "completed"
+    generations = _calls(cell, *_GENERATIONS)
+    checks: dict[str, dict] = {}
+    findings: list[dict] = []
+
+    def put(name: str, problems: list, *, applies: bool = True, **detail) -> None:
+        checks[name] = {"applies": applies, "passed": not problems, "problems": problems, **detail}
+
+    if policy == "native":
+        without = [
+            {**_where(cell, row), "truncation": row.get("context_truncation")}
+            for row in generations if _dropped_without_checkpoint(row.get("context_truncation"))
+        ]
+        put("checkpoint_path", [f"{len(without)} generation(s) dropped messages without a checkpoint"] if without else [],
+            without_checkpoint = without)
+        put("baselines_isolated", [], applies = False)
+    else:
+        put("checkpoint_path", [], applies = False)
+        violations = []
+        for row in cell.get("calls") or []:
+            request = row.get("request") or {}
+            for key in ("thread_id", "session_id"):
+                if key in request:
+                    violations.append({**_where(cell, row), "problem": f"request carried {key}"})
+            for capture in row.get("captures") or []:
+                if _RECALL_TAG in _payload_text(capture.get("payload")):
+                    violations.append({**_where(cell, row), "problem": f"captured payload holds {_RECALL_TAG}"})
+        put("baselines_isolated", [v["problem"] for v in violations], violations = violations)
+
+    captures = _check_captures(cell.get("context") or "", [cell])["detail"]
+    problems = [f"{m.get('purpose')} call {m.get('call_id')}: {m.get('problem') or 'captures ' + str(m.get('captures'))}"
+                for m in captures["mismatches"]]
+    if answered and not captures["generation_calls"]:
+        problems.append("no generation call to check")
+    put("captures_complete", problems, **captures)
+
+    thinking = _check_thinking(cell.get("context") or "", [cell])["detail"]
+    problems = [p.get("problem") for p in thinking["problems"] if p.get("call_id") is not None or answered]
+    put("thinking_off", problems, generation_calls = thinking["generation_calls"])
+
+    evidence = result.get("tool_evidence") or {}
+    if has_tool_exchange(case):
+        capped = {e.get("capped_sha256") for e in evidence.values()}
+        allowed = capped | ({_sha(MASK_PLACEHOLDER)} if policy == "mask" else set())
+        problems, first = [], None
+        if not evidence and status not in ("failed", "invalid_protocol"):
+            problems.append("no tool_evidence recorded for a case with a tool exchange")
+        for row in generations:
+            shas = [_sha(m.get("content")) for m in _tool_messages(row.get("request"))]
+            if shas and first is None:
+                first = {"call_id": row.get("call_id"), "purpose": row.get("purpose"), "round": row.get("round"), "sha256": shas}
+            if evidence and any(s not in allowed for s in shas):
+                problems.append(f"{row.get('purpose')} call {row.get('call_id')}: a tool result is not the shared capped text")
+        if answered and policy in ("native", "full") and first is None:
+            problems.append(f"no {policy} generation request carried the tool exchange")
+        put("tool_text_parity", problems, first_generation_tool_sha256 = first, capped_sha256 = sorted(c for c in capped if c))
+    else:
+        put("tool_text_parity", [], applies = False)
+
+    needles = _middle_needles(case, evidence)
+    leaks = []
+    for row in generations:
+        texts = [_payload_text(row.get("request"))] + [_payload_text(x.get("payload")) for x in row.get("captures") or []]
+        if any(n in t for n in needles for t in texts):
+            leaks.append(_where(cell, row))
+    put("no_uncapped_middle", [f"the uncapped middle reached Studio in {len(leaks)} call(s)"] if leaks else [],
+        applies = bool(needles), leaks = leaks, needles = len(needles))
+
+    if policy == "summary":
+        problems, calls = _summary_problems(cell, ctx, tuning, answered)
+        put("summary_within_allocation", problems, summary_calls = calls)
+    else:
+        put("summary_within_allocation", [], applies = False)
+
+    natural = None
+    if policy == "native":
+        finding, why = _no_room_finding(cell, ctx)
+        if finding:
+            findings.append(finding)
+        natural = _natural_checkpoints(cell)
+    failed = [name for name, check in checks.items() if check["applies"] and not check["passed"]]
+    return {
+        "case": cell.get("case"), "context": cell.get("context"), "policy": policy, "status": status,
+        "passed": not failed, "failed": failed, "checks": checks, "findings": findings,
+        "natural_checkpoints": natural, "tuning": dataclasses.asdict(tuning) if tuning else None,
+    }
+
+
+# --- the development run ------------------------------------------------------------------------
+
+
+class DiagnosticRun(CellRunner):
+    """One development run group (``dev/<run>/``): its cells at one tuning choice. Never opens
+    the sealed answers (scored afterwards through ``scoring``); every cell gets ``validity.json``
+    and ends ``invalid_protocol`` when a check fails."""
+
+    # A reused Full cell keeps the terminal status of the cell it reuses: cannot_fit stays
+    # cannot_fit (ruling R32).
+    REUSE_KEEPS = TERMINAL_STATUSES
+
+    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines, run: str,
+                 choice: Optional[dict], cases: dict[str, Case], full_size: Optional[int] = None):
+        super().__init__(config, client, capture_log = capture_log, cmdlines = cmdlines, store = dev_store(config, run))
+        self.run = run
+        self.choice = choice
+        self.cases = cases
+        self.full_size = full_size
+
+    def _choice(self, policy: str) -> Optional[dict]:
+        return self.choice if policy in TUNED_POLICIES else None
+
+    def _policy_hash(self, policy: str) -> Optional[str]:
+        """A tuned policy's attempt matches only the choice it ran with, so a resume never reuses a
+        cell replayed at other settings."""
+        base = policy_hash(policy, self.summary_prompt, self.shorten_prompt)
+        if policy not in TUNED_POLICIES:
+            return base
+        tuning = dataclasses.asdict(replay_tuning(self.config.tuning, self._choice(policy)))
+        return hashlib.sha256(_canonical({"policy_hash": base, "tuning": tuning}).encode("utf-8")).hexdigest()
+
+    def window(self, policy: str, ctx: ContextConfig) -> Optional[int]:
+        return self.full_size if policy == "full" else ctx.context_length
+
+    def _run_cell(self, case: Case, ctx: ContextConfig, policy: str) -> bool:
+        """Check the loaded window is this cell's size before anything is generated (ruling R46)."""
+        size = self.window(policy, ctx)
+        where = {"case": case.case_id, "context": ctx.name, "policy": policy, "run": self.run}
+        try:
+            problems = [] if _is_count(size) else [f"no window known for {policy}"]
+            problems += verify_loaded_status(self.client.status(), context_length = size) if not problems else []
+        except Exception as exc:  # noqa: BLE001 - infrastructure
+            problems = [f"status: {type(exc).__name__}: {exc}"]
+        if problems:
+            self._infra(where, RuntimeError(f"the loaded model is not {size}: {problems}"))
+            return False
+        return super()._run_cell(case, ctx, policy)
+
+    def _finish(self, attempt: Attempt, case: Case, ctx: ContextConfig, policy: str, result: dict) -> None:
+        cell = {"case": case.case_id, "context": ctx.name, "policy": policy, "dir": str(attempt.dir),
+                "result": result, "calls": _load_calls(attempt.dir)}
+        tuning = replay_tuning(self.config.tuning, self._choice(policy)) if policy in TUNED_POLICIES else None
+        validity = cell_validity(cell, case = case, ctx = ctx, tuning = tuning)
+        _write_atomic(attempt.dir / VALIDITY_NAME, json.dumps(validity, sort_keys = True, indent = 1, default = str))
+        result["validity"] = {"passed": validity["passed"], "failed": validity["failed"],
+                              "findings": [f["kind"] for f in validity["findings"]]}
+        result["run"] = self.run
+        if policy == "native":
+            result["natural_checkpoints"] = validity["natural_checkpoints"]
+        if not validity["passed"]:
+            result["status_before_validity"] = result["status"]
+            result["status"] = "invalid_protocol"
+
+    def _reuse_finish(self, attempt: Attempt, case: Case, context: str, source_context: str, result: dict) -> None:
+        source = self.store.completed_attempt(
+            case.case_id, source_context, "full", case_hash = case_hash(case), config_hash = self.config_digest,
+            policy_hash = self._policy_hash("full"),
+        )
+        saved = _read_json(source / VALIDITY_NAME) if source else None
+        passed = isinstance(saved, dict) and saved.get("passed") is True
+        validity = {"case": case.case_id, "context": context, "policy": "full", "reused_from": source_context,
+                    "source": str(source) if source else None, "passed": passed,
+                    "failed": [] if passed else ["reused_source_validity"], "checks": {}, "findings": []}
+        _write_atomic(attempt.dir / VALIDITY_NAME, json.dumps(validity, sort_keys = True, indent = 1, default = str))
+        result["validity"] = {"passed": passed, "failed": validity["failed"], "findings": []}
+        result["run"] = self.run
+        if not passed and result["status"] == "completed":
+            result["status_before_validity"] = "completed"
+            result["status"] = "invalid_protocol"
+
+
+def _restore_durable(store: ArtifactStore, cells: Sequence[tuple[str, str, str]]) -> int:
+    """Copy back to local every completed durable attempt whose local copy is missing (a runtime
+    restart leaves only Drive), verified by its complete.json, so scoring sees what Drive holds
+    (ruling R40). Returns how many attempts were restored."""
+    restored = 0
+    for case_id, context, policy in cells:
+        durable = store._durable_cell(case_id, context, policy)
+        if durable is None or not durable.is_dir():
+            continue
+        for path in sorted(durable.glob("attempt-*")):
+            target = store._cell(case_id, context, policy) / path.name
+            done = _read_json(path / "complete.json")
+            if target.exists() or not isinstance(done, dict) or not _verifies(path, done.get("files") or {}):
+                continue
+            for item in path.rglob("*"):
+                if item.is_symlink():
+                    raise RuntimeError(f"{item} is a symlink; attempt files are copied, never followed")
+            shutil.copytree(path, target)
+            if not _verifies(target, done["files"]):
+                raise RuntimeError(f"restored copy {target} failed checksum verification")
+            restored += 1
+    return restored
+
+
+def _latest_attempt_number(store: ArtifactStore, cell: tuple[str, str, str]) -> Optional[int]:
+    attempts = store._attempts(*cell, local_only = True)
+    return attempts[-1][0] if attempts else None
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding = "utf-8").splitlines() if line.strip()]
+
+
+def _latest_scores(run_dir: Path) -> Optional[Path]:
+    out = run_dir / DEV_DIR
+    regrades = sorted(
+        (int(m.group(1)), p) for p in out.glob("scores.regrade-*.jsonl")
+        if (m := re.match(r"scores\.regrade-(\d+)\.jsonl$", p.name))
+    )
+    if regrades:
+        return regrades[-1][1]
+    original = out / scoring.SCORES_NAME
+    return original if original.exists() else None
+
+
+def score_group(config: Config, store: ArtifactStore, cells: Sequence[tuple[str, str, str]]) -> list[dict]:
+    """Dev scoring through ``scoring.score_run`` only (ruling R40), over the registered cells, after
+    restoring Drive-only attempts. Scores that still name each cell's latest attempt are reused;
+    otherwise a regrade file records why. Each scores file is copied to Drive."""
+    _restore_durable(store, cells)
+    run_dir = store.experiment_dir
+    registered = sorted(set(cells))
+    latest = _latest_scores(run_dir)
+    if latest is not None:
+        rows = _read_jsonl(latest)
+        current = {(r["case_id"], r["context"], r["policy"]): r.get("attempt") for r in rows}
+        if set(current) == set(registered) and all(current[c] == _latest_attempt_number(store, c) for c in registered):
+            return rows
+    path = scoring.score_run(
+        run_dir, "dev", cells = registered, answers_path = config.experiment_dir / SEALED_ANSWERS,
+        regrade_reason = "new attempts since the last dev scoring (resume)" if latest is not None else None,
+    )
+    if config.durable_root is not None:
+        store.require_mounted()
+        for written in [path, *path.parent.glob(path.name.replace(".jsonl", ".reason.json"))]:
+            _write_atomic(store.durable_attempt_dir(written), written.read_text(encoding = "utf-8"))
+    return _read_jsonl(path)
+
+
+def cell_usage(store: ArtifactStore, cell: tuple[str, str, str]) -> dict:
+    """Cost and time of one cell over every attempt (both sides), by call purpose. Tokens are the
+    prompt plus completion of every generation call; count calls are timed, not priced."""
+    usage: dict[str, Any] = {
+        "attempts": 0, "calls": 0, "calls_with_unknown_usage": 0, "prompt_tokens": 0, "completion_tokens": 0,
+        "elapsed_s": 0.0, "by_purpose": {},
+    }
+    for _, path in store._attempts(*cell):
+        usage["attempts"] += 1
+        log = path / "calls.jsonl"
+        if not log.exists():
+            continue
+        for row in _read_jsonl(log):
+            purpose = row.get("purpose") or "unknown"
+            kind = usage["by_purpose"].setdefault(purpose, {"calls": 0, "elapsed_s": 0.0})
+            kind["calls"] += 1
+            elapsed = row.get("elapsed_s")
+            if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+                kind["elapsed_s"] += float(elapsed)
+                usage["elapsed_s"] += float(elapsed)
+            if purpose == "count":
+                continue
+            usage["calls"] += 1
+            tokens = row.get("usage") if isinstance(row.get("usage"), dict) else {}
+            if not all(_is_count(tokens.get(k)) for k in _USAGE_FIELDS):
+                usage["calls_with_unknown_usage"] += 1
+            for key in _USAGE_FIELDS:
+                if _is_count(tokens.get(key)):
+                    usage[key] += tokens[key]
+    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    return usage
+
+
+def _sum_usage(usages: Sequence[dict]) -> dict:
+    keys = ("calls", "calls_with_unknown_usage", "prompt_tokens", "completion_tokens")
+    total = {key: sum(u.get(key, 0) for u in usages) for key in keys}
+    total["total_tokens"] = total["prompt_tokens"] + total["completion_tokens"]
+    return total
+
+
+def _cell_key(row: dict) -> str:
+    return f"{row['case_id']}/{row['context']}/{row['policy']}"
+
+
+def candidate_result(value: Any, choice: Optional[dict], rows: Sequence[dict], cost: dict) -> dict:
+    """One candidate's dev numbers: accuracy over the attempted cells (DENOMINATOR_RULE) and its
+    total cost (COST_RULE)."""
+    invalid = sorted(_cell_key(r) for r in rows if r.get("status") == "invalid_protocol")
+    counted = [r for r in rows if r.get("status") != "invalid_protocol"]
+    correct = sum(1 for r in counted if r.get("label") == "correct")
+    labels: dict[str, int] = {}
+    statuses: dict[str, int] = {}
+    for r in counted:
+        labels[r.get("label")] = labels.get(r.get("label"), 0) + 1
+    for r in rows:
+        statuses[r.get("status")] = statuses.get(r.get("status"), 0) + 1
+    total = dict(cost)
+    total["total_tokens"] = total.get("prompt_tokens", 0) + total.get("completion_tokens", 0)
+    return {
+        "value": value, "choice": choice, "cells": len(rows), "attempted": len(counted), "correct": correct,
+        "accuracy": correct / len(counted) if counted else None, "labels": labels, "statuses": statuses,
+        "invalid_protocol": invalid, "cost": total,
+    }
+
+
+def choose(step_results: Sequence[dict]) -> dict:
+    """The winner: highest dev accuracy (exact fractions, so 1/4 ties 2/8); then the lowest total
+    cost; then the first candidate. A candidate with nothing attempted ranks below any accuracy."""
+    from fractions import Fraction
+
+    def accuracy(result: dict) -> Fraction:
+        return Fraction(result["correct"], result["attempted"]) if result["attempted"] else Fraction(-1)
+
+    best = max(accuracy(r) for r in step_results)
+    tied = [i for i, r in enumerate(step_results) if accuracy(r) == best]
+    decided_by = "accuracy"
+    if len(tied) > 1:
+        cheapest = min(step_results[i]["cost"]["total_tokens"] for i in tied)
+        tied = [i for i in tied if step_results[i]["cost"]["total_tokens"] == cheapest]
+        decided_by = "total_cost" if len(tied) == 1 else "first_candidate"
+    index = tied[0]
+    return {"index": index, "value": step_results[index]["value"], "decided_by": decided_by}
+
+
+def _append_stage(config: Config, record: dict) -> None:
+    """Append one stage run to dev/stages.jsonl (local and Drive): its loads and wall time feed
+    the projection."""
+    local = config.experiment_dir / STAGES_NAME
+    durable = Path(config.durable_root) / config.experiment_id / STAGES_NAME if config.durable_root else None
+    existing = local.read_text(encoding = "utf-8") if local.exists() else (
+        durable.read_text(encoding = "utf-8") if durable is not None and durable.exists() else "")
+    text = existing + json.dumps(record, sort_keys = True, default = str) + "\n"
+    _require_mounted(config.durable_root)
+    _write_atomic(local, text)
+    if durable is not None:
+        _write_atomic(durable, text)
+
+
+def _stage_records(config: Config) -> list[dict]:
+    for path in (config.experiment_dir / STAGES_NAME,
+                 *( [Path(config.durable_root) / config.experiment_id / STAGES_NAME] if config.durable_root else [])):
+        if path.exists():
+            return _read_jsonl(path)
+    return []
+
+
+class DevTuning:
+    """``run --suite diagnostic --split dev``: each invocation runs the next pending stage (a tuning
+    step, then the confirmation pass) to terminal cells, scores them on dev and writes the stage
+    record. Loads each size the stage needs (constrained ones, then Full) and verifies it first."""
+
+    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines = None):
+        self.config = config
+        self.client = client
+        self.capture_log = capture_log
+        self.cmdlines = cmdlines or (lambda: running_llama_server_cmdlines())
+        self.cases = {case.case_id: case for case in read_diagnostic_cases(config, "dev")}
+        self.failures: list[dict] = []
+
+    def _ensure_loaded(self, label: str, size: int, record: dict) -> list[str]:
+        """Load ``size`` unless it is already what Studio reports, then verify status, the single
+        llama-server command line, its flags and the pinned model revision."""
+        entry: dict[str, Any] = {"context": label, "context_length": size, "loaded": False, "load_seconds": 0.0}
+        record["loads"].append(entry)
+        try:
+            status = self.client.status()
+            if verify_loaded_status(status, context_length = size):
+                started = time.time()
+                entry["load_reply"] = self.client.load(
+                    load_payload(self.config.model.repo, self.config.model.gguf_variant, context_length = size)
+                )
+                entry.update(loaded = True, load_seconds = round(time.time() - started, 1))
+                status = self.client.status()
+            problems = verify_loaded_status(status, context_length = size)
+            cmdlines = self.cmdlines()
+            if len(cmdlines) != 1:
+                problems.append(f"expected one llama-server process, found {len(cmdlines)}")
+            else:
+                problems += llama_server_flag_problems(cmdlines[0], context_length = size)
+                problems += model_revision_problems(cmdlines[0], revision = self.config.model.revision)
+            entry.update(status = status, llama_server_cmdlines = cmdlines)
+        except Exception as exc:  # noqa: BLE001 - e.g. OOM on load
+            problems = [f"loading {label} at {size} failed: {type(exc).__name__}: {exc}"]
+        entry["problems"] = problems
+        if problems:
+            print(f"{label}: the loaded model is not a verified {size}-token window; nothing runs at this size:", file = sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file = sys.stderr)
+        return problems
+
+    def _todo(self, runner_: DiagnosticRun, cells):
+        todo = []
+        for case_id, context, policy in cells:
+            case = self.cases[case_id]
+            ctx = self.config.contexts[context]
+            todo.append((case, context, lambda case = case, ctx = ctx, policy = policy: runner_._run_cell(case, ctx, policy), policy))
+        return todo
+
+    def _run(self, groups: list[dict], runners: dict[str, DiagnosticRun], full_size: Optional[int],
+             record: dict, *, resume: bool) -> bool:
+        """Run every group's cells, one load per size. Returns False when a load failed verification."""
+        def pending(run: DiagnosticRun, cells) -> list:
+            return [c for c in cells if not (resume and run._done(self.cases[c[0]], c[1], c[2]))]
+
+        try:
+            current = self.client.status().get("context_length")
+        except Exception:  # noqa: BLE001
+            current = None
+        order = sorted(CONSTRAINED, key = lambda name: self.config.contexts[name].context_length != current)
+        for name in order:
+            work = [(g, [c for c in g["cells"] if c[1] == name and c[2] != "full"]) for g in groups]
+            work = [(g, cells) for g, cells in work if pending(runners[g["run"]], cells)]
+            if not work:
+                continue
+            if self._ensure_loaded(name, self.config.contexts[name].context_length, record):
+                return False
+            for group, cells in work:
+                runners[group["run"]]._cells(self._todo(runners[group["run"]], cells), resume = resume, stop_after = None)
+        for group in groups:
+            cells = [c for c in group["cells"] if c[2] == "full"]
+            run = runners[group["run"]]
+            if not cells or not pending(run, cells):
+                continue
+            if self._ensure_loaded("full", full_size, record):
+                return False
+            plan = plan_full_runs([(self.cases[case_id], context) for case_id, context, _ in cells])
+            record["full_plan"] = plan
+            todo = []
+            for entry in plan:
+                case, context = self.cases[entry["case_id"]], entry["context"]
+                if entry["run"]:
+                    ctx = self.config.contexts[context]
+                    go = lambda case = case, ctx = ctx: run._run_cell(case, ctx, "full")
+                else:
+                    go = lambda case = case, context = context, src = entry["reused_from"]: run._reuse_cell(case, context, src)
+                todo.append((case, context, go, "full"))
+            run._cells(todo, resume = resume, stop_after = None)
+        return True
+
+    def execute(self, *, resume: bool = False) -> int:
+        stage = next_dev_stage(self.config)
+        if stage not in (*TUNING_ORDER, "confirmation"):
+            print(f"development tuning and confirmation are recorded; next stage: {stage}")
+            return 0
+        winners = tuning_winners(self.config)
+        full_included, full_size, full_note = (False, None, "Full runs with the first step only")
+        if stage == TUNING_ORDER[0]:
+            full_included, full_size, full_note = full_plan(self.config)
+        groups = dev_stage_plan(self.config, list(self.cases.values()), winners, stage, full_included = full_included)
+        runners = {
+            g["run"]: DiagnosticRun(self.config, self.client, capture_log = self.capture_log, cmdlines = self.cmdlines,
+                                    run = g["run"], choice = g["choice"], cases = self.cases, full_size = full_size)
+            for g in groups
+        }
+        done = [(g["run"], *c) for g in groups for c in g["cells"] if runners[g["run"]]._done(self.cases[c[0]], c[1], c[2])]
+        if done and not resume:
+            print(f"{len(done)} {stage} cell(s) already completed (first {'/'.join(done[0])}); pass --resume to skip "
+                  "them, or use a new experiment_id. Nothing is scored twice.", file = sys.stderr)
+            return 2
+        record: dict[str, Any] = {"stage": stage, "started": time.time(), "resume": resume, "loads": [],
+                                  "groups": [g["run"] for g in groups], "full": full_note}
+        print(f"dev stage {stage}: {sum(len(g['cells']) for g in groups)} cell(s) in {', '.join(record['groups'])}", flush = True)
+        loaded = False
+        try:
+            loaded = self._run(groups, runners, full_size, record, resume = resume)
+        except Exception as exc:  # noqa: BLE001 - e.g. Studio gone
+            self.failures.append({"stage": stage, "error": f"{type(exc).__name__}: {exc}"})
+            print(f"INFRA FAILURE {self.failures[-1]}", file = sys.stderr, flush = True)
+        failures = self.failures + [f for run in runners.values() for f in run.failures]
+        record.update(finished = time.time(), infra_failures = failures,
+                      cells_completed = sum(run.completed for run in runners.values()))
+        record["wall_s"] = round(record["finished"] - record["started"], 3)
+        _append_stage(self.config, record)
+        if not loaded or failures:
+            print(f"{stage}: not every cell is terminal ({len(failures)} infrastructure failure(s)); rerun with --resume",
+                  file = sys.stderr)
+            return 1
+        try:
+            scored = {g["run"]: score_group(self.config, runners[g["run"]].store, g["cells"]) for g in groups}
+        except RuntimeError as exc:
+            print(f"{stage}: not scoring yet: {exc}", file = sys.stderr)
+            return 1
+        if stage == "confirmation":
+            path = self._confirmation(groups[0], runners[groups[0]["run"]], scored[groups[0]["run"]])
+            print(f"confirmation: {path}")
+            return 0
+        return self._tuning_record(stage, groups, runners, scored, winners)
+
+    def _tuning_record(self, stage, groups, runners, scored, winners) -> int:
+        candidates = [g for g in groups if g["run"] != FIXED_RUN]
+        results = []
+        for group in candidates:
+            store = runners[group["run"]].store
+            cost = _sum_usage([cell_usage(store, cell) for cell in group["cells"]])
+            result = candidate_result(group["choice"][stage], group["choice"], scored[group["run"]], cost)
+            result.update(run = group["run"], scores = str(_latest_scores(store.experiment_dir)))
+            results.append(result)
+        if any(g["cells"] for g in candidates):
+            picked = choose(results)
+        else:
+            picked = {"index": 0, "value": results[0]["value"], "decided_by": "no_affected_policy_configured"}
+        winner = candidates[picked["index"]]["choice"]
+        fixed = next((g for g in groups if g["run"] == FIXED_RUN), None)
+        record = {
+            "step": stage, "key": stage, "order": list(TUNING_ORDER), "candidates": list(getattr(self.config.tuning, stage)),
+            "policies": list(step_policies(stage, self.config.policies)),
+            "fixed_earlier": {k: winners[k] for k in TUNING_ORDER[:TUNING_ORDER.index(stage)]},
+            "later_at_first_candidate": {k: getattr(self.config.tuning, k)[0] for k in TUNING_ORDER[TUNING_ORDER.index(stage) + 1:]},
+            "results": results, "winner": picked["value"], "winner_index": picked["index"],
+            "decided_by": picked["decided_by"], "choice": winner,
+            "tuning": dataclasses.asdict(replay_tuning(self.config.tuning, winner)),
+            "denominator_rule": DENOMINATOR_RULE, "cost_rule": COST_RULE,
+            "tie_rule": "highest accuracy, then lowest total cost, then the first candidate",
+            "fixed_run": {"run": FIXED_RUN, "cells": len(fixed["cells"]),
+                          "scores": str(_latest_scores(runners[FIXED_RUN].store.experiment_dir))} if fixed else None,
+            "split": "dev", "generation": _generation_id(self.config), "config_hash": config_hash(self.config),
+            "generated_at": time.time(),
+        }
+        path = _write_record(self.config, f"{TUNING_DIR}/{stage}.json", record)
+        for r in results:
+            acc = "n/a" if r["accuracy"] is None else f"{r['correct']}/{r['attempted']}"
+            print(f"{stage}={r['value']}: dev accuracy {acc}, {r['cost']['total_tokens']} tokens, "
+                  f"{len(r['invalid_protocol'])} invalid_protocol")
+        print(f"{stage}: winner {picked['value']} (by {picked['decided_by']}) -> {path}")
+        return 0
+
+    def _confirmation(self, group: dict, run: DiagnosticRun, rows: list[dict]) -> Path:
+        """Frozen-config dev evidence: the confirmation cells' scores beside the fixed Native/Full
+        scores, each with its label and reason (the abstention phrases and checker edge cases are
+        reviewed against these real outputs before freeze, ruling R41; nothing changes a checker
+        automatically), per-policy accuracy, whether each cell repeated its tuning run, and the
+        observed Native checkpoints per dev case and size."""
+        policies = self.config.policies
+        fixed_store = dev_store(self.config, FIXED_RUN)
+        fixed_full = [c for c in dev_cells(list(self.cases.values()), ["native", "full"]) if c[2] in policies]
+        fixed_rows = _read_jsonl(_latest_scores(fixed_store.experiment_dir)) if _latest_scores(fixed_store.experiment_dir) else []
+        keep = ("case_id", "context", "policy", "status", "label", "reason", "matched", "checker", "prediction", "attempt")
+        scores = [{"run": CONFIRMATION_RUN, **{k: r.get(k) for k in keep}} for r in rows]
+        scores += [{"run": FIXED_RUN, **{k: r.get(k) for k in keep}} for r in fixed_rows]
+        accuracy = {}
+        for policy in sorted({r["policy"] for r in scores}):
+            mine = [r for r in scores if r["policy"] == policy]
+            accuracy[policy] = candidate_result(None, None, mine, {})
+            accuracy[policy].pop("cost")
+            for context in CONSTRAINED:
+                sub = candidate_result(None, None, [r for r in mine if r["context"] == context], {})
+                accuracy[policy][context] = {k: sub[k] for k in ("attempted", "correct", "accuracy", "invalid_protocol")}
+        repeats = []
+        winners = group["choice"]
+        for r in rows:
+            step = _final_policy_step(r["policy"], policies)
+            if step is None:
+                continue
+            tuning_run = candidate_run(step, winners[step])
+            latest = _latest_scores(dev_store(self.config, tuning_run).experiment_dir)
+            earlier = next((t for t in (_read_jsonl(latest) if latest else [])
+                            if (t["case_id"], t["context"], t["policy"]) == (r["case_id"], r["context"], r["policy"])), None)
+            repeats.append({"cell": _cell_key(r), "tuning_run": tuning_run,
+                            "same_prediction": earlier is not None and earlier.get("prediction") == r.get("prediction"),
+                            "same_label": earlier is not None and earlier.get("label") == r.get("label")})
+        checkpoints, findings = {}, []
+        minimum = self.config.diagnostics.min_checkpoints
+        for case_id, context, policy in fixed_full:
+            if policy != "native":
+                continue
+            found = fixed_store.completed_attempt(case_id, context, "native", case_hash = case_hash(self.cases[case_id]),
+                                                  config_hash = config_hash(self.config), policy_hash = None)
+            result = _read_json(found / "result.json") if found else {}
+            validity = _read_json(found / VALIDITY_NAME) if found else {}
+            observed = (result or {}).get("natural_checkpoints")
+            checkpoints[f"{case_id}/{context}"] = {"observed": observed, "below_min": not _is_count(observed) or observed < minimum}
+            findings += [{"cell": f"{case_id}/{context}/native", **{k: f.get(k) for k in ("kind", "summary")}}
+                         for f in (validity or {}).get("findings") or []]
+        record = {
+            "split": "dev", "choice": winners, "tuning": dataclasses.asdict(replay_tuning(self.config.tuning, winners)),
+            "run": CONFIRMATION_RUN, "cells": len(rows), "scores": scores, "accuracy": accuracy,
+            "repeats_tuning": repeats, "native_checkpoints": checkpoints, "min_checkpoints": minimum,
+            "native_below_min": sorted(k for k, v in checkpoints.items() if v["below_min"]),
+            "findings": findings, "tool_text_parity_across_cells": _cross_cell_parity(self.config),
+            "invalid_protocol": sorted(f"{r['run']}:{_cell_key(r)}" for r in scores if r["status"] == "invalid_protocol"),
+            "review": {
+                "note": "R41: check the abstention phrase list and checker edge cases against these real outputs "
+                        "before freeze; any change is development-only and never automatic",
+                "uncertain": [f"{r['run']}:{_cell_key(r)}" for r in scores if r["label"] == "uncertain"],
+                "checkers": sorted({r["checker"] for r in scores if r.get("checker")}),
+            },
+            "generation": _generation_id(self.config), "config_hash": config_hash(self.config), "generated_at": time.time(),
+        }
+        if record["native_below_min"]:
+            print(f"dev Native cells below {minimum} observed checkpoints: {record['native_below_min']} "
+                  "(adjust diagnostics.target_tokens on dev and regenerate under a new experiment_id before freeze)",
+                  file = sys.stderr)
+        return _write_record(self.config, CONFIRMATION_NAME, record)
+
+
+def _cross_cell_parity(config: Config) -> dict:
+    """Check 4 across cells: every dev cell of a (case, size) recorded the same capped tool text
+    (each cell's own validity already checked its generation requests against it)."""
+    seen: dict[str, dict[str, list[str]]] = {}
+    for path in sorted((config.experiment_dir / DEV_DIR).rglob(VALIDITY_NAME)):
+        validity = _read_json(path)
+        check = ((validity or {}).get("checks") or {}).get("tool_text_parity") or {}
+        if not check.get("applies") or not check.get("capped_sha256"):
+            continue
+        key = f"{validity.get('case')}/{validity.get('context')}"
+        seen.setdefault(key, {}).setdefault(",".join(check["capped_sha256"]), []).append(str(path.parent))
+    return {
+        "cells_by_capped_sha256": {key: {sha: len(paths) for sha, paths in shas.items()} for key, shas in seen.items()},
+        "differs": sorted(key for key, shas in seen.items() if len(shas) > 1),
+    }
+
+
+# --- held-out cost projection --------------------------------------------------------------------
+
+
+def heldout_matrix(heldout: Sequence[tuple[str, bool]], policies: Sequence[str]) -> dict[str, int]:
+    """Cell counts of the held-out matrix by ``policy/context``: Native, Trim and Summary on every
+    case at both sizes, Mask on the cases with a tool exchange, and Full once per tool-free case
+    plus once per size for each tool case (``plan_full_runs``), under ``full/full``."""
+    tools = sum(1 for _, tool in heldout if tool)
+    matrix: dict[str, int] = {}
+    for policy in policies:
+        if policy == "full":
+            matrix["full/full"] = (len(heldout) - tools) + len(CONSTRAINED) * tools
+            continue
+        for context in CONSTRAINED:
+            matrix[f"{policy}/{context}"] = tools if policy == "mask" else len(heldout)
+    return matrix
+
+
+def project_heldout(
+    *, measured: Sequence[dict], loads: dict[str, list[float]], wall_s: float, heldout: Sequence[tuple[str, bool]],
+    policies: Sequence[str], budget_hours: float,
+) -> dict:
+    """Project the held-out matrix from measured dev time, and cut scope in the spec's order when it
+    does not fit what is left of ``budget_hours``.
+
+    ``measured``: one row per dev cell, ``{"policy", "context", "ran", "by_purpose": {purpose:
+    {"calls", "elapsed_s"}}}`` (all attempts). Seconds per cell for a ``policy/context`` is the
+    mean over the dev cells that ran (Full: over every Full cell, under ``full/full``). Projected
+    time = (cells x seconds per cell + one load per size) x overhead, where overhead = measured
+    stage wall time / (call time + load time), at least 1. Spent = the larger of the two. If the
+    projection is over the remaining budget, Mask is cut first (SPEC_CUT_ORDER); the other cuts
+    are LongMemEval's, so if it still does not fit the run stops before freeze. No validity gate
+    is ever cut."""
+    per_kind: dict[str, dict] = {}
+    for row in measured:
+        for purpose, kind in (row.get("by_purpose") or {}).items():
+            total = per_kind.setdefault(purpose, {"calls": 0, "elapsed_s": 0.0})
+            total["calls"] += kind.get("calls", 0)
+            total["elapsed_s"] += kind.get("elapsed_s", 0.0)
+    for total in per_kind.values():
+        total["mean_s"] = total["elapsed_s"] / total["calls"] if total["calls"] else None
+    per_cell: dict[str, dict] = {}
+    for row in measured:
+        if not row.get("ran"):
+            continue
+        key = "full/full" if row["policy"] == "full" else f"{row['policy']}/{row['context']}"
+        cell = per_cell.setdefault(key, {"cells": 0, "elapsed_s": 0.0})
+        cell["cells"] += 1
+        cell["elapsed_s"] += sum(k.get("elapsed_s", 0.0) for k in (row.get("by_purpose") or {}).values())
+    for cell in per_cell.values():
+        cell["mean_s"] = cell["elapsed_s"] / cell["cells"]
+    load_means = {name: sum(v) / len(v) for name, v in loads.items() if v}
+    call_s = sum(c["elapsed_s"] for c in per_cell.values())
+    load_s = sum(sum(v) for v in loads.values())
+    measured_s = call_s + load_s
+    overhead = max(1.0, wall_s / measured_s) if measured_s > 0 and wall_s > 0 else 1.0
+    spent_s = max(wall_s, measured_s)
+    ceiling_s = budget_hours * 3600.0
+    remaining_s = ceiling_s - spent_s
+
+    def projected(kept: Sequence[str]) -> tuple[float, dict, list[str]]:
+        matrix = heldout_matrix(heldout, kept)
+        problems, compute = [], 0.0
+        for key, n in matrix.items():
+            if n and key not in per_cell:
+                problems.append(f"{key}: no measured dev cell to project {n} held-out cell(s) from")
+                continue
+            compute += n * per_cell[key]["mean_s"] if n else 0.0
+        sizes = [*CONSTRAINED, *(["full"] if "full" in kept else [])]
+        load_total = 0.0
+        for name in sizes:
+            if name in load_means:
+                load_total += load_means[name]
+            elif load_means:
+                load_total += max(load_means.values())  # unmeasured: the slowest measured load
+            else:
+                problems.append(f"no measured model load to project the {name} load from")
+        return (compute + load_total) * overhead, matrix, problems
+
+    kept = list(policies)
+    total_s, matrix, problems = projected(kept)
+    record: dict[str, Any] = {
+        "ceiling_hours": budget_hours, "ceiling_s": ceiling_s, "spent_s": round(spent_s, 1),
+        "remaining_s": round(remaining_s, 1), "overhead_ratio": round(overhead, 4),
+        "measured_call_s": round(call_s, 1), "measured_load_s": round(load_s, 1), "measured_wall_s": round(wall_s, 1),
+        "per_call_kind": per_kind, "per_cell": per_cell, "load_seconds": load_means,
+        "projected_before_cuts_s": round(total_s, 1), "matrix_before_cuts": matrix,
+        "cut_order": list(SPEC_CUT_ORDER), "cuts": [], "validity_gates_cut": [],
+        "rule": ("projected = (held-out cells x measured seconds per dev cell of that policy/size + one load per "
+                 "size) x overhead; fits when projected <= ceiling - spent; cut in the spec's order, never a "
+                 "validity gate"),
+    }
+    fits = not problems and total_s <= remaining_s
+    if not fits and not problems and "mask" in kept:
+        before = total_s
+        kept.remove("mask")
+        total_s, matrix, problems = projected(kept)
+        record["cuts"].append({
+            "cut": "mask", "order": 1, "at": time.time(),
+            "reason": (f"projected {before / 3600:.2f} h of held-out work exceeds the {remaining_s / 3600:.2f} h left of the "
+                       f"{budget_hours:g} h budget ({spent_s / 3600:.2f} h spent on development); Mask is first in the "
+                       "spec's cut order, decided on measured cost, never on held-out accuracy"),
+            "projected_before_s": round(before, 1), "projected_after_s": round(total_s, 1),
+        })
+        fits = not problems and total_s <= remaining_s
+    record.update(
+        projected_s = round(total_s, 1), projected_hours = round(total_s / 3600, 3), matrix = matrix,
+        heldout_policies = kept, problems = problems, fits = fits,
+    )
+    if not fits:
+        record["next_step"] = ("stop before freeze and bring projection.json to the user: the remaining cuts "
+                               "(Full on LongMemEval, LongMemEval held-out 40 to 25) are Day 4 scope, and no "
+                               "validity gate is ever cut")
+    return record
+
+
+def heldout_shape(config: Config) -> list[tuple[str, bool]]:
+    """The held-out cases' ids and whether each has a source tool exchange: structure only, for the
+    projection. Nothing of theirs is sent to Studio, counted against a candidate or scored."""
+    return [(case.case_id, has_tool_exchange(case)) for case in read_diagnostic_cases(config, "heldout")]
+
+
+def _dev_measured(config: Config, cases: Sequence[Case]) -> list[dict]:
+    """Every registered dev cell of every recorded run group, with its per-purpose time."""
+    policies = config.policies
+    groups: list[tuple[str, list]] = [(FIXED_RUN, dev_cells(cases, [p for p in ("native", "full") if p in policies]))]
+    winners = tuning_winners(config)
+    for step in TUNING_ORDER:
+        for value in getattr(config.tuning, step):
+            groups.append((candidate_run(step, value), dev_cells(cases, step_policies(step, policies))))
+    if len(winners) == len(TUNING_ORDER):
+        groups.append((CONFIRMATION_RUN, dev_cells(cases, [p for p in TUNED_POLICIES if p in policies])))
+    rows = []
+    for run, cells in groups:
+        store = dev_store(config, run)
+        for cell in cells:
+            usage = cell_usage(store, cell)
+            if not usage["attempts"]:
+                continue
+            rows.append({"run": run, "case": cell[0], "context": cell[1], "policy": cell[2],
+                         "ran": bool(usage["by_purpose"]), "by_purpose": usage["by_purpose"]})
+    return rows
+
+
+def write_projection(config: Config) -> dict:
+    """After the confirmation pass: measured seconds per call kind on this GPU, the projected
+    held-out matrix against ``diagnostics.gpu_hours_budget``, and any scope cut -> projection.json."""
+    if not isinstance(_read_record(config, CONFIRMATION_NAME), dict):
+        raise ValueError("the projection comes after the confirmation pass; run --split dev until it is recorded")
+    cases = read_diagnostic_cases(config, "dev")
+    measured = _dev_measured(config, cases)
+    stages = _stage_records(config)
+    loads: dict[str, list[float]] = {}
+    for stage in stages:
+        for load in stage.get("loads") or []:
+            if load.get("loaded") and not load.get("problems"):
+                loads.setdefault(load["context"], []).append(float(load.get("load_seconds") or 0.0))
+    fit = _read_record(config, FULL_FIT_NAME) or {}
+    if "full" not in loads and isinstance(fit.get("load_seconds"), (int, float)):
+        loads["full"] = [float(fit["load_seconds"])]
+    included, _, full_note = full_plan(config)
+    policies = [p for p in config.policies if p != "full" or included]
+    record = project_heldout(
+        measured = measured, loads = loads, wall_s = sum(float(s.get("wall_s") or 0.0) for s in stages),
+        heldout = heldout_shape(config), policies = policies, budget_hours = config.diagnostics.gpu_hours_budget,
+    )
+    record.update(full = full_note, gpu = config.environment.gpu_name, dev_cells_measured = len(measured),
+                  stage_runs = len(stages), generation = _generation_id(config), config_hash = config_hash(config),
+                  generated_at = time.time())
+    _write_record(config, PROJECTION_NAME, record)
+    return record
+
+
 def _studio_client(config: Config, base_url: Optional[str]):
     base_url = base_url or f"http://{config.studio.host}:{config.studio.port}"
     client = StudioClient(base_url)
@@ -3201,6 +4259,46 @@ def smoke_cli(config: Config, *, base_url: Optional[str], scope: str, resume: bo
     return SmokeRun(config, client, capture_log = capture).execute(scope, resume = resume, stop_after = stop_after)
 
 
+def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: Optional[str],
+            capture_log: Optional[str]) -> int:
+    """``run --suite diagnostic --split dev``: the next pending development stage. Tuning steps and
+    the confirmation pass need Studio; the projection reads saved records only."""
+    if suite != "diagnostic":
+        print(f"run --suite {suite} lands on Day 4", file = sys.stderr)
+        return 2
+    if split != "dev":
+        print("run --split heldout needs a successful freeze first; it lands with the held-out run (Task 6)",
+              file = sys.stderr)
+        return 2
+    try:
+        stage = next_dev_stage(config)
+        if stage == "done":
+            print("development is recorded: tuning/<step>.json, tuning/confirmation.json and projection.json; next: freeze")
+            return 0
+        if stage == "projection":
+            record = write_projection(config)
+            print(f"projection: {record['projected_hours']:.2f} h of held-out work against {record['remaining_s'] / 3600:.2f} h "
+                  f"left of {record['ceiling_hours']:g} h; policies {', '.join(record['heldout_policies'])}")
+            for cut in record["cuts"]:
+                print(f"  cut {cut['cut']}: {cut['reason']}")
+            if not record["fits"]:
+                for problem in record["problems"]:
+                    print(f"  - {problem}", file = sys.stderr)
+                print(record["next_step"], file = sys.stderr)
+                return 1
+            return 0
+        client = _studio_client(config, base_url)
+        if client is None:
+            return 1
+        capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
+        if not capture.exists():
+            print(f"warning: no capture log at {capture}; every cell's captures check will fail", file = sys.stderr)
+        return DevTuning(config, client, capture_log = capture).execute(resume = resume)
+    except ValueError as exc:
+        print(f"run refused: {exc}", file = sys.stderr)
+        return 1
+
+
 def _describe(config: Config) -> str:
     lines = [f"experiment {config.experiment_id} -> {config.experiment_dir}"]
     for ctx in config.contexts.values():
@@ -3217,20 +4315,25 @@ def _describe(config: Config) -> str:
         f"pins: llama.cpp {env.llama_cpp_release}, GPU {env.gpu_name} (compute {env.gpu_compute_capability})"
     )
     d = config.diagnostics
-    lines.append(f"diagnostics: seed {d.seed}, target {d.target_tokens} tokens, min {d.min_checkpoints} checkpoints")
+    lines.append(
+        f"diagnostics: seed {d.seed}, target {d.target_tokens} tokens, min {d.min_checkpoints} checkpoints, "
+        f"budget {d.gpu_hours_budget:g} GPU-hours"
+    )
     return "\n".join(lines)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog = "python -m experiments.auto_compaction.runner")
     sub = parser.add_subparsers(dest = "command", required = True)
-    for name in ("validate-config", "preflight", "smoke", "generate-diagnostics", *_LATER):
+    for name in ("validate-config", "preflight", "smoke", "generate-diagnostics", "run", *_LATER):
         command = sub.add_parser(name)
         command.add_argument("--config", required = True)
         if name == "run":
             command.add_argument("--suite", choices = ("diagnostic", "longmemeval"), required = True)
             command.add_argument("--split", choices = ("dev", "heldout"), required = True)
             command.add_argument("--resume", action = "store_true")
+            command.add_argument("--base-url", default = None)
+            command.add_argument("--capture-log", default = None)
         if name == "preflight":
             command.add_argument("--base-url", default = None)
             command.add_argument("--context", choices = CONSTRAINED, default = None)
@@ -3270,6 +4373,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "generate-diagnostics":
         return generate_diagnostics_cli(
             config, calibrate = args.calibrate, fit_full = args.full_fit, base_url = args.base_url
+        )
+    if args.command == "run":
+        return run_cli(
+            config, suite = args.suite, split = args.split, resume = args.resume, base_url = args.base_url,
+            capture_log = args.capture_log,
         )
     print(f"{args.command} is not implemented yet (lands on {_LATER[args.command]})", file = sys.stderr)
     return 2
