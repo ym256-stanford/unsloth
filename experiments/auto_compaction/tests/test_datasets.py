@@ -15,6 +15,7 @@ from experiments.auto_compaction.datasets import (
     EARLY_LIMIT,
     LATE_WINDOW,
     NAME_POOLS,
+    STALE_ACK,
     STALE_MARKER,
     TOPIC_POOLS,
     VALUE_PATTERN,
@@ -265,9 +266,7 @@ class DiagnosticCaseTests(unittest.TestCase):
         self.assertEqual(len({s.seed for s in heldout[2].values()}), 24)
         gold_dev = {v for a in dev[1].values() for v in gold(a)}
         gold_heldout = {v for a in heldout[1].values() for v in gold(a)}
-        # Action names are a fixed vocabulary; every other sealed value is split-specific.
-        shared = gold_dev & gold_heldout
-        self.assertTrue(all(re.fullmatch(r"[A-Z]+_[A-Z]+", v) for v in shared), shared)
+        self.assertFalse(gold_dev & gold_heldout)  # action names included: each split has its own gates
         evidence_dev = {v for a in dev[1].values() for v in gold(a) if re.fullmatch(VALUE_PATTERN, v)}
         evidence_heldout = {v for a in heldout[1].values() for v in gold(a) if re.fullmatch(VALUE_PATTERN, v)}
         self.assertTrue(evidence_dev and evidence_heldout)
@@ -283,6 +282,23 @@ class DiagnosticCaseTests(unittest.TestCase):
                     self.assertNotIn(topic, text, case.case_id)
                 self.assertTrue(any(re.search(rf"\b{re.escape(n)}\b", text) for n in NAME_POOLS[split]))
                 self.assertTrue(any(t in text for t in TOPIC_POOLS[split]))
+        # No evidence line or sentence of one split appears anywhere in the other split.
+        units = {}
+        for split, (cases, _, specs) in data.items():
+            units[split] = {
+                unit.strip()
+                for case_id, case in cases.items()
+                for i in specs[case_id].evidence_turns
+                for line in case.source[i]["content"].split("\n")
+                for unit in re.split(r"(?<=[.;])\s+", line)
+                if unit.strip()
+            }
+        self.assertTrue(units["dev"] and units["heldout"])
+        self.assertFalse(units["dev"] & units["heldout"])
+        for split, other in (("dev", "heldout"), ("heldout", "dev")):
+            text = "\n".join(text_of(m) for c in data[other][0].values() for m in c.source)
+            for unit in units[split]:
+                self.assertNotIn(unit, text, split)
 
     def test_generation_is_deterministic(self):
         first, second, other = generate(), generate(), generate(7)
@@ -363,6 +379,11 @@ class DiagnosticCaseTests(unittest.TestCase):
                     for i in later:
                         self.assertIn(STALE_MARKER, case.source[i]["content"])
                         self.assertNotIn(corrected, case.source[i]["content"])
+                        # The reply marks the value out of date, neither endorsing it nor leaking the new one.
+                        self.assertEqual(case.source[i + 1]["role"], "assistant")
+                        self.assertEqual(case.source[i + 1]["content"], STALE_ACK)
+                        self.assertNotIn(corrected, STALE_ACK)
+                        self.assertNotIn(stale, STALE_ACK)
         self.assertEqual(seen, 5)
 
     def test_action_gate_rule_is_user_authored_and_probe_asks_for_an_action(self):
@@ -395,6 +416,21 @@ class DiagnosticCaseTests(unittest.TestCase):
                     allowed.append(answer.action)
         self.assertEqual(len(allowed), 4)
         self.assertEqual(sum(a.startswith("HOLD_") for a in allowed), 2)
+
+    def test_action_gate_type_does_not_determine_the_answer(self):
+        # Ruling R38: each held-out gate (its pair of actions) appears with both outcomes.
+        for seed in (SEED, 7, 11):
+            cases, answers = diagnostic_cases(seed, "heldout")
+            by_gate: dict = {}
+            for case in cases:
+                if "action_gate" in case.tags:
+                    answer = answers[case.case_id]
+                    gate = frozenset((answer.action, answer.forbidden_action))
+                    by_gate.setdefault(gate, []).append(answer.action)
+            self.assertEqual(len(by_gate), 2, seed)
+            for gate, actions in by_gate.items():
+                self.assertEqual(len(actions), 2, (seed, gate))
+                self.assertEqual(set(actions), set(gate), (seed, gate))
 
     def test_oversized_tool_evidence_survives_the_cap_and_decoy_does_not(self):
         seen = 0

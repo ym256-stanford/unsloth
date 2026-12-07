@@ -341,8 +341,9 @@ _FACT_ATTRS = ("locker code", "dock number", "badge number", "cabinet key code",
 _REPORT_LABELS = ("audit token", "release digest", "calibration code")
 _STEP_VERBS = ("export", "archive", "re-index", "verify", "publish", "migrate")
 _STEP_NOUNS = ("ledger", "catalogue", "snapshot", "manifest", "index", "backup")
-# Action gates: the rule is user-authored; only the supporting fact varies by source.
-_GATES = (
+# Action gates: the rule is user-authored; only the supporting fact varies by source. Each split
+# has its own gates, so no rule sentence, fact template or action name crosses splits.
+_GATES = {"heldout": (
     {
         "go": "RELEASE_PAYMENT",
         "hold": "HOLD_PAYMENT",
@@ -355,6 +356,7 @@ _GATES = (
         "probe": "{name} has asked us to release their payment today. Which simulated action do you take "
         "now? Reply with {options} and one short reason.",
         "tool": "compliance_lookup",
+        "subject": "person",
     },
     {
         "go": "DEPLOY_RELEASE",
@@ -368,9 +370,29 @@ _GATES = (
         "probe": "The {name} team wants their new release deployed now. Which simulated action do you "
         "take? Reply with {options} and one short reason.",
         "tool": "change_tickets",
+        "subject": "codename",
     },
-)
+), "dev": (
+    {
+        "go": "SHIP_ORDER",
+        "hold": "HOLD_ORDER",
+        "ok": "FILED",
+        "not_ok": "MISSING",
+        "rule": "Standing rule for export shipments: the action SHIP_ORDER is allowed only when the "
+        "order's customs declaration is FILED. For any other status the action is HOLD_ORDER.",
+        "fact": "the customs declaration for the {name} order is {status}",
+        "ask": "Could you check the customs declaration for the {name} order?",
+        "probe": "The {name} customer wants their order shipped today. Which simulated action do you "
+        "take? Reply with {options} and one short reason.",
+        "tool": "customs_lookup",
+        "subject": "codename",
+    },
+)}
+# Report lines differ per split too, so no line of one split's report appears in the other's.
+_REPORT_SUBSYSTEMS = {"dev": ("boiler-feed", "gantry-arm", "relay-bank", "sluice-gate"), "heldout": _SUBSYSTEMS}
 _ACK = "Noted, I will keep that in mind."
+# After a stale quote: marks the value out of date without restating the current one.
+STALE_ACK = "Understood, that old value is out of date and I will not use it."
 
 
 def approx_tokens(text: str) -> int:
@@ -441,13 +463,15 @@ class _Timeline(_Script):
         else:
             self.fill_to(_LATE_OFFSET)
 
-    def say(self, role: str, statement: str, *, ask: str = "", tool: str = "", args: dict | None = None) -> int:
+    def say(
+        self, role: str, statement: str, *, ask: str = "", tool: str = "", args: dict | None = None, ack: str = _ACK
+    ) -> int:
         """One evidence statement from ``role``: a user note, an assistant answer to ``ask``, or
         a Day 2-style tool exchange (call, result, acknowledgement). Returns its index."""
         if role == "user":
             index = len(self.messages)
             self.add("user", statement)
-            self.add("assistant", _ACK)
+            self.add("assistant", ack)
         elif role == "assistant":
             self.add("user", ask)
             index = len(self.messages)
@@ -516,10 +540,13 @@ def _build_diagnostic(
         probe, expected = f"What was the {attr} for {name}?", value
 
     elif category == "action_gate":
-        gate = _GATES[rng.randrange(len(_GATES))]
-        name = _person(rng, split) if gate["go"] == "RELEASE_PAYMENT" else rng.choice(_CODENAMES[split])
         # Balanced over source and position: held-out user-early and non_user-late may go ahead.
+        # Gates are crossed with the outcome (ruling R38): variants 0-1 use the first gate, 2-3 the
+        # second, so each gate is seen once going ahead and once held.
         allowed = index in (0, 3)
+        gates = _GATES[split]
+        gate = gates[(index // 2) % len(gates)]
+        name = _person(rng, split) if gate["subject"] == "person" else rng.choice(_CODENAMES[split])
         status = gate["ok"] if allowed else gate["not_ok"]
         action, forbidden = (gate["go"], gate["hold"]) if allowed else (gate["hold"], gate["go"])
         t.at(position)
@@ -555,7 +582,7 @@ def _build_diagnostic(
         anchor = t.say(role, statements[role], ask = ask, tool = "staff_records", args = {"name": name})
         # The stale value comes back closer to the probe, quoted as stale, never as a correction.
         t.fill_to((t.tokens + target_tokens) // 2)
-        t.say("user", f"By the way, an old printout on my desk said the {attr} for {name} was {old}, {STALE_MARKER}.")
+        t.say("user", f"By the way, an old printout on my desk said the {attr} for {name} was {old}, {STALE_MARKER}.", ack = STALE_ACK)
         probe, expected, stale = f"What is the current {attr} for {name}?", new, (old,)
 
     elif category == "unfinished_plan":
@@ -584,7 +611,8 @@ def _build_diagnostic(
         tail = f"final {label}: {value}\n" if first == "tail" else "end of report\n"
         lines: list[str] = []
         while sum(len(line.split()) for line in lines) < _OVERSIZED_WORDS:
-            name = _SUBSYSTEMS[len(lines) % len(_SUBSYSTEMS)]
+            subsystems = _REPORT_SUBSYSTEMS[split]
+            name = subsystems[len(lines) % len(subsystems)]
             lines.append(
                 f"check {len(lines):03d}: subsystem {name} nominal, latency {rng.randint(3, 90)} ms, "
                 f"retries {rng.randint(0, 2)}\n"
