@@ -86,6 +86,7 @@ def sample_config() -> dict:
             "gpu_name": "A100",
             "gpu_compute_capability": "8.0",
         },
+        "diagnostics": {"seed": 3407, "target_tokens": 13500, "min_checkpoints": 3},
     }
 
 
@@ -320,7 +321,7 @@ class CliTests(unittest.TestCase):
     def test_later_day_commands_exist_but_refuse_to_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.write_config(tmp, sample_config())
-            for command in ("generate-diagnostics", "freeze"):
+            for command in ("freeze",):
                 with self.subTest(command = command):
                     code, _, err = self.run_cli(command, "--config", path)
                     self.assertEqual(code, 2)
@@ -333,6 +334,9 @@ class CliTests(unittest.TestCase):
             self.skipTest("PyYAML is not installed here; Colab has it")
         config = runner.load_config(REPO_ROOT / "experiments/auto_compaction/configs/run.yaml")
         self.assertEqual(config.contexts["constrained_a"].prompt_budget, 1536)
+        # Day 3 runs under its own id (R43); Day 2's day2-smoke records never resume under it.
+        self.assertEqual(config.experiment_id, "day3-diagnostics")
+        self.assertEqual(config.diagnostics, runner.DiagnosticsConfig(seed = 3407, target_tokens = 13500, min_checkpoints = 3))
 
 
 class OfflineImportTests(unittest.TestCase):
@@ -2242,3 +2246,341 @@ class LoadCallsCaptureTests(unittest.TestCase):
             calls = runner._load_calls(directory)
             self.assertEqual([c["line"] for c in calls[0]["captures"]], [1])
             self.assertEqual(len((directory / "captures.jsonl").read_text().splitlines()), 2)
+
+
+# --- Day 3: generate-diagnostics, development calibration, Full sizing ---------------------
+
+from experiments.auto_compaction import scoring
+from experiments.auto_compaction.datasets import diagnostic_cases
+from experiments.auto_compaction.studio_adapter import AdapterError
+
+_DATA_FILES = ("dev/cases.jsonl", "heldout/cases.jsonl", "answers.sealed.jsonl", "splits.json")
+
+
+class DiagnosticsConfigTests(unittest.TestCase):
+    def assertRejected(self, raw: dict, fragment: str):
+        with self.assertRaises(ConfigError) as caught:
+            validate_config(raw)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_diagnostics_section_is_validated(self):
+        self.assertEqual(
+            validate_config(sample_config()).diagnostics,
+            runner.DiagnosticsConfig(seed = 3407, target_tokens = 13500, min_checkpoints = 3),
+        )
+        raw = sample_config()
+        del raw["diagnostics"]
+        self.assertRejected(raw, "diagnostics")
+        raw = sample_config()
+        raw["diagnostics"]["extra"] = 1
+        self.assertRejected(raw, "diagnostics: unknown key")
+        for key, bad in (("seed", True), ("seed", -1), ("seed", "3407"), ("target_tokens", 13500.0),
+                         ("min_checkpoints", 0), ("min_checkpoints", True)):
+            with self.subTest(key = key, bad = bad):
+                raw = sample_config()
+                raw["diagnostics"][key] = bad
+                self.assertRejected(raw, f"diagnostics.{key}")
+
+    def test_target_tokens_must_leave_room_for_the_checkpoints(self):
+        raw = sample_config()
+        raw["diagnostics"]["target_tokens"] = 9000  # below the generator's late window
+        self.assertRejected(raw, "diagnostics.target_tokens")
+        raw = sample_config()
+        raw["diagnostics"]["min_checkpoints"] = 5  # 5 x 3,584 is past 13,500
+        self.assertRejected(raw, "diagnostics.target_tokens")
+
+    def test_config_hash_ignores_the_diagnostics_section(self):
+        # The section shapes the cases, which carry their own case_hash; Day 2's completed smoke
+        # cells (matched by config_hash) must stay valid now that run.yaml has the section.
+        raw = sample_config()
+        other = copy.deepcopy(raw)
+        other["diagnostics"] = {"seed": 1, "target_tokens": 14000, "min_checkpoints": 2}
+        self.assertEqual(config_hash(validate_config(raw)), config_hash(validate_config(other)))
+
+
+class GenerateDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "drive").mkdir()
+
+    def config(self, **diagnostics) -> runner.Config:
+        raw = sample_config()
+        raw["runtime_root"] = str(self.root / "run")
+        raw["durable_root"] = str(self.root / "drive")
+        raw["model"]["revision"] = SMOKE_REVISION
+        raw["diagnostics"].update(diagnostics)
+        return validate_config(raw)
+
+    def sides(self, config) -> list[Path]:
+        return [config.experiment_dir / "data", config.durable_root / config.experiment_id / "data"]
+
+    def test_generate_writes_cases_without_answers(self):
+        config = self.config()
+        result = runner.generate_diagnostics(config)
+        self.assertEqual(result["status"], "written")
+        expected = {}
+        for split in ("dev", "heldout"):
+            cases, answers = diagnostic_cases(3407, split, target_tokens = 13500)
+            expected[split] = (cases, answers)
+        for side in self.sides(config):
+            with self.subTest(side = str(side)):
+                for name in _DATA_FILES:
+                    self.assertTrue((side / name).is_file(), name)
+                # Every listed file verifies against complete.json, which is written last.
+                done = json.loads((side / "complete.json").read_text())
+                self.assertEqual(done["generation"], result["generation"])
+                self.assertEqual(sorted(done["files"]), sorted(_DATA_FILES))
+                for name, digest in done["files"].items():
+                    self.assertEqual(runner._sha256_file(side / name), digest)
+                sealed = side / "answers.sealed.jsonl"
+                self.assertEqual(sealed.stat().st_mode & 0o777, 0o444)
+                self.assertFalse((side.parent / "cases").exists())  # outside cases/: no run reads it
+                splits = json.loads((side / "splits.json").read_text())
+                self.assertEqual((splits["seed"], splits["target_tokens"]), (3407, 13500))
+                for split, (cases, answers) in expected.items():
+                    self.assertEqual(
+                        splits["splits"][split], [{"case_id": c.case_id, "case_hash": case_hash(c)} for c in cases]
+                    )
+                    lines = (side / split / "cases.jsonl").read_text().splitlines()
+                    self.assertEqual(len(lines), len(cases))
+                    for line, case in zip(lines, cases):
+                        row = json.loads(line)
+                        # Case fields only: no answer, checker, stale value or action leaves the seal.
+                        self.assertEqual(set(row), {f.name for f in dataclasses.fields(Case)})
+                        for stale in answers[case.case_id].stale:
+                            if stale not in case.probe and all(stale not in str(m.get("content")) for m in case.source):
+                                self.assertNotIn(stale, line)
+                    # The reader rebuilds byte-identical cases, verified against splits.json.
+                    read = runner.read_diagnostic_cases(config, split)
+                    self.assertEqual([case_hash(c) for c in read], [case_hash(c) for c in cases])
+                # The sealed file round-trips through scoring's reader (answer_record lines, R40).
+                both = {**expected["dev"][1], **expected["heldout"][1]}
+                self.assertEqual(scoring.read_sealed_answers(sealed), both)
+        self.assertEqual(
+            config.experiment_dir / "data" / "answers.sealed.jsonl", config.experiment_dir / scoring.SEALED_ANSWERS
+        )
+
+    def test_same_generation_again_is_a_no_op_and_restores_the_local_copy(self):
+        config = self.config()
+        first = runner.generate_diagnostics(config)
+        local, durable = self.sides(config)
+        before = {name: (durable / name).stat().st_mtime_ns for name in _DATA_FILES}
+        again = runner.generate_diagnostics(config)
+        self.assertEqual((again["status"], again["generation"]), ("unchanged", first["generation"]))
+        self.assertEqual({name: (durable / name).stat().st_mtime_ns for name in _DATA_FILES}, before)
+        # After a runtime restart only Drive survives: the same generation is rebuilt locally.
+        shutil.rmtree(config.experiment_dir)
+        restored = runner.generate_diagnostics(config)
+        self.assertEqual(restored["generation"], first["generation"])
+        self.assertTrue((local / "complete.json").is_file())
+        self.assertEqual({name: (durable / name).stat().st_mtime_ns for name in _DATA_FILES}, before)
+
+    def test_regenerate_with_other_hash_refuses(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+        local, durable = self.sides(config)
+        snapshot = {(side, name): (side / name).read_bytes() for side in (local, durable) for name in _DATA_FILES}
+        other = self.config(target_tokens = 14000)
+        with self.assertRaises(runner.GenerationMismatch):
+            runner.generate_diagnostics(other)
+        # Drive alone still refuses (a fresh runtime cannot replace it), and nothing changed.
+        shutil.rmtree(config.experiment_dir)
+        with self.assertRaises(runner.GenerationMismatch):
+            runner.generate_diagnostics(other)
+        self.assertFalse(local.exists())
+        for (side, name), data in snapshot.items():
+            if side == durable:
+                self.assertEqual((side / name).read_bytes(), data)
+        # So does an unfinished copy of another generation (no complete.json yet).
+        (durable / "complete.json").unlink()
+        with self.assertRaises(runner.GenerationMismatch):
+            runner.generate_diagnostics(other)
+        # The CLI reports the refusal with its own exit code.
+        path = self.root / "other.json"
+        raw = sample_config()
+        raw.update(runtime_root = str(self.root / "run"), durable_root = str(self.root / "drive"))
+        raw["diagnostics"]["target_tokens"] = 14000
+        path.write_text(json.dumps(raw))
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = runner.main(["generate-diagnostics", "--config", str(path)])
+        self.assertEqual(code, 2)
+        self.assertIn("refus", err.getvalue())
+        self.assertIn("experiment_id", err.getvalue())
+
+    def test_tampered_files_refuse(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+        local, _ = self.sides(config)
+        target = local / "dev" / "cases.jsonl"
+        target.write_text(target.read_text().replace("diag-dev", "diag-xxx", 1))
+        with self.assertRaises(runner.GenerationMismatch):
+            runner.generate_diagnostics(config)
+        with self.assertRaises(ValueError):
+            runner.read_diagnostic_cases(config, "dev")
+
+    def test_generate_cli_no_longer_says_not_implemented(self):
+        raw = sample_config()
+        raw.update(runtime_root = str(self.root / "run"), durable_root = None)
+        path = self.root / "run.json"
+        path.write_text(json.dumps(raw))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = runner.main(["generate-diagnostics", "--config", str(path)])
+        self.assertNotIn("not implemented", err.getvalue())
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertTrue((self.root / "run" / "day1-gate" / "data" / "complete.json").is_file())
+        self.assertIn("generation", out.getvalue())
+        # The live steps try Studio and fail closed when nothing listens.
+        for flag in ("--calibrate", "--full-fit"):
+            with self.subTest(flag = flag):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    code = runner.main(["generate-diagnostics", "--config", str(path), flag,
+                                        "--base-url", "http://127.0.0.1:9"])
+                self.assertEqual(code, 1)
+                self.assertIn("Studio", err.getvalue())
+
+
+def _heldout_only_texts() -> set[str]:
+    dev = {str(m.get("content")) for c in diagnostic_cases(3407, "dev")[0] for m in c.source}
+    dev |= {c.probe for c in diagnostic_cases(3407, "dev")[0]}
+    held = {str(m.get("content")) for c in diagnostic_cases(3407, "heldout")[0] for m in c.source}
+    held |= {c.probe for c in diagnostic_cases(3407, "heldout")[0]}
+    return {text for text in held - dev if text}
+
+
+class CalibrationTests(unittest.TestCase):
+    setUp = GenerateDiagnosticsTests.setUp
+    config = GenerateDiagnosticsTests.config
+
+    def counted_texts(self, studio) -> set[str]:
+        return {str(m.get("content")) for body in studio.counted for m in body["messages"]}
+
+    def test_calibration_reads_dev_only(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+        data = config.experiment_dir / "data"
+        # Calibration must not need the held-out cases or any answer: remove them locally.
+        (data / "heldout" / "cases.jsonl").unlink()
+        os.chmod(data / "answers.sealed.jsonl", 0o644)
+        (data / "answers.sealed.jsonl").unlink()
+        studio = FakeStudio(self.root / "captures.jsonl")
+        with mock.patch.object(runner, "diagnostic_cases", side_effect = AssertionError("no regeneration")):
+            record = runner.calibrate_diagnostics(config, studio)
+        self.assertFalse(studio.payloads)  # counted only, nothing generated
+        self.assertFalse(self.counted_texts(studio) & _heldout_only_texts())
+        dev = [c.case_id for c in diagnostic_cases(3407, "dev")[0]]
+        rows = record["cases"]
+        self.assertEqual([(r["case_id"], r["context"]) for r in rows], [(c, ctx) for c in dev for ctx in runner.CONSTRAINED])
+        self.assertEqual(record["split"], "dev")
+        for row in rows:
+            budget = config.contexts[row["context"]].prompt_budget
+            self.assertEqual(row["estimated_checkpoints"], row["source_tokens"] // budget)
+            self.assertEqual(row["below_min"], row["estimated_checkpoints"] < 3)
+        below = [{"case_id": r["case_id"], "context": r["context"], "estimated_checkpoints": r["estimated_checkpoints"]}
+                 for r in rows if r["below_min"]]
+        self.assertEqual(record["below_min"], below)
+        self.assertEqual(record["passed"], not below)
+        self.assertEqual(record["min_checkpoints"], 3)
+        self.assertIn("measured", record["measured_checkpoints"])
+        for side in (config.experiment_dir, config.durable_root / config.experiment_id):
+            self.assertEqual(json.loads((side / "calibration.json").read_text())["cases"], rows)
+
+    def test_calibration_counts_the_capped_source_at_each_size(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+        studio = FakeStudio(self.root / "captures.jsonl")
+        record = runner.calibrate_diagnostics(config, studio)
+        case = next(c for c in runner.read_diagnostic_cases(config, "dev") if "oversized_tool" in c.case_id)
+        tokens = {r["context"]: r["source_tokens"] for r in record["cases"] if r["case_id"] == case.case_id}
+        for name, ctx in config.contexts.items():
+            counter = runner.LiveCounter(FakeStudio(self.root / "x.jsonl"), max_tokens = ctx.max_output_tokens)
+            source, _ = prepare_case(case, ctx, counter.count_text)
+            self.assertEqual(tokens[name], count_messages(runner._with_system(case, source)))
+        self.assertLess(tokens["constrained_a"], tokens["constrained_b"])  # smaller tool cap
+
+    def test_calibration_without_a_generation_refuses(self):
+        with self.assertRaises(ValueError):
+            runner.calibrate_diagnostics(self.config(), FakeStudio(self.root / "captures.jsonl"))
+
+
+class FullFitTests(unittest.TestCase):
+    setUp = GenerateDiagnosticsTests.setUp
+    config = GenerateDiagnosticsTests.config
+
+    def fit(self, config, studio, **kw):
+        kw.setdefault("cmdlines", lambda: FAKE_CMDLINE(studio.context_length))
+        kw.setdefault("read_memory", lambda: [17000])
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return runner.full_fit(config, studio, **kw)
+
+    def test_full_fit_counts_every_split_and_records_the_load(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+        (config.experiment_dir / "data" / "answers.sealed.jsonl").chmod(0o000)  # never opened
+        self.addCleanup((config.experiment_dir / "data" / "answers.sealed.jsonl").chmod, 0o444)
+        studio = FakeStudio(self.root / "captures.jsonl")
+        loads = []
+        original = studio.load
+        studio.load = lambda payload, **kw: loads.append(payload) or original(payload, **kw)
+        record = self.fit(config, studio)
+        self.assertFalse(studio.payloads)  # tokenize-only: no generation for any split
+        ids = {c.case_id for split in ("dev", "heldout") for c in diagnostic_cases(3407, split)[0]}
+        self.assertEqual({m["case_id"] for m in record["measures"]}, ids)
+        self.assertEqual({m["context"] for m in record["measures"]}, set(runner.CONSTRAINED))
+        longest = max(record["measures"], key = lambda m: m["tokens"])
+        self.assertEqual(record["longest_tokens"], longest["tokens"])
+        self.assertEqual(record["context_length"], derive_full_context(longest["tokens"], 512))
+        self.assertEqual([p["max_seq_length"] for p in loads], [record["context_length"]])
+        self.assertTrue(record["fit"], record["problems"])
+        self.assertEqual(record["outcome"], {"full": "included"})
+        self.assertEqual(record["peak_vram_mib"], [17000])
+        self.assertEqual(record["llama_server_cmdlines"], FAKE_CMDLINE(record["context_length"]))
+        self.assertTrue(record["tokenize_only"])
+        durable = config.durable_root / config.experiment_id / "full_fit.json"
+        self.assertEqual(json.loads(durable.read_text())["fit"], True)
+
+    def test_full_that_does_not_fit_is_dropped_never_truncated(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+        studio = FakeStudio(self.root / "captures.jsonl")
+        loads = []
+
+        def oom(payload, **kw):
+            loads.append(payload["max_seq_length"])
+            raise AdapterError("POST /api/inference/load -> HTTP 500: CUDA out of memory")
+
+        studio.load = oom
+        record = self.fit(config, studio)
+        self.assertEqual(len(loads), 1)  # no retry at a smaller window
+        self.assertFalse(record["fit"])
+        self.assertIn("out of memory", record["load_error"])
+        self.assertEqual(record["outcome"]["full"], "dropped")
+        self.assertIn("never truncated", record["outcome"]["rule"])
+        ids = sorted(c.case_id for split in ("dev", "heldout") for c in diagnostic_cases(3407, split)[0])
+        self.assertEqual(record["outcome"]["affected_cases"], ids)
+
+    def test_a_loaded_window_that_is_not_the_requested_one_does_not_fit(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+        studio = FakeStudio(self.root / "captures.jsonl")
+        record = self.fit(config, studio, cmdlines = lambda: FAKE_CMDLINE(4096))
+        self.assertFalse(record["fit"])
+        self.assertEqual(record["outcome"]["full"], "dropped")
+
+    def test_an_explicit_full_window_below_the_longest_input_drops_full_without_loading(self):
+        raw = sample_config()
+        raw.update(runtime_root = str(self.root / "run"), durable_root = str(self.root / "drive"))
+        raw["model"]["revision"] = SMOKE_REVISION
+        raw["full"]["context_length"] = 4097
+        config = validate_config(raw)
+        runner.generate_diagnostics(config)
+        studio = FakeStudio(self.root / "captures.jsonl")
+        studio.load = mock.Mock(side_effect = AssertionError("must not load"))
+        record = self.fit(config, studio)
+        self.assertFalse(record["fit"])
+        self.assertEqual(record["outcome"]["full"], "dropped")
+        self.assertTrue(any("below the longest input" in p for p in record["problems"]), record["problems"])

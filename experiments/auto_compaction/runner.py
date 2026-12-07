@@ -4,7 +4,9 @@ Offline: imports nothing from Studio, torch or YAML at module load. Day 1 implem
 ``validate-config`` and ``preflight``; the later commands exist so the notebook's cell
 order is fixed now, and they refuse to run until their day lands. Day 2 adds canonical
 replay (every policy sees the same capped scripted source, round by round), durable
-attempts, and ``smoke``, whose ``smoke/gate.json`` is the Day 2 gate.
+attempts, and ``smoke``, whose ``smoke/gate.json`` is the Day 2 gate. Day 3 adds
+``generate-diagnostics`` (sealed dev and held-out splits under ``data/``, ``--calibrate`` on dev
+and ``--full-fit``).
 """
 
 from __future__ import annotations
@@ -31,12 +33,15 @@ from typing import Any, Callable, Optional, Protocol, Sequence
 from experiments.auto_compaction.studio_server import generation_records
 from experiments.auto_compaction.datasets import (
     CHARS_PER_TOKEN,
+    LATE_WINDOW,
     Case,
     case_hash,
     check_answer,
+    diagnostic_cases,
     filler_turn,
     smoke_cases,
 )
+from experiments.auto_compaction.scoring import SEALED_ANSWERS, answer_record
 from experiments.auto_compaction.policies import (
     CannotFit,
     CappedText,
@@ -54,6 +59,7 @@ from experiments.auto_compaction.policies import (
 )
 from experiments.auto_compaction.studio_adapter import (
     AdapterError,
+    GpuMemorySampler,
     StreamResult,
     StudioClient,
     baseline_completion_payload,
@@ -64,6 +70,7 @@ from experiments.auto_compaction.studio_adapter import (
     model_revision_problems,
     native_completion_payload,
     preflight_record_problems,
+    read_gpu_memory_mib,
     running_llama_server_cmdlines,
     stored_rows,
     thinking_problems,
@@ -169,6 +176,16 @@ class EnvironmentConfig:
 
 
 @dataclass(frozen = True)
+class DiagnosticsConfig:
+    """What ``generate-diagnostics`` builds: the generator's seed and target source length, and
+    the fewest Native checkpoints a development case must reach at each size before freeze."""
+
+    seed: int
+    target_tokens: int
+    min_checkpoints: int
+
+
+@dataclass(frozen = True)
 class Config:
     experiment_id: str
     runtime_root: Path
@@ -181,6 +198,7 @@ class Config:
     tuning: TuningConfig
     studio: StudioConfig
     environment: EnvironmentConfig
+    diagnostics: DiagnosticsConfig
 
     @property
     def experiment_dir(self) -> Path:
@@ -276,6 +294,7 @@ def validate_config(raw: Any) -> Config:
             "tuning",
             "studio",
             "environment",
+            "diagnostics",
         ),
     )
 
@@ -423,6 +442,19 @@ def validate_config(raw: Any) -> Config:
         )
     environment = EnvironmentConfig(release, gpu_name.strip(), capability)
 
+    diag_raw = _section(top["diagnostics"], "diagnostics", ("seed", "target_tokens", "min_checkpoints"))
+    diag_seed = _int(diag_raw["seed"], "diagnostics.seed", minimum = 0)
+    target_tokens = _int(diag_raw["target_tokens"], "diagnostics.target_tokens", minimum = LATE_WINDOW[1])
+    min_checkpoints = _int(diag_raw["min_checkpoints"], "diagnostics.min_checkpoints")
+    largest_budget = contexts["constrained_b"].prompt_budget
+    if target_tokens < min_checkpoints * largest_budget:
+        # The calibration estimate is floor(tokens / budget): a shorter target cannot reach the minimum.
+        raise ConfigError(
+            f"diagnostics.target_tokens {target_tokens} cannot reach {min_checkpoints} checkpoints at a "
+            f"{largest_budget}-token prompt budget (needs >= {min_checkpoints * largest_budget})"
+        )
+    diagnostics = DiagnosticsConfig(diag_seed, target_tokens, min_checkpoints)
+
     return Config(
         experiment_id = experiment_id,
         runtime_root = runtime_root,
@@ -435,6 +467,7 @@ def validate_config(raw: Any) -> Config:
         tuning = tuning,
         studio = studio,
         environment = environment,
+        diagnostics = diagnostics,
     )
 
 
@@ -982,7 +1015,6 @@ def check_durable_root(config: Config, *, device = None) -> Path:
 # --- CLI --------------------------------------------------------------------------------
 
 _LATER = {
-    "generate-diagnostics": "Day 3",
     "run": "Day 3",
     "freeze": "Day 3",
 }
@@ -1004,8 +1036,11 @@ def config_hash(config: Config) -> str:
     """sha256 of the Config tree as canonical JSON (Paths become strings).
 
     Location-only fields (runtime_root, durable_root, the Studio home path) are excluded, so
-    resuming from Drive at a different path keeps completed cases valid."""
+    resuming from Drive at a different path keeps completed cases valid. So is ``diagnostics``:
+    it only shapes the generated cases, and every attempt already matches its case_hash (Day 2's
+    completed smoke cells stay valid now that the config has the section)."""
     tree = dataclasses.asdict(config)
+    tree.pop("diagnostics", None)
     tree.pop("runtime_root", None)
     tree.pop("durable_root", None)
     tree["studio"].pop("home", None)
@@ -2766,8 +2801,273 @@ def evaluate_gate(evidence: dict, *, cases: dict[str, Case], answers: dict, conf
     }
 
 
-def smoke_cli(config: Config, *, base_url: Optional[str], scope: str, resume: bool,
-              stop_after: Optional[int], capture_log: Optional[str]) -> int:
+# --- diagnostics: sealed splits, development calibration, Full sizing ----------------------
+
+DIAGNOSTIC_SPLITS = ("dev", "heldout")
+_DATA_DIR = SEALED_ANSWERS.parent  # data/, beside cases/ (never inside it)
+_CASES_NAME = "cases.jsonl"
+_SPLITS_NAME = "splits.json"
+CALIBRATION_NAME = "calibration.json"
+FULL_FIT_NAME = "full_fit.json"
+CHECKPOINT_ESTIMATE_RULE = "floor(rendered source tokens / prompt_budget)"
+FULL_DROP_RULE = "Full is dropped from the affected cells and reported, never truncated"
+
+
+class GenerationMismatch(RuntimeError):
+    """Another diagnostic generation (or a changed copy of this one) is already saved: the data
+    files are immutable once written, like attempts."""
+
+
+def _data_sides(config: Config) -> list[Path]:
+    """Local data/ first, then Drive's (when configured)."""
+    sides = [config.experiment_dir / _DATA_DIR]
+    if config.durable_root is not None:
+        sides.append(Path(config.durable_root) / config.experiment_id / _DATA_DIR)
+    return sides
+
+
+def diagnostic_files(config: Config) -> dict[str, str]:
+    """The generation's files (path under data/ -> text), deterministic in the config's
+    ``diagnostics`` section and the generator code. Case lines hold the Case fields only; each
+    line is the canonical JSON ``case_hash`` hashes. Answers go only to the sealed file."""
+    d = config.diagnostics
+    files: dict[str, str] = {}
+    answer_lines: list[str] = []
+    splits: dict[str, list[dict]] = {}
+    for split in DIAGNOSTIC_SPLITS:
+        cases, answers = diagnostic_cases(d.seed, split, target_tokens = d.target_tokens)
+        files[f"{split}/{_CASES_NAME}"] = "".join(_canonical(dataclasses.asdict(c)) + "\n" for c in cases)
+        answer_lines += [_canonical(answer_record(answers[c.case_id])) for c in cases]
+        splits[split] = [{"case_id": c.case_id, "case_hash": case_hash(c)} for c in cases]
+    files[SEALED_ANSWERS.name] = "".join(line + "\n" for line in answer_lines)
+    files[_SPLITS_NAME] = json.dumps(
+        {"seed": d.seed, "target_tokens": d.target_tokens, "splits": splits}, sort_keys = True, indent = 1
+    )
+    return files
+
+
+def _generation_saved(side: Path, generation: str, digests: dict[str, str]) -> bool:
+    """True when ``side`` holds this generation, complete and verified; False when it holds
+    nothing yet, or an unfinished copy of this same generation. Anything else refuses."""
+    marker = side / "complete.json"
+    if marker.exists():
+        done = _read_json(marker)
+        saved = done.get("generation") if isinstance(done, dict) else None
+        if saved != generation:
+            raise GenerationMismatch(
+                f"refusing: {side} already holds diagnostic generation {saved}, and this config generates "
+                f"{generation}. Saved generations are never replaced; to regenerate before freeze (a new "
+                "diagnostics.target_tokens from calibration), use a new experiment_id."
+            )
+        if done.get("files") != digests or not _verifies(side, digests):
+            raise GenerationMismatch(f"refusing: {side} no longer matches its checksums in complete.json")
+        return True
+    for name, digest in digests.items():
+        path = side / name
+        if path.exists() and (path.is_symlink() or _sha256_file(path) != digest):
+            raise GenerationMismatch(
+                f"refusing: {path} belongs to another, unfinished generation; use a new experiment_id"
+            )
+    return False
+
+
+def generate_diagnostics(config: Config) -> dict:
+    """Write the sealed dev and held-out splits under ``data/`` and copy them to Drive.
+
+    Files: ``{dev,heldout}/cases.jsonl`` (cases, no answers), ``answers.sealed.jsonl`` (mode
+    0444, ``scoring.answer_record`` lines, read only by ``scoring``) and ``splits.json`` (seed,
+    target, ids and case hashes). As in ``Attempt.complete``: Drive's copy is verified by
+    checksum and its ``complete.json`` (file digests plus the generation hash) is written before
+    the local one. The same generation again is a no-op (or restores a missing side); another
+    generation on either side raises GenerationMismatch."""
+    texts = diagnostic_files(config)
+    digests = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in sorted(texts.items())}
+    generation = hashlib.sha256(_canonical(digests).encode("utf-8")).hexdigest()
+    _require_mounted(config.durable_root)
+    sides = _data_sides(config)
+    saved = [_generation_saved(side, generation, digests) for side in sides]
+    result = {"generation": generation, "files": digests, "data_dirs": [str(s) for s in sides]}
+    if all(saved):
+        return {**result, "status": "unchanged"}
+    local = sides[0]
+    sealed = local / SEALED_ANSWERS.name
+    if not saved[0]:
+        for name, text in texts.items():
+            if not (local / name).exists():
+                _write_atomic(local / name, text)
+    os.chmod(sealed, 0o444)
+    if not _verifies(local, digests):
+        raise RuntimeError(f"{local} failed checksum verification after writing")
+    done = json.dumps(
+        {"generation": generation, "files": digests, "seed": config.diagnostics.seed,
+         "target_tokens": config.diagnostics.target_tokens}, sort_keys = True, indent = 1,
+    )
+    for side, ok in zip(sides[1:], saved[1:]):
+        if ok:
+            continue
+        _require_mounted(config.durable_root)
+        for name in digests:
+            if not (side / name).exists():
+                (side / name).parent.mkdir(parents = True, exist_ok = True)
+                shutil.copy2(local / name, side / name)  # keeps the sealed file's 0444
+        if not _verifies(side, digests):
+            raise RuntimeError(f"durable copy {side} failed checksum verification")
+        _write_atomic(side / "complete.json", done)
+    if not saved[0]:
+        _write_atomic(local / "complete.json", done)
+    return {**result, "status": "written"}
+
+
+def read_diagnostic_cases(config: Config, split: str) -> list[Case]:
+    """One split's cases from the local ``data/`` (``generate-diagnostics`` restores it from
+    Drive), each verified against ``splits.json``. Opens no answer file and no other split."""
+    if split not in DIAGNOSTIC_SPLITS:
+        raise ValueError(f"split must be one of {DIAGNOSTIC_SPLITS}, got {split!r}")
+    data = config.experiment_dir / _DATA_DIR
+    done = _read_json(data / "complete.json")
+    if not isinstance(done, dict):
+        raise ValueError(f"{data} has no completed generation; run generate-diagnostics first")
+    path = data / split / _CASES_NAME
+    for name in (f"{split}/{_CASES_NAME}", _SPLITS_NAME):
+        if not (data / name).is_file() or _sha256_file(data / name) != (done.get("files") or {}).get(name):
+            raise ValueError(f"{data / name} does not match the generation's complete.json")
+    listed = json.loads((data / _SPLITS_NAME).read_text(encoding = "utf-8"))["splits"][split]
+    cases = []
+    for line in path.read_text(encoding = "utf-8").splitlines():
+        row = json.loads(line)
+        cases.append(Case(**{**row, "tags": tuple(row["tags"]), "source": tuple(row["source"]), "rounds": tuple(row["rounds"])}))
+    found = [{"case_id": c.case_id, "case_hash": case_hash(c)} for c in cases]
+    if found != listed:
+        raise ValueError(f"{path} does not match the ids and case hashes in splits.json")
+    return cases
+
+
+def _generation_id(config: Config) -> str:
+    return json.loads((config.experiment_dir / _DATA_DIR / "complete.json").read_text(encoding = "utf-8"))["generation"]
+
+
+def _write_record(config: Config, name: str, obj: Any) -> Path:
+    """A measurement record at the experiment's top level, local and on Drive. Re-measuring
+    replaces it; each one names the generation it measured."""
+    _require_mounted(config.durable_root)
+    text = json.dumps(obj, sort_keys = True, indent = 1, default = str, ensure_ascii = False)
+    path = config.experiment_dir / name
+    _write_atomic(path, text)
+    if config.durable_root is not None:
+        _write_atomic(Path(config.durable_root) / config.experiment_id / name, text)
+    return path
+
+
+def _rendered(case: Case, ctx: ContextConfig, counter: "LiveCounter") -> list[dict]:
+    """What a replay sends at ``ctx`` before its probe: the system prompt and the capped source."""
+    source, _ = prepare_case(case, ctx, counter.count_text)
+    return _with_system(case, source)
+
+
+def calibrate_diagnostics(config: Config, client) -> dict:
+    """Development only: count each dev case's rendered source with Studio's tokenizer at both
+    sizes and estimate its Native checkpoints as floor(tokens / prompt_budget). The measured
+    count comes from the dev Native cells (Task 4); a case below ``min_checkpoints`` means
+    adjusting ``diagnostics.target_tokens`` and regenerating before freeze. Writes calibration.json."""
+    cases = read_diagnostic_cases(config, "dev")
+    minimum = config.diagnostics.min_checkpoints
+    counters = {name: LiveCounter(client, max_tokens = ctx.max_output_tokens) for name, ctx in config.contexts.items()}
+    rows = []
+    for case in cases:
+        for name in CONSTRAINED:
+            ctx = config.contexts[name]
+            tokens = counters[name].count(_rendered(case, ctx, counters[name]))
+            estimate = tokens // ctx.prompt_budget
+            rows.append({
+                "case_id": case.case_id, "case_hash": case_hash(case), "context": name,
+                "source_tokens": tokens, "prompt_budget": ctx.prompt_budget,
+                "estimated_checkpoints": estimate, "below_min": estimate < minimum,
+            })
+    below = [
+        {"case_id": r["case_id"], "context": r["context"], "estimated_checkpoints": r["estimated_checkpoints"]}
+        for r in rows if r["below_min"]
+    ]
+    record = {
+        "split": "dev", "generation": _generation_id(config), "seed": config.diagnostics.seed,
+        "target_tokens": config.diagnostics.target_tokens, "min_checkpoints": minimum,
+        "estimate_rule": CHECKPOINT_ESTIMATE_RULE,
+        "measured_checkpoints": "measured from the dev Native cells' checkpoints (Task 4), not here",
+        "contexts": {n: dataclasses.asdict(c) for n, c in config.contexts.items()},
+        "cases": rows, "below_min": below, "passed": not below, "measured_at": time.time(),
+    }
+    _write_record(config, CALIBRATION_NAME, record)
+    return record
+
+
+def full_fit_outcome(fit: bool, case_ids: Sequence[str]) -> dict:
+    """The scope cut: Full runs at the window it was sized for, or not at all."""
+    if fit:
+        return {"full": "included"}
+    return {"full": "dropped", "affected_cases": sorted(case_ids), "rule": FULL_DROP_RULE}
+
+
+def full_fit(
+    config: Config, client, *, cmdlines = running_llama_server_cmdlines,
+    read_memory: Callable[[], list[int]] = read_gpu_memory_mib,
+) -> dict:
+    """Size Full on every split's longest rendered input (tokenize-only: held-out cases are
+    counted, never generated from, and no answer is opened), load it once at
+    ``derive_full_context`` (or the configured size) while sampling GPU memory, verify what
+    llama-server runs, and write full_fit.json. A window that does not fit is never shrunk: Full
+    is dropped from the affected cells and reported."""
+    output = config.full.max_output_tokens
+    measures, ids = [], []
+    for split in DIAGNOSTIC_SPLITS:
+        for case in read_diagnostic_cases(config, split):
+            ids.append(case.case_id)
+            for name in CONSTRAINED:
+                counter = LiveCounter(client, max_tokens = output)
+                messages = _rendered(case, config.contexts[name], counter)
+                tokens = counter.count(messages + [_probe_message(case.probe, messages)])
+                measures.append({"case_id": case.case_id, "split": split, "context": name, "tokens": tokens})
+    longest = max(measures, key = lambda m: m["tokens"])
+    derived = derive_full_context(longest["tokens"], output)
+    size = config.full.context_length or derived
+    record: dict[str, Any] = {
+        "generation": _generation_id(config), "splits_counted": list(DIAGNOSTIC_SPLITS), "tokenize_only": True,
+        "longest_tokens": longest["tokens"], "longest_cell": f"{longest['case_id']}/{longest['context']}",
+        "margin": full_margin(longest["tokens"]), "margin_rule": FULL_MARGIN_RULE,
+        "derived_context_length": derived, "context_length": size, "max_output_tokens": output,
+        "measures": measures, "load_reply": None, "load_error": None, "load_seconds": None, "status": None,
+        "llama_server_cmdlines": [], "peak_vram_mib": None, "vram_samples": 0, "vram_read_errors": 0,
+    }
+    problems = []
+    if size < longest["tokens"] + output:
+        problems.append(f"full.context_length {size} is below the longest input {longest['tokens']} plus {output} output")
+    else:
+        sampler = GpuMemorySampler(read_memory)
+        started = time.time()
+        with sampler:
+            try:
+                record["load_reply"] = client.load(
+                    load_payload(config.model.repo, config.model.gguf_variant, context_length = size)
+                )
+            except (AdapterError, OSError, RuntimeError, ValueError) as exc:
+                record["load_error"] = str(exc)
+                problems.append(f"loading Full at {size} failed: {exc}")
+            record["load_seconds"] = round(time.time() - started, 1)
+            if record["load_error"] is None:
+                record["status"] = status = client.status()
+                problems += verify_loaded_status(status, context_length = size)
+                found = record["llama_server_cmdlines"] = cmdlines()
+                if len(found) != 1:
+                    problems.append(f"expected one llama-server process, found {len(found)}")
+                else:
+                    problems += llama_server_flag_problems(found[0], context_length = size)
+                    problems += model_revision_problems(found[0], revision = config.model.revision)
+        record.update(peak_vram_mib = sampler.peak_mib, vram_samples = sampler.samples, vram_read_errors = sampler.errors)
+    fit = not problems
+    record.update(problems = problems, fit = fit, outcome = full_fit_outcome(fit, ids), measured_at = time.time())
+    _write_record(config, FULL_FIT_NAME, record)
+    return record
+
+
+def _studio_client(config: Config, base_url: Optional[str]):
     base_url = base_url or f"http://{config.studio.host}:{config.studio.port}"
     client = StudioClient(base_url)
     try:
@@ -2775,6 +3075,47 @@ def smoke_cli(config: Config, *, base_url: Optional[str], scope: str, resume: bo
         client.login_from_home(config.studio.home)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"cannot reach Studio at {base_url}: {exc}", file = sys.stderr)
+        return None
+    return client
+
+
+def generate_diagnostics_cli(config: Config, *, calibrate: bool, fit_full: bool, base_url: Optional[str]) -> int:
+    try:
+        result = generate_diagnostics(config)
+    except GenerationMismatch as exc:
+        print(str(exc), file = sys.stderr)
+        return 2
+    print(f"diagnostic generation {result['generation']} {result['status']}: {', '.join(result['data_dirs'])}")
+    if not (calibrate or fit_full):
+        return 0
+    client = _studio_client(config, base_url)
+    if client is None:
+        return 1
+    if calibrate:
+        record = calibrate_diagnostics(config, client)
+        for row in record["cases"]:
+            print(f"{row['case_id']} [{row['context']}]: {row['source_tokens']} tokens, "
+                  f"~{row['estimated_checkpoints']} checkpoint(s){' BELOW MINIMUM' if row['below_min'] else ''}")
+        if not record["passed"]:
+            print(f"dev cases below {record['min_checkpoints']} estimated checkpoints: adjust "
+                  "diagnostics.target_tokens (development only) and regenerate before freeze", file = sys.stderr)
+            return 1
+        return 0
+    record = full_fit(config, client)
+    print(f"full: longest {record['longest_cell']} = {record['longest_tokens']} tokens, window "
+          f"{record['context_length']}, peak VRAM {record['peak_vram_mib']} MiB, fit {record['fit']}")
+    if not record["fit"]:
+        for problem in record["problems"]:
+            print(f"  - {problem}", file = sys.stderr)
+        print(f"{FULL_DROP_RULE}; stop before freeze and bring full_fit.json to the user", file = sys.stderr)
+        return 1
+    return 0
+
+
+def smoke_cli(config: Config, *, base_url: Optional[str], scope: str, resume: bool,
+              stop_after: Optional[int], capture_log: Optional[str]) -> int:
+    client = _studio_client(config, base_url)
+    if client is None:
         return 1
     capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
     if not capture.exists():
@@ -2797,13 +3138,15 @@ def _describe(config: Config) -> str:
     lines.append(
         f"pins: llama.cpp {env.llama_cpp_release}, GPU {env.gpu_name} (compute {env.gpu_compute_capability})"
     )
+    d = config.diagnostics
+    lines.append(f"diagnostics: seed {d.seed}, target {d.target_tokens} tokens, min {d.min_checkpoints} checkpoints")
     return "\n".join(lines)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog = "python -m experiments.auto_compaction.runner")
     sub = parser.add_subparsers(dest = "command", required = True)
-    for name in ("validate-config", "preflight", "smoke", *_LATER):
+    for name in ("validate-config", "preflight", "smoke", "generate-diagnostics", *_LATER):
         command = sub.add_parser(name)
         command.add_argument("--config", required = True)
         if name == "run":
@@ -2813,6 +3156,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if name == "preflight":
             command.add_argument("--base-url", default = None)
             command.add_argument("--context", choices = CONSTRAINED, default = None)
+        if name == "generate-diagnostics":
+            live = command.add_mutually_exclusive_group()
+            live.add_argument("--calibrate", action = "store_true", help = "count dev cases (model loaded)")
+            live.add_argument("--full-fit", action = "store_true", help = "size and load Full on the L4")
+            command.add_argument("--base-url", default = None)
         if name == "smoke":
             command.add_argument("--context", choices = SMOKE_SCOPES, default = "constrained_a")
             command.add_argument("--resume", action = "store_true")
@@ -2840,6 +3188,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return smoke_cli(
             config, base_url = args.base_url, scope = args.context, resume = args.resume,
             stop_after = args.stop_after_case, capture_log = args.capture_log,
+        )
+    if args.command == "generate-diagnostics":
+        return generate_diagnostics_cli(
+            config, calibrate = args.calibrate, fit_full = args.full_fit, base_url = args.base_url
         )
     print(f"{args.command} is not implemented yet (lands on {_LATER[args.command]})", file = sys.stderr)
     return 2

@@ -1,7 +1,9 @@
 # Auto-compaction evaluation run config. Validated by runner.validate_config; unknown keys fail.
 # Budgets follow Studio's own formula: prompt_budget = context - min(max_output, context // 4).
 
-experiment_id: day2-smoke
+# Day 3 runs under its own id (ruling R43): Day 2's day2-smoke records on Drive stay untouched
+# and never resume under this config.
+experiment_id: day3-diagnostics
 runtime_root: /content/auto-compaction-eval
 # Google Drive, authorized by the user on 2026-12-04. Case records land in
 # <durable_root>/<experiment_id>/cases/, each verified by checksum with complete.json written last.
@@ -64,3 +66,11 @@ environment:
   llama_cpp_release: b12858-mix-86f7dbf   # its cuda13-older bundle lists sm 75/80/86/89
   gpu_name: L4                            # whole model name in nvidia-smi ("NVIDIA L4", not L40S)
   gpu_compute_capability: "8.9"
+
+# Diagnostic generation (generate-diagnostics). Cases are deterministic in (seed, target_tokens)
+# and the generator code; a different generation never replaces a saved one. target_tokens may
+# change only on development calibration evidence, before freeze, under a new experiment_id.
+diagnostics:
+  seed: 3407
+  target_tokens: 13500
+  min_checkpoints: 3          # fewest Native checkpoints a dev case must reach at each size
