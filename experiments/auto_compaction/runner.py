@@ -1654,25 +1654,51 @@ class CaptureLog:
 
     def __init__(self, path: Optional[Path]):
         self.path = Path(path) if path else None
+        # Incremental scan of the append-only log, so each call reads only the bytes added since
+        # the last one: _starts[i] is the byte offset where complete line i starts.
+        self._starts: list[int] = [0]
+        self._scanned = 0
+
+    def _scan(self) -> int:
+        """Bytes in the file now; extends ``_starts`` over the complete lines added since the last scan."""
+        size = self.path.stat().st_size
+        if size < self._scanned:  # replaced or truncated: start over
+            self._starts, self._scanned = [0], 0
+        if size > self._scanned:
+            with open(self.path, "rb") as handle:
+                handle.seek(self._scanned)
+                block = handle.read(size - self._scanned)
+            base = self._scanned
+            at = block.find(b"\n")
+            while at != -1:
+                self._starts.append(base + at + 1)
+                at = block.find(b"\n", at + 1)
+            self._scanned = self._starts[-1]  # rescan a trailing partial line next time
+        return size
 
     def position(self) -> Optional[int]:
+        """Lines in the log so far (a trailing line without its newline counts, as when iterating)."""
         if self.path is None:
             return None
         if not self.path.exists():
             return 0
-        with open(self.path, "rb") as handle:
-            return sum(1 for _ in handle)
+        size = self._scan()
+        complete = len(self._starts) - 1
+        return complete + (1 if size > self._starts[-1] else 0)
 
     def read(self, start: Optional[int], end: Optional[int]) -> list[dict]:
         if self.path is None or start is None or end is None or end <= start or not self.path.exists():
             return []
+        self._scan()
         rows = []
-        with open(self.path, encoding = "utf-8") as handle:
-            for index, line in enumerate(handle):
+        first = min(start, len(self._starts) - 1)
+        with open(self.path, "rb") as handle:  # byte offsets: seek in binary, decode each line
+            handle.seek(self._starts[first])
+            for index, line in enumerate(handle, first):
                 if index >= end:
                     break
                 if index >= start:
-                    rows.append(json.loads(line))
+                    rows.append(json.loads(line.decode("utf-8")))
         return rows
 
 
@@ -3058,6 +3084,7 @@ def calibrate_diagnostics(config: Config, client) -> dict:
     sizes and estimate its Native checkpoints as floor(tokens / prompt_budget). The measured
     count comes from the dev Native cells (Task 4); a case below ``min_checkpoints`` means
     adjusting ``diagnostics.target_tokens`` and regenerating before freeze. Writes calibration.json."""
+    started = time.monotonic()
     cases = read_diagnostic_cases(config, "dev")
     minimum = config.diagnostics.min_checkpoints
     counters = {name: LiveCounter(client, max_tokens = ctx.max_output_tokens) for name, ctx in config.contexts.items()}
@@ -3083,6 +3110,7 @@ def calibrate_diagnostics(config: Config, client) -> dict:
         "measured_checkpoints": "measured from the dev Native cells' checkpoints (Task 4), not here",
         "contexts": {n: dataclasses.asdict(c) for n, c in config.contexts.items()},
         "cases": rows, "below_min": below, "passed": not below, "measured_at": time.time(),
+        "elapsed_s": round(time.monotonic() - started, 3),  # GPU-attached time, for projection.json (R48)
     }
     _write_record(config, CALIBRATION_NAME, record)
     return record
@@ -3104,6 +3132,7 @@ def full_fit(
     ``derive_full_context`` (or the configured size) while sampling GPU memory, verify what
     llama-server runs, and write full_fit.json. A window that does not fit is never shrunk: Full
     is dropped from the affected cells and reported."""
+    began = time.monotonic()
     output = config.full.max_output_tokens
     measures, ids = [], []
     for split in DIAGNOSTIC_SPLITS:
@@ -3151,7 +3180,8 @@ def full_fit(
                     problems += model_revision_problems(found[0], revision = config.model.revision)
         record.update(peak_vram_mib = sampler.peak_mib, vram_samples = sampler.samples, vram_read_errors = sampler.errors)
     fit = not problems
-    record.update(problems = problems, fit = fit, outcome = full_fit_outcome(fit, ids), measured_at = time.time())
+    record.update(problems = problems, fit = fit, outcome = full_fit_outcome(fit, ids), measured_at = time.time(),
+                  elapsed_s = round(time.monotonic() - began, 3))  # counting + load, for projection.json (R48)
     _write_record(config, FULL_FIT_NAME, record)
     return record
 
@@ -3723,18 +3753,28 @@ def candidate_result(value: Any, choice: Optional[dict], rows: Sequence[dict], c
     }
 
 
+class NoValidCells(ValueError):
+    """A tuning candidate has no attempted (non-invalid_protocol) cell: nothing to decide on."""
+
+
 def choose(step_results: Sequence[dict]) -> dict:
     """The winner: highest dev accuracy (exact fractions, so 1/4 ties 2/8); then the lowest total
-    cost; then the first candidate. A candidate with nothing attempted ranks below any accuracy."""
+    cost; then the first candidate. Refuses (NoValidCells) when any candidate attempted no valid
+    cell, so a step is never decided on all-invalid data. When an accuracy tie involves a
+    candidate with unknown usage, cost cannot be compared, so the first tied candidate wins and
+    ``decided_by`` says why (ruling R51)."""
     from fractions import Fraction
 
-    def accuracy(result: dict) -> Fraction:
-        return Fraction(result["correct"], result["attempted"]) if result["attempted"] else Fraction(-1)
-
+    empty = [r["value"] for r in step_results if not r["attempted"]]
+    if empty:
+        raise NoValidCells(f"candidate(s) {empty} have no attempted cell (all invalid_protocol or none registered)")
+    accuracy = lambda result: Fraction(result["correct"], result["attempted"])
     best = max(accuracy(r) for r in step_results)
     tied = [i for i, r in enumerate(step_results) if accuracy(r) == best]
     decided_by = "accuracy"
-    if len(tied) > 1:
+    if len(tied) > 1 and any(step_results[i]["cost"].get("calls_with_unknown_usage") for i in tied):
+        decided_by = "first_candidate_unknown_usage"
+    elif len(tied) > 1:
         cheapest = min(step_results[i]["cost"]["total_tokens"] for i in tied)
         tied = [i for i in tied if step_results[i]["cost"]["total_tokens"] == cheapest]
         decided_by = "total_cost" if len(tied) == 1 else "first_candidate"
@@ -3754,6 +3794,58 @@ def _append_stage(config: Config, record: dict) -> None:
     _write_atomic(local, text)
     if durable is not None:
         _write_atomic(durable, text)
+
+
+HEARTBEATS_DIR = f"{DEV_DIR}/heartbeats"
+
+
+def _write_heartbeat(config: Config, record: dict) -> None:
+    """``dev/heartbeats/<run_id>.json`` (local and Drive): when this stage run was last alive."""
+    beat = {"run_id": record["run_id"], "stage": record["stage"], "started": record["started"], "last_seen": time.time()}
+    _write_record(config, f"{HEARTBEATS_DIR}/{record['run_id']}.json", beat)
+
+
+def dev_stage_seconds(config: Config) -> dict:
+    """Wall time of every dev stage run: finished runs by their wall_s, and runs with a started
+    line but no finished one (killed mid-run) from start to their last heartbeat."""
+    lines = _stage_records(config)
+    finished = {r.get("run_id"): r for r in lines if r.get("event", "finished") == "finished"}
+    finished_s = sum(float(r.get("wall_s") or 0.0) for r in finished.values())
+    interrupted = []
+    for line in lines:
+        if line.get("event") != "started" or line.get("run_id") in finished:
+            continue
+        beat = _read_record(config, f"{HEARTBEATS_DIR}/{line['run_id']}.json")
+        last = beat.get("last_seen") if isinstance(beat, dict) else None
+        seconds = max(0.0, float(last) - float(line["started"])) if isinstance(last, (int, float)) else 0.0
+        interrupted.append({"run_id": line["run_id"], "stage": line.get("stage"), "seconds": round(seconds, 3),
+                            "heartbeat": last is not None})
+    return {"finished_s": round(finished_s, 3), "interrupted_s": round(sum(i["seconds"] for i in interrupted), 3),
+            "interrupted_runs": interrupted, "total_s": round(finished_s + sum(i["seconds"] for i in interrupted), 3)}
+
+
+def day3_other_seconds(config: Config) -> tuple[dict[str, float], list[str]]:
+    """GPU-attached Day 3 time outside the dev stages (R48): preflight loads (both sizes),
+    calibration and the Full fit. Returns the seconds per component and the components with no record."""
+    components: dict[str, float] = {}
+    missing: list[str] = []
+    for name in CONSTRAINED:
+        record = _read_json(config.experiment_dir / "preflight" / f"{name}.json")
+        seconds = record.get("load_seconds") if isinstance(record, dict) else None
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            components[f"preflight_{name}_s"] = float(seconds)
+        else:
+            missing.append(f"preflight_{name}")
+    for key, name in (("calibrate_s", CALIBRATION_NAME), ("full_fit_s", FULL_FIT_NAME)):
+        record = _read_record(config, name)
+        seconds = record.get("elapsed_s") if isinstance(record, dict) else None
+        if not isinstance(seconds, (int, float)) and isinstance(record, dict):
+            seconds = record.get("load_seconds")  # a record from before elapsed_s: at least its load
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            components[key] = float(seconds)
+        else:
+            missing.append(key[:-2])
+    return components, missing
 
 
 def _stage_records(config: Config) -> list[dict]:
@@ -3776,6 +3868,7 @@ class DevTuning:
         self.cmdlines = cmdlines or (lambda: running_llama_server_cmdlines())
         self.cases = {case.case_id: case for case in read_diagnostic_cases(config, "dev")}
         self.failures: list[dict] = []
+        self._heartbeat: Callable[[], None] = lambda: None
 
     def _ensure_loaded(self, label: str, size: int, record: dict) -> list[str]:
         """Load ``size`` unless it is already what Studio reports, then verify status, the single
@@ -3802,6 +3895,7 @@ class DevTuning:
         except Exception as exc:  # noqa: BLE001 - e.g. OOM on load
             problems = [f"loading {label} at {size} failed: {type(exc).__name__}: {exc}"]
         entry["problems"] = problems
+        self._heartbeat()
         if problems:
             print(f"{label}: the loaded model is not a verified {size}-token window; nothing runs at this size:", file = sys.stderr)
             for problem in problems:
@@ -3813,8 +3907,16 @@ class DevTuning:
         for case_id, context, policy in cells:
             case = self.cases[case_id]
             ctx = self.config.contexts[context]
-            todo.append((case, context, lambda case = case, ctx = ctx, policy = policy: runner_._run_cell(case, ctx, policy), policy))
+            todo.append((case, context, self._beating(lambda case = case, ctx = ctx, policy = policy: runner_._run_cell(case, ctx, policy)), policy))
         return todo
+
+    def _beating(self, go: Callable[[], bool]) -> Callable[[], bool]:
+        def run() -> bool:
+            try:
+                return go()
+            finally:
+                self._heartbeat()
+        return run
 
     def _run(self, groups: list[dict], runners: dict[str, DiagnosticRun], full_size: Optional[int],
              record: dict, *, resume: bool) -> bool:
@@ -3853,7 +3955,7 @@ class DevTuning:
                     go = lambda case = case, ctx = ctx: run._run_cell(case, ctx, "full")
                 else:
                     go = lambda case = case, context = context, src = entry["reused_from"]: run._reuse_cell(case, context, src)
-                todo.append((case, context, go, "full"))
+                todo.append((case, context, self._beating(go), "full"))
             run._cells(todo, resume = resume, stop_after = None)
         return True
 
@@ -3862,6 +3964,18 @@ class DevTuning:
         if stage not in (*TUNING_ORDER, "confirmation"):
             print(f"development tuning and confirmation are recorded; next stage: {stage}")
             return 0
+        if self.capture_log is None or not Path(self.capture_log).is_file():
+            print(f"no capture log at {self.capture_log}: without it every cell fails captures_complete and ends "
+                  "invalid_protocol. Launch Studio with the capture hook (notebook launch cell) and pass --capture-log.",
+                  file = sys.stderr)
+            return 1
+        preflight = [p for name in CONSTRAINED for p in preflight_record_problems(self.config.experiment_dir, name)]
+        if preflight:
+            print("preflight did not pass for both sizes, so nothing loads or runs; run preflight for "
+                  f"{' and '.join(CONSTRAINED)} first:", file = sys.stderr)
+            for problem in preflight:
+                print(f"  - {problem}", file = sys.stderr)
+            return 1
         winners = tuning_winners(self.config)
         full_included, full_size, full_note = (False, None, "Full runs with the first step only")
         if stage == TUNING_ORDER[0]:
@@ -3878,7 +3992,14 @@ class DevTuning:
                   "them, or use a new experiment_id. Nothing is scored twice.", file = sys.stderr)
             return 2
         record: dict[str, Any] = {"stage": stage, "started": time.time(), "resume": resume, "loads": [],
-                                  "groups": [g["run"] for g in groups], "full": full_note}
+                                  "groups": [g["run"] for g in groups], "full": full_note,
+                                  "run_id": uuid.uuid4().hex, "event": "finished"}
+        # A started line first, then a heartbeat after every load and cell: a stage killed mid-run
+        # still counts from its start to its last heartbeat (ruling R48).
+        _append_stage(self.config, {"event": "started", "run_id": record["run_id"], "stage": stage,
+                                    "started": record["started"]})
+        self._heartbeat = lambda: _write_heartbeat(self.config, record)
+        self._heartbeat()
         print(f"dev stage {stage}: {sum(len(g['cells']) for g in groups)} cell(s) in {', '.join(record['groups'])}", flush = True)
         loaded = False
         try:
@@ -3916,7 +4037,12 @@ class DevTuning:
             result.update(run = group["run"], scores = str(_latest_scores(store.experiment_dir)))
             results.append(result)
         if any(g["cells"] for g in candidates):
-            picked = choose(results)
+            try:
+                picked = choose(results)
+            except NoValidCells as exc:
+                print(f"{stage}: no winner recorded, the step stays pending: {exc}. Every cell's validity.json says "
+                      "why; fix the protocol problem and rerun under a new experiment_id.", file = sys.stderr)
+                return 1
         else:
             picked = {"index": 0, "value": results[0]["value"], "decided_by": "no_affected_policy_configured"}
         winner = candidates[picked["index"]]["choice"]
@@ -4050,16 +4176,18 @@ def heldout_matrix(heldout: Sequence[tuple[str, bool]], policies: Sequence[str])
 
 def project_heldout(
     *, measured: Sequence[dict], loads: dict[str, list[float]], wall_s: float, heldout: Sequence[tuple[str, bool]],
-    policies: Sequence[str], budget_hours: float,
+    policies: Sequence[str], budget_hours: float, other_spent: Optional[dict[str, float]] = None,
 ) -> dict:
     """Project the held-out matrix from measured dev time, and cut scope in the spec's order when it
     does not fit what is left of ``budget_hours``.
 
     ``measured``: one row per dev cell, ``{"policy", "context", "ran", "by_purpose": {purpose:
     {"calls", "elapsed_s"}}}`` (all attempts). Seconds per cell for a ``policy/context`` is the
-    mean over the dev cells that ran (Full: over every Full cell, under ``full/full``). Projected
-    time = (cells x seconds per cell + one load per size) x overhead, where overhead = measured
-    stage wall time / (call time + load time), at least 1. Spent = the larger of the two. If the
+    mean over the dev cells that ran (Full: over every Full cell, under ``full/full``; Summary's
+    candidates pooled). Projected time = (cells x seconds per cell + one load per size) x
+    overhead, where overhead = measured stage wall time / (call time + load time), at least 1.
+    Spent = the larger of the two for the dev stages, plus ``other_spent`` (preflights,
+    calibration, Full fit: everything GPU-attached on Day 3, ruling R48). If the
     projection is over the remaining budget, Mask is cut first (SPEC_CUT_ORDER); the other cuts
     are LongMemEval's, so if it still does not fit the run stops before freeze. No validity gate
     is ever cut."""
@@ -4086,7 +4214,9 @@ def project_heldout(
     load_s = sum(sum(v) for v in loads.values())
     measured_s = call_s + load_s
     overhead = max(1.0, wall_s / measured_s) if measured_s > 0 and wall_s > 0 else 1.0
-    spent_s = max(wall_s, measured_s)
+    dev_s = max(wall_s, measured_s)
+    spent_components = {**(other_spent or {}), "dev_stages_s": round(dev_s, 3)}
+    spent_s = sum(spent_components.values())
     ceiling_s = budget_hours * 3600.0
     remaining_s = ceiling_s - spent_s
 
@@ -4113,14 +4243,17 @@ def project_heldout(
     total_s, matrix, problems = projected(kept)
     record: dict[str, Any] = {
         "ceiling_hours": budget_hours, "ceiling_s": ceiling_s, "spent_s": round(spent_s, 1),
+        "spent_components": spent_components,
         "remaining_s": round(remaining_s, 1), "overhead_ratio": round(overhead, 4),
         "measured_call_s": round(call_s, 1), "measured_load_s": round(load_s, 1), "measured_wall_s": round(wall_s, 1),
         "per_call_kind": per_kind, "per_cell": per_cell, "load_seconds": load_means,
         "projected_before_cuts_s": round(total_s, 1), "matrix_before_cuts": matrix,
         "cut_order": list(SPEC_CUT_ORDER), "cuts": [], "validity_gates_cut": [],
-        "rule": ("projected = (held-out cells x measured seconds per dev cell of that policy/size + one load per "
-                 "size) x overhead; fits when projected <= ceiling - spent; cut in the spec's order, never a "
-                 "validity gate"),
+        "rule": ("projected = (held-out cells x mean measured seconds per dev cell of that policy/size, Summary's "
+                 "candidates pooled and Full pooled over sizes, + one load per size) x overhead; spent = every "
+                 "GPU-attached Day 3 component in spent_components (preflights, calibration, Full fit, every dev "
+                 "stage including interrupted ones); fits when projected <= ceiling - spent; cut in the spec's "
+                 "order, never a validity gate"),
     }
     fits = not problems and total_s <= remaining_s
     if not fits and not problems and "mask" in kept:
@@ -4130,7 +4263,7 @@ def project_heldout(
         record["cuts"].append({
             "cut": "mask", "order": 1, "at": time.time(),
             "reason": (f"projected {before / 3600:.2f} h of held-out work exceeds the {remaining_s / 3600:.2f} h left of the "
-                       f"{budget_hours:g} h budget ({spent_s / 3600:.2f} h spent on development); Mask is first in the "
+                       f"{budget_hours:g} h budget ({spent_s / 3600:.2f} h of Day 3 GPU time spent); Mask is first in the "
                        "spec's cut order, decided on measured cost, never on held-out accuracy"),
             "projected_before_s": round(before, 1), "projected_after_s": round(total_s, 1),
         })
@@ -4184,6 +4317,8 @@ def write_projection(config: Config) -> dict:
     stages = _stage_records(config)
     loads: dict[str, list[float]] = {}
     for stage in stages:
+        if stage.get("event", "finished") != "finished":
+            continue
         for load in stage.get("loads") or []:
             if load.get("loaded") and not load.get("problems"):
                 loads.setdefault(load["context"], []).append(float(load.get("load_seconds") or 0.0))
@@ -4192,12 +4327,15 @@ def write_projection(config: Config) -> dict:
         loads["full"] = [float(fit["load_seconds"])]
     included, _, full_note = full_plan(config)
     policies = [p for p in config.policies if p != "full" or included]
+    dev_time = dev_stage_seconds(config)
+    other, missing = day3_other_seconds(config)
     record = project_heldout(
-        measured = measured, loads = loads, wall_s = sum(float(s.get("wall_s") or 0.0) for s in stages),
+        measured = measured, loads = loads, wall_s = dev_time["total_s"],
         heldout = heldout_shape(config), policies = policies, budget_hours = config.diagnostics.gpu_hours_budget,
+        other_spent = other,
     )
-    record.update(full = full_note, gpu = config.environment.gpu_name, dev_cells_measured = len(measured),
-                  stage_runs = len(stages), generation = _generation_id(config), config_hash = config_hash(config),
+    record.update(dev_stage_time = dev_time, spent_components_missing = missing, full = full_note, gpu = config.environment.gpu_name, dev_cells_measured = len(measured),
+                  stage_runs = sum(1 for st in stages if st.get("event", "finished") == "finished"), generation = _generation_id(config), config_hash = config_hash(config),
                   generated_at = time.time())
     _write_record(config, PROJECTION_NAME, record)
     return record
@@ -4287,12 +4425,14 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
                 print(record["next_step"], file = sys.stderr)
                 return 1
             return 0
+        capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
+        if not capture.is_file():
+            print(f"run refused: no capture log at {capture}; every cell would fail captures_complete. Launch Studio "
+                  "with the capture hook (notebook launch cell) and pass --capture-log.", file = sys.stderr)
+            return 1
         client = _studio_client(config, base_url)
         if client is None:
             return 1
-        capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
-        if not capture.exists():
-            print(f"warning: no capture log at {capture}; every cell's captures check will fail", file = sys.stderr)
         return DevTuning(config, client, capture_log = capture).execute(resume = resume)
     except ValueError as exc:
         print(f"run refused: {exc}", file = sys.stderr)
