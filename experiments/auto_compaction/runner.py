@@ -514,14 +514,34 @@ class ReplayTuning:
     k_mode: str
 
 
-def replay_tuning(tuning: TuningConfig) -> ReplayTuning:
+# Day 3's fixed coordinate order (K, then M, then allocation, then threshold), and the
+# policies each key changes. Native and Full are never tuned; system_prefix_reserve stays fixed.
+TUNING_ORDER = ("trim_k", "recent_turns", "summary_allocations", "summary_thresholds")
+TUNING_AFFECTS = {
+    "trim_k": ("trim", "mask"),
+    "recent_turns": ("mask", "summary"),
+    "summary_allocations": ("summary",),
+    "summary_thresholds": ("summary",),
+}
+TUNED_POLICIES = ("trim", "mask", "summary")
+
+
+def replay_tuning(tuning: TuningConfig, choice: Optional[dict] = None) -> ReplayTuning:
     """The one place a replay picks its tuning: Day 2 smoke takes the first candidate of each
-    pair (ruling R6); Day 3 swaps in the tuned winner here."""
+    pair (ruling R6, ``choice`` None); Day 3 passes ``choice``, which overrides single keys of
+    TUNING_ORDER with one of that key's candidates."""
+    picked = {key: getattr(tuning, key)[0] for key in TUNING_ORDER}
+    for key, value in (choice or {}).items():
+        if key not in TUNING_ORDER:
+            raise ValueError(f"unknown tuning key {key!r}; expected one of {', '.join(TUNING_ORDER)}")
+        if value not in getattr(tuning, key):
+            raise ValueError(f"{key}={value!r} is not one of the candidates {getattr(tuning, key)}")
+        picked[key] = value
     return ReplayTuning(
-        allocation = tuning.summary_allocations[0],
-        threshold = tuning.summary_thresholds[0],
-        recent = tuning.recent_turns[0],
-        k_mode = tuning.trim_k[0],
+        allocation = picked["summary_allocations"],
+        threshold = picked["summary_thresholds"],
+        recent = picked["recent_turns"],
+        k_mode = picked["trim_k"],
     )
 
 
@@ -796,6 +816,7 @@ class OfflineReplay(_Rounds):
         summary_prompt: Optional[str] = None,
         shorten_prompt: Optional[str] = None,
         capture_position: Optional[CapturePosition] = None,
+        choice: Optional[dict] = None,
     ):
         super().__init__(case, source)
         self.capture_position = capture_position
@@ -816,7 +837,7 @@ class OfflineReplay(_Rounds):
         self.runtime = runtime
         self.summary_prompt = summary_prompt
         self.shorten_prompt = shorten_prompt
-        self.tuning = replay_tuning(tuning)
+        self.tuning = replay_tuning(tuning, choice)
         self.state: Any = {
             "trim": TrimState,
             "mask": lambda: MaskState(masked_ids = set(), trim = TrimState()),
@@ -1711,40 +1732,55 @@ def _int0(value: Any) -> int:
     return value if _is_count(value) else 0
 
 
-class SmokeRun:
-    """One ``smoke --context`` invocation: run the scope's cells into the ArtifactStore, then
-    rebuild ``smoke/gate.json`` from everything saved so far (all scopes)."""
+class CellRunner:
+    """Runs (case, context, policy) cells into an ArtifactStore, one attempt each, to a terminal
+    status. Shared by ``smoke`` (``SmokeRun``) and ``run`` (``DiagnosticRun``); the hooks below are
+    where they differ, and ``SmokeRun``'s keep Day 2's behaviour exactly."""
 
-    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines = running_llama_server_cmdlines):
+    # Statuses a reused Full cell keeps from the cell it reuses; any other ends "failed".
+    REUSE_KEEPS: tuple[str, ...] = ("completed",)
+
+    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines, store: ArtifactStore):
         self.config = config
         self.client = client
         self.capture = CaptureLog(capture_log)
         self.cmdlines = cmdlines
-        self.store = ArtifactStore(config.experiment_dir, config.durable_root, experiment_id = config.experiment_id)
-        cases, self.answers = smoke_cases(config.runtime.seed)
-        self.cases = {case.case_id: case for case in cases}
+        self.store = store
         self.config_digest = config_hash(config)
         self.summary_prompt = SUMMARY_PROMPT_PATH.read_text(encoding = "utf-8")
         self.shorten_prompt = SUMMARY_SHORTEN_PROMPT_PATH.read_text(encoding = "utf-8")
-        self.smoke_dir = config.experiment_dir / "smoke"
         self.failures: list[dict] = []
         self.completed = 0
 
-    # bookkeeping
+    # hooks
 
-    def _write(self, relative: str, obj: Any) -> Path:
-        _require_mounted(self.config.durable_root)
-        text = json.dumps(obj, sort_keys = True, indent = 1, default = str, ensure_ascii = False)
-        path = self.smoke_dir / relative
-        _write_atomic(path, text)
-        if self.config.durable_root is not None:
-            _write_atomic(Path(self.config.durable_root) / self.config.experiment_id / "smoke" / relative, text)
-        return path
+    def _policy_hash(self, policy: str) -> Optional[str]:
+        return policy_hash(policy, self.summary_prompt, self.shorten_prompt)
+
+    def _choice(self, policy: str) -> Optional[dict]:
+        """Tuning overrides for this policy's replay (``replay_tuning``); None is the first candidates."""
+        return None
+
+    def _labels(self, case: Case) -> dict:
+        """Result fields set before the replay runs."""
+        return {}
+
+    def _score(self, case: Case, prediction: str, result: dict) -> None:
+        """Called with the prediction of a replay that answered."""
+
+    def _finish(self, attempt: Attempt, case: Case, ctx: ContextConfig, policy: str, result: dict) -> None:
+        """Last look at a terminal result before ``complete``; may write files into the attempt and
+        change ``result["status"]``. An exception leaves the attempt incomplete (infrastructure)."""
+
+    def _outcome(self, result: dict) -> str:
+        return result["status"]
+
+    # bookkeeping
 
     def _done(self, case: Case, context: str, policy: str) -> bool:
         return self.store.is_completed(
             case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest,
-            policy_hash = policy_hash(policy, self.summary_prompt, self.shorten_prompt),
+            policy_hash = self._policy_hash(policy),
         )
 
     def _logger(self, attempt: Attempt) -> CallLog:
@@ -1784,6 +1820,7 @@ class SmokeRun:
             case, ctx, policy, lambda messages: counter.count(messages, log = False), self.client.stream_completion,
             log, self.config.tuning, source = source, count_text = counter.count_text, runtime = self.config.runtime,
             summary_prompt = self.summary_prompt, shorten_prompt = self.shorten_prompt, capture_position = position,
+            choice = self._choice(policy),
         )
 
     def _run_cell(self, case: Case, ctx: ContextConfig, policy: str) -> bool:
@@ -1794,7 +1831,7 @@ class SmokeRun:
             attempt = self.store.begin(
                 case.case_id, ctx.name, policy,
                 case_hash = case_hash(case), config_hash = self.config_digest, suite = case.suite,
-                policy_hash = policy_hash(policy, self.summary_prompt, self.shorten_prompt),
+                policy_hash = self._policy_hash(policy),
             )
         except Exception as exc:  # noqa: BLE001 - infrastructure: report and continue
             self._infra(where, exc)
@@ -1805,8 +1842,9 @@ class SmokeRun:
         thread_id = attempt.thread_id if policy == "native" else None
         result: dict[str, Any] = {
             **where, "attempt": attempt.number, "thread_id": thread_id, "tags": list(case.tags),
-            "forced": "smoke-forced" in case.tags, "tuning": dataclasses.asdict(replay_tuning(self.config.tuning)),
-            "prediction": None, "score": None, "checker": self.answers[case.case_id].checker,
+            "forced": "smoke-forced" in case.tags,
+            "tuning": dataclasses.asdict(replay_tuning(self.config.tuning, self._choice(policy))),
+            "prediction": None, **self._labels(case),
         }
         replay = None
         raw: list[int] = []
@@ -1829,7 +1867,7 @@ class SmokeRun:
                 result["source_tokens"] = counter.count(messages + [_probe_message(case.probe, messages)])
             prediction = replay.answer(case.probe)
             result["prediction"] = prediction
-            result["score"] = check_answer(self.answers[case.case_id], prediction)
+            self._score(case, prediction, result)
             status = "completed"
         except CannotFit as exc:
             status = "cannot_fit"
@@ -1854,20 +1892,25 @@ class SmokeRun:
             status = "invalid_protocol"
         result["status"] = status
         try:
+            self._finish(attempt, case, ctx, policy, result)
             attempt.complete(result)
         except Exception as exc:  # noqa: BLE001
             self._infra({**where, "attempt": attempt.number}, exc)
             return False
-        print(f"{case.case_id} / {ctx.name} / {policy}: {status}, score {result['score']}", flush = True)
+        print(f"{case.case_id} / {ctx.name} / {policy}: {self._outcome(result)}", flush = True)
         return True
 
     def completed_result(self, case: Case, context: str, policy: str) -> Optional[dict]:
         directory = self.store.completed_attempt(
-            case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest
+            case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest,
+            policy_hash = self._policy_hash(policy),
         )
         if directory is None:
             return None
         return json.loads((directory / "result.json").read_text(encoding = "utf-8"))
+
+    def _reuse_finish(self, attempt: Attempt, case: Case, context: str, source_context: str, result: dict) -> None:
+        """``_finish`` for a reused Full cell, which made no calls of its own."""
 
     def _reuse_cell(self, case: Case, context: str, source_context: str) -> bool:
         """A tool-free case's Full result serves every context; a failed first cell fails the
@@ -1883,19 +1926,65 @@ class SmokeRun:
             "score": first.get("score"), "checker": first.get("checker"), "tags": list(case.tags), "forced": False,
         }
         if status != "completed":
-            result["status"] = "failed"
+            result["status"] = status if status in self.REUSE_KEEPS else "failed"
             result["reuse_failure"] = f"the {source_context} Full cell this reuses ended {first.get('status')}"
         try:
             attempt = self.store.begin(
                 case.case_id, context, "full",
                 case_hash = case_hash(case), config_hash = self.config_digest, suite = case.suite,
+                policy_hash = self._policy_hash("full"),
             )
-            attempt.complete({**result, "attempt": attempt.number})
+            result["attempt"] = attempt.number
+            self._reuse_finish(attempt, case, context, source_context, result)
+            attempt.complete(result)
         except Exception as exc:  # noqa: BLE001
             self._infra(where, exc)
             return False
         print(f"{case.case_id} / {context} / full: {result['status']} (reused from {source_context})", flush = True)
         return True
+
+    def _cells(self, todo: list[tuple[Case, str, Callable[[], bool], str]], *, resume: bool, stop_after: Optional[int]) -> bool:
+        """Run cells in order; returns whether ``stop_after`` stopped the run early."""
+        for case, context, run, policy in todo:
+            if resume and self._done(case, context, policy):
+                continue
+            if stop_after is not None and self.completed >= stop_after:
+                return True
+            if run():
+                self.completed += 1
+        return False
+
+
+class SmokeRun(CellRunner):
+    """One ``smoke --context`` invocation: run the scope's cells into the ArtifactStore, then
+    rebuild ``smoke/gate.json`` from everything saved so far (all scopes)."""
+
+    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines = running_llama_server_cmdlines):
+        store = ArtifactStore(config.experiment_dir, config.durable_root, experiment_id = config.experiment_id)
+        super().__init__(config, client, capture_log = capture_log, cmdlines = cmdlines, store = store)
+        cases, self.answers = smoke_cases(config.runtime.seed)
+        self.cases = {case.case_id: case for case in cases}
+        self.smoke_dir = config.experiment_dir / "smoke"
+
+    def _labels(self, case: Case) -> dict:
+        return {"score": None, "checker": self.answers[case.case_id].checker}
+
+    def _score(self, case: Case, prediction: str, result: dict) -> None:
+        result["score"] = check_answer(self.answers[case.case_id], prediction)
+
+    def _outcome(self, result: dict) -> str:
+        return f"{result['status']}, score {result['score']}"
+
+    # bookkeeping
+
+    def _write(self, relative: str, obj: Any) -> Path:
+        _require_mounted(self.config.durable_root)
+        text = json.dumps(obj, sort_keys = True, indent = 1, default = str, ensure_ascii = False)
+        path = self.smoke_dir / relative
+        _write_atomic(path, text)
+        if self.config.durable_root is not None:
+            _write_atomic(Path(self.config.durable_root) / self.config.experiment_id / "smoke" / relative, text)
+        return path
 
     # scopes
 
@@ -1917,17 +2006,6 @@ class SmokeRun:
             counted_tokens = tokens, prompt_budget = ctx.prompt_budget,
         )
         self._write(f"{ctx.name}/oversized.json", record)
-
-    def _cells(self, todo: list[tuple[Case, str, Callable[[], bool], str]], *, resume: bool, stop_after: Optional[int]) -> bool:
-        """Run cells in order; returns whether ``stop_after`` stopped the run early."""
-        for case, context, run, policy in todo:
-            if resume and self._done(case, context, policy):
-                continue
-            if stop_after is not None and self.completed >= stop_after:
-                return True
-            if run():
-                self.completed += 1
-        return False
 
     def _run_constrained(self, scope: str, cells, record: dict, *, resume: bool, stop_after: Optional[int]) -> Optional[bool]:
         ctx = self.config.contexts[scope]
