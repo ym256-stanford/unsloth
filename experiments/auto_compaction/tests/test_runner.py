@@ -319,14 +319,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("constrained_a.context_length", err)
 
-    def test_later_day_commands_exist_but_refuse_to_run(self):
+    def test_freeze_is_implemented_and_refuses_without_development(self):
+        self.assertEqual(runner._LATER, {})
         with tempfile.TemporaryDirectory() as tmp:
-            path = self.write_config(tmp, sample_config())
-            for command in ("freeze",):
-                with self.subTest(command = command):
-                    code, _, err = self.run_cli(command, "--config", path)
-                    self.assertEqual(code, 2)
-                    self.assertIn("not implemented", err)
+            raw = sample_config()
+            raw["runtime_root"] = os.path.join(tmp, "run")
+            code, _, err = self.run_cli("freeze", "--config", self.write_config(tmp, raw))
+        self.assertEqual(code, 1)
+        self.assertIn("freeze refused", err)
+        self.assertNotIn("not implemented", err)
 
     def test_shipped_yaml_config_validates_when_pyyaml_is_available(self):
         try:
@@ -3262,12 +3263,452 @@ class RunCliTests(DevRunBase):
         self.assertEqual(code, 0, err.getvalue())
         self.assertNotIn("not implemented", err.getvalue())
         execute.assert_called_once_with(resume = True)
-        for argv, fragment in (
-            (["run", "--suite", "diagnostic", "--split", "heldout", "--config", str(path)], "freeze"),
-            (["run", "--suite", "longmemeval", "--split", "dev", "--config", str(path)], "Day 4"),
+        for argv, fragment, expected in (
+            (["run", "--suite", "diagnostic", "--split", "heldout", "--config", str(path)], "no completed freeze", 1),
+            (["run", "--suite", "longmemeval", "--split", "dev", "--config", str(path)], "Day 4", 2),
         ):
             with self.subTest(argv = argv):
                 err = io.StringIO()
                 with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                    self.assertEqual(runner.main(argv), 2)
+                    self.assertEqual(runner.main(argv), expected)
                 self.assertIn(fragment, err.getvalue())
+
+
+# --- freeze (Task 5) -----------------------------------------------------------------------------
+
+FREEZE_COMMIT = "f" * 40
+
+
+def _frozen_environment(root: Path, *, split_files: int = 0) -> tuple[dict, runner.Config, list[Path]]:
+    """A finished development phase on disk, as the notebook leaves it before freeze: generated
+    data, every tuning step and the confirmation recorded (local and Drive), a projection that
+    fits, a Full fit, clean preflight records whose llama-server ``-m`` sits in a fake Hugging Face
+    snapshot of the pinned revision, and a clean environment.json."""
+    raw, config = _dev_environment(root)
+    winners = {step: getattr(config.tuning, step)[0] for step in runner.TUNING_ORDER}
+    common = {"generation": runner._generation_id(config), "config_hash": config_hash(config)}
+    for step in runner.TUNING_ORDER:
+        runner._write_record(config, f"{runner.TUNING_DIR}/{step}.json", {"step": step, "winner": winners[step], **common})
+    runner._write_record(config, runner.CONFIRMATION_NAME, {"choice": winners, **common})
+    runner._write_record(config, runner.PROJECTION_NAME, {
+        "fits": True, "heldout_policies": list(config.policies), "matrix": {"native/constrained_a": 24},
+        "cuts": [], "projected_hours": 5.0, "remaining_s": 25000.0, "ceiling_hours": 8.0, **common,
+    })
+    snapshot = root / "hf" / "models--unsloth--Qwen3.8-27B-GGUF" / "snapshots" / SMOKE_REVISION / "UD-Q4_K_XL"
+    snapshot.mkdir(parents = True)
+    if split_files:
+        files = [snapshot / f"m-{i:05d}-of-{split_files:05d}.gguf" for i in range(1, split_files + 1)]
+    else:
+        files = [snapshot / "m.gguf"]
+    for index, path in enumerate(files):
+        path.write_bytes(b"GGUF fake weights " + bytes([index]) * 3000)
+    for context in runner.CONSTRAINED:
+        size = config.contexts[context].context_length
+        cmd = ["llama-server", "--no-context-shift", "--parallel", "1", "-c", str(size), "-m", str(files[0])]
+        (config.experiment_dir / "preflight" / f"{context}.json").write_text(json.dumps({
+            "problems": [], "load_seconds": 30.0, "status": {"llama_cpp_installed_tag": "b12858"},
+            "llama_server_cmdlines": [cmd],
+        }))
+    pins = {"pinned_release": "b12858-mix-86f7dbf", "installed_tag": "b12858", "problems": []}
+    gpu = {"inventory": [{"name": "NVIDIA L4", "compute_capability": "8.9", "driver_version": "580"}], "problems": []}
+    (config.experiment_dir / "environment.json").write_text(
+        json.dumps({"llama_cpp": {"constrained_a": pins, "constrained_b": pins}, "gpu": gpu}))
+    return raw, config, files
+
+
+class FreezeBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.raw, self.config, self.model_files = _frozen_environment(self.root)
+
+    def freeze(self, config = None, **kw) -> dict:
+        return runner.freeze(config or self.config, commit = kw.pop("commit", FREEZE_COMMIT), **kw)
+
+    def sides(self, config = None) -> list[Path]:
+        config = config or self.config
+        return [config.experiment_dir / "freeze", config.durable_root / config.experiment_id / "freeze"]
+
+    def frozen(self) -> dict:
+        return json.loads((self.sides()[0] / "freeze.json").read_text())
+
+    def check(self, config = None, commit = FREEZE_COMMIT) -> list[str]:
+        return runner.check_freeze(config or self.config, commit = commit)
+
+
+class FreezeTests(FreezeBase):
+    def test_freeze_refuses_incomplete_tuning(self):
+        config = self.config
+        drive = config.durable_root / config.experiment_id
+        cases = [
+            ("a tuning step", f"{runner.TUNING_DIR}/{runner.TUNING_ORDER[-1]}.json", "both", runner.TUNING_ORDER[-1]),
+            ("the confirmation pass", runner.CONFIRMATION_NAME, "both", "confirmation"),
+            ("a tuning step's Drive copy", f"{runner.TUNING_DIR}/{runner.TUNING_ORDER[0]}.json", "drive", "durable"),
+            ("the confirmation's Drive copy", runner.CONFIRMATION_NAME, "drive", "durable"),
+            ("full_fit.json", runner.FULL_FIT_NAME, "both", runner.FULL_FIT_NAME),
+            ("projection.json", runner.PROJECTION_NAME, "both", runner.PROJECTION_NAME),
+        ]
+        for label, name, where, fragment in cases:
+            with self.subTest(missing = label):
+                moved = []
+                for side in ([config.experiment_dir, drive] if where == "both" else [drive]):
+                    path = side / name
+                    moved.append((path, path.read_bytes()))
+                    path.unlink()
+                with self.assertRaises(runner.FreezeRefused) as caught:
+                    self.freeze()
+                self.assertIn(fragment, str(caught.exception))
+                for side in self.sides():
+                    self.assertFalse((side / "freeze.json").exists())
+                    self.assertFalse((side / "complete.json").exists())
+                for path, data in moved:
+                    path.write_bytes(data)
+
+        def rewrite(name, **changes):
+            for side in (config.experiment_dir, drive):
+                record = json.loads((side / name).read_text())
+                record.update(changes)
+                (side / name).write_text(json.dumps(record))
+
+        # A record from another generation or config, a confirmation at other winners, and (R54) a
+        # projection that does not fit even after its cuts all refuse.
+        refusals = [
+            (f"{runner.TUNING_DIR}/{runner.TUNING_ORDER[1]}.json", {"config_hash": "0" * 64}, "config_hash"),
+            (runner.CONFIRMATION_NAME, {"generation": "other"}, "generation"),
+            (runner.CONFIRMATION_NAME, {"choice": {"trim_k": "half_evictable"}}, "winners"),
+            (runner.PROJECTION_NAME, {"fits": False, "cuts": [{"cut": "mask", "reason": "over"}]}, "fit"),
+        ]
+        for name, changes, fragment in refusals:
+            with self.subTest(record = name, changes = changes):
+                saved = (config.experiment_dir / name).read_bytes()
+                rewrite(name, **changes)
+                with self.assertRaises(runner.FreezeRefused) as caught:
+                    self.freeze()
+                self.assertIn(fragment, str(caught.exception))
+                for side in (config.experiment_dir, drive):
+                    (side / name).write_bytes(saved)
+        self.assertEqual(self.freeze()["status"], "written")
+
+    def test_freeze_records_model_file_sha256(self):
+        result = self.freeze()
+        frozen = self.frozen()
+        files = frozen["pins"]["model"]["files"]
+        self.assertEqual(files, [{
+            "name": "m.gguf", "bytes": self.model_files[0].stat().st_size,
+            "sha256": hashlib.sha256(self.model_files[0].read_bytes()).hexdigest(),
+        }])
+        self.assertEqual(frozen["pins"]["model"]["revision"], SMOKE_REVISION)
+        self.assertEqual(result["model_paths"], [str(self.model_files[0])])
+        # Streamed in chunks: the weights are never read into memory whole.
+        with mock.patch.object(Path, "read_bytes", side_effect = AssertionError("read whole")):
+            self.assertEqual(runner.model_file_digests(self.model_files), files)
+
+    def test_freeze_hashes_every_split_gguf_file_and_refuses_a_missing_part(self):
+        root = self.root / "split"
+        root.mkdir()
+        _, config, files = _frozen_environment(root, split_files = 3)
+        self.freeze(config)
+        names = [f["name"] for f in json.loads((self.sides(config)[0] / "freeze.json").read_text())["pins"]["model"]["files"]]
+        self.assertEqual(names, [p.name for p in files])
+        files[2].unlink()
+        self.assertTrue(any("pins.model" in p for p in self.check(config)))
+
+    def test_freeze_refuses_a_model_outside_the_pinned_snapshot(self):
+        for context in runner.CONSTRAINED:
+            path = self.config.experiment_dir / "preflight" / f"{context}.json"
+            record = json.loads(path.read_text())
+            record["llama_server_cmdlines"][0][-1] = str(self.root / "elsewhere" / "m.gguf")
+            path.write_text(json.dumps(record))
+        with self.assertRaises(runner.FreezeRefused) as caught:
+            self.freeze()
+        self.assertIn("snapshot", str(caught.exception))
+
+    def test_freeze_records_data_checkers_policies_pins_rule_and_scope(self):
+        self.freeze()
+        frozen = self.frozen()
+        config = self.config
+        data = config.experiment_dir / "data"
+        self.assertEqual(frozen["data"]["seed"], 3407)
+        self.assertEqual(frozen["data"]["target_tokens"], 13500)
+        self.assertEqual(frozen["data"]["sealed_answers_sha256"],
+                         hashlib.sha256((data / "answers.sealed.jsonl").read_bytes()).hexdigest())
+        for split in ("dev", "heldout"):
+            listed = json.loads((data / "splits.json").read_text())["splits"][split]
+            self.assertEqual(frozen["data"]["splits"][split], listed)
+        self.assertEqual(frozen["checkers"]["checker_hash"], scoring.checker_hash())
+        self.assertEqual(frozen["checkers"]["validity_source_sha256"], runner.validity_source_hash())
+        policies = frozen["policies"]
+        self.assertEqual(policies["winners"], {s: getattr(config.tuning, s)[0] for s in runner.TUNING_ORDER})
+        prompts = runner.SUMMARY_PROMPT_PATH.read_text(), runner.SUMMARY_SHORTEN_PROMPT_PATH.read_text()
+        self.assertEqual(policies["summary_policy_hash"], runner.policy_hash("summary", *prompts))
+        self.assertIn("tool exchange", policies["mask_eligibility"]["rule"])
+        self.assertEqual(policies["full"], {"included": True, "context_length": FAKE_FULL_WINDOW})
+        pins = frozen["pins"]
+        self.assertEqual(pins["llama_cpp_release"], "b12858-mix-86f7dbf")
+        self.assertEqual(pins["llama_cpp_installed_tag"], "b12858")
+        self.assertEqual(pins["gpus"], [{"name": "NVIDIA L4", "compute_capability": "8.9"}])
+        self.assertEqual(pins["commit"], FREEZE_COMMIT)
+        self.assertEqual(pins["requirements_lock_sha256"], hashlib.sha256(runner.REQUIREMENTS_LOCK_PATH.read_bytes()).hexdigest())
+        self.assertEqual(pins["config_hash"], config_hash(config))
+        self.assertIn("every policy", frozen["exclusion_rule"])
+        self.assertEqual(frozen["scope"]["policies"], list(config.policies))
+        self.assertEqual(frozen["scope"]["cuts"], [])
+        done = json.loads((self.sides()[0] / "complete.json").read_text())
+        self.assertEqual(done["files"]["freeze.json"], hashlib.sha256((self.sides()[0] / "freeze.json").read_bytes()).hexdigest())
+        self.assertIn("frozen_at", done)
+        self.assertEqual(self.check(), [])
+
+    def test_frozen_scope_is_the_post_cut_matrix_with_reasons(self):
+        drive = self.config.durable_root / self.config.experiment_id
+        cut = {"cut": "mask", "order": 1, "reason": "projected 9 h exceeds the 7 h left"}
+        for side in (self.config.experiment_dir, drive):
+            record = json.loads((side / runner.PROJECTION_NAME).read_text())
+            record.update(heldout_policies = ["native", "trim", "summary"], cuts = [cut])
+            (side / runner.PROJECTION_NAME).write_text(json.dumps(record))
+            fit = json.loads((side / runner.FULL_FIT_NAME).read_text())
+            fit.update(fit = False, outcome = runner.full_fit_outcome(False, ["c1"]))
+            (side / runner.FULL_FIT_NAME).write_text(json.dumps(fit))
+        self.freeze()
+        scope = self.frozen()["scope"]
+        self.assertEqual(scope["policies"], ["native", "trim", "summary"])
+        self.assertEqual(scope["cuts"], [cut])
+        self.assertTrue(any("exceeds" in r for r in scope["reasons"]))
+        self.assertTrue(any("Full dropped" in r for r in scope["reasons"]))
+        self.assertEqual(self.frozen()["policies"]["full"], {"included": False, "context_length": None})
+
+    def test_freeze_is_immutable(self):
+        first = self.freeze()
+        self.assertEqual(first["status"], "written")
+        local, drive = self.sides()
+        texts = [(side / name).read_bytes() for side in (local, drive) for name in ("freeze.json", "complete.json")]
+        self.assertEqual(self.freeze()["status"], "unchanged")
+        self.assertEqual(texts, [(side / name).read_bytes() for side in (local, drive) for name in ("freeze.json", "complete.json")])
+        # A lost local copy (a new runtime) is restored from Drive unchanged.
+        shutil.rmtree(local)
+        self.assertEqual(self.freeze()["status"], "restored")
+        self.assertEqual(texts, [(side / name).read_bytes() for side in (local, drive) for name in ("freeze.json", "complete.json")])
+        # Different content refuses on either side, naming what differs, and changes nothing.
+        for side in (local, drive):
+            with self.subTest(side = str(side)):
+                other = [s for s in (local, drive) if s != side][0]
+                saved_other = {n: (other / n).read_bytes() for n in ("freeze.json", "complete.json")}
+                shutil.rmtree(other)
+                with self.assertRaises(runner.FreezeMismatch) as caught:
+                    self.freeze(commit = "e" * 40)
+                self.assertIn("pins.commit", str(caught.exception))
+                self.assertFalse(other.exists() and (other / "complete.json").exists())
+                other.mkdir(parents = True, exist_ok = True)
+                for n, data in saved_other.items():
+                    (other / n).write_bytes(data)
+        self.assertEqual(texts, [(side / name).read_bytes() for side in (local, drive) for name in ("freeze.json", "complete.json")])
+        # A freeze.json edited after the fact no longer verifies, so nothing trusts it.
+        (local / "freeze.json").write_text("{}")
+        with self.assertRaises(runner.FreezeMismatch):
+            self.freeze()
+        self.assertTrue(any("checksum" in p for p in self.check()))
+
+    def test_freeze_cli(self):
+        path = self.root / "run.json"
+        path.write_text(json.dumps(self.raw))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(runner, "_checkout_commit", return_value = FREEZE_COMMIT), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(runner.main(["freeze", "--config", str(path)]), 0, err.getvalue())
+        self.assertIn("freeze", out.getvalue())
+        self.assertNotIn("freeze", runner._LATER)
+        with mock.patch.object(runner, "_checkout_commit", return_value = "e" * 40), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(runner.main(["freeze", "--config", str(path)]), 2)
+        self.assertIn("pins.commit", err.getvalue())
+
+
+class FreezeMismatchTests(FreezeBase):
+    def setUp(self):
+        super().setUp()
+        self.freeze()
+        patcher = mock.patch.object(runner, "_checkout_commit", return_value = FREEZE_COMMIT)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.path = self.root / "run.json"
+        self.path.write_text(json.dumps(self.raw))
+        self.undo: list = []
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        while self.undo:
+            self.undo.pop()()
+
+    def heldout(self, path = None, commit = FREEZE_COMMIT) -> tuple[int, str, mock.Mock]:
+        client = mock.Mock(side_effect = AssertionError("must refuse before connecting to Studio"))
+        err = io.StringIO()
+        with mock.patch.object(runner, "_studio_client", client), \
+                mock.patch.object(runner, "_checkout_commit", return_value = commit), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = runner.main(["run", "--suite", "diagnostic", "--split", "heldout", "--config", str(path or self.path)])
+        return code, err.getvalue(), client
+
+    def edit_file(self, path: Path, text: str):
+        saved = path.read_bytes()
+        mode = path.stat().st_mode
+        os.chmod(path, 0o644)
+        path.write_text(text)
+        self.undo.append(lambda: (os.chmod(path, 0o644), path.write_bytes(saved), os.chmod(path, mode)))
+
+    def test_heldout_run_refuses_on_any_freeze_mismatch(self):
+        self.assertEqual(self.check(), [])
+        config = self.config
+        data = config.experiment_dir / "data"
+        drive = config.durable_root / config.experiment_id
+
+        def heldout_case():
+            lines = (data / "heldout" / "cases.jsonl").read_text().splitlines()
+            row = json.loads(lines[0])
+            row["probe"] += " (edited)"
+            self.edit_file(data / "heldout" / "cases.jsonl", "\n".join([json.dumps(row)] + lines[1:]) + "\n")
+
+        def sealed():
+            self.edit_file(data / "answers.sealed.jsonl", (data / "answers.sealed.jsonl").read_text() + "\n")
+
+        def winner():
+            step = runner.TUNING_ORDER[0]
+            for side in (config.experiment_dir, drive):
+                path = side / runner.TUNING_DIR / f"{step}.json"
+                record = json.loads(path.read_text())
+                record["winner"] = getattr(config.tuning, step)[1]
+                self.edit_file(path, json.dumps(record))
+
+        def projection():
+            for side in (config.experiment_dir, drive):
+                path = side / runner.PROJECTION_NAME
+                record = json.loads(path.read_text())
+                record.update(heldout_policies = ["native"], cuts = [{"cut": "mask", "reason": "later"}])
+                self.edit_file(path, json.dumps(record))
+
+        def full_window():
+            for side in (config.experiment_dir, drive):
+                path = side / runner.FULL_FIT_NAME
+                record = json.loads(path.read_text())
+                record["context_length"] = FAKE_FULL_WINDOW * 2
+                self.edit_file(path, json.dumps(record))
+
+        def environment(**gpu):
+            def edit():
+                path = config.experiment_dir / "environment.json"
+                env = json.loads(path.read_text())
+                if "release" in gpu:
+                    for entry in env["llama_cpp"].values():
+                        entry["pinned_release"] = gpu["release"]
+                else:
+                    env["gpu"]["inventory"][0].update(gpu)
+                self.edit_file(path, json.dumps(env))
+            return edit
+
+        def installed_tag():
+            for context in runner.CONSTRAINED:
+                path = config.experiment_dir / "preflight" / f"{context}.json"
+                record = json.loads(path.read_text())
+                record["status"]["llama_cpp_installed_tag"] = "b13000"
+                self.edit_file(path, json.dumps(record))
+
+        def model_file():
+            self.edit_file(self.model_files[0], "GGUF other weights")
+
+        def patched(target, name, value):
+            def edit():
+                patcher = mock.patch.object(target, name, value)
+                patcher.start()
+                self.undo.append(patcher.stop)
+            return edit
+
+        def prompt_file(name):
+            def edit():
+                path = self.root / f"{name}.txt"
+                path.write_text(getattr(runner, name).read_text() + "\nedited {allocation}")
+                patched(runner, name, path)()
+            return edit
+
+        lock = self.root / "requirements.lock.txt"
+        lock.write_text(runner.REQUIREMENTS_LOCK_PATH.read_text() + "extra==1.0\n")
+        real_source = runner.inspect.getsource
+        edited_source = lambda obj: real_source(obj) + ("\n# edited" if obj is runner.cell_validity else "")
+
+        def other_config(section, key, value):
+            raw = copy.deepcopy(self.raw)
+            raw[section][key] = value
+            return raw
+
+        # (what changes, how, the freeze.json field the refusal must name, a config to run with)
+        cases = [
+            ("held-out case", heldout_case, "data.splits.heldout", None),
+            ("data file", heldout_case, "data.files.heldout/cases.jsonl", None),
+            ("sealed answers", sealed, "data.sealed_answers_sha256", None),
+            ("generator target_tokens", None, "data.target_tokens", other_config("diagnostics", "target_tokens", 14000)),
+            ("generator seed", None, "data.seed", other_config("diagnostics", "seed", 1)),
+            ("checker", patched(runner.scoring, "checker_hash", lambda: "0" * 64), "checkers.checker_hash", None),
+            ("validity source", patched(runner.inspect, "getsource", edited_source), "checkers.validity_source_sha256", None),
+            ("summary prompt", prompt_file("SUMMARY_PROMPT_PATH"), "policies.summary_policy_hash", None),
+            ("shorten prompt", prompt_file("SUMMARY_SHORTEN_PROMPT_PATH"), "policies.summary_policy_hash", None),
+            ("tuning winner", winner, "policies.winners", None),
+            ("Full window", full_window, "policies.full.context_length", None),
+            ("scope", projection, "scope.policies", None),
+            ("config", None, "pins.config_hash", other_config("studio", "port", 8899)),
+            ("model file", model_file, "pins.model.files.m.gguf.sha256", None),
+            ("llama.cpp release", environment(release = "b12966-mix-0000000"), "pins.llama_cpp_release", None),
+            ("llama.cpp installed tag", installed_tag, "pins.llama_cpp_installed_tag", None),
+            ("GPU", environment(name = "NVIDIA A100-SXM4-40GB"), "pins.gpus", None),
+            ("GPU capability", environment(compute_capability = "8.0"), "pins.gpus", None),
+            ("commit", patched(runner, "_checkout_commit", lambda: "e" * 40), "pins.commit", None),
+            ("requirements lock", patched(runner, "REQUIREMENTS_LOCK_PATH", lock), "pins.requirements_lock_sha256", None),
+        ]
+        for label, edit, field, raw in cases:
+            with self.subTest(changed = label):
+                if edit is not None:
+                    edit()
+                path, run_config = self.path, self.config
+                if raw is not None:
+                    path = self.root / "other.json"
+                    path.write_text(json.dumps(raw))
+                    run_config = validate_config(raw)
+                commit = runner._checkout_commit()
+                problems = runner.check_freeze(run_config, commit = commit)
+                self.assertTrue(any(p.startswith(field) for p in problems), (field, problems))
+                code, err, client = self.heldout(path, commit = commit)
+                self.assertEqual(code, 1, err)
+                self.assertIn(field, err)
+                self.assertIn("before loading", err)
+                client.assert_not_called()
+                self.restore()
+                self.assertEqual(self.check(), [], f"{label} was not undone")
+
+    def test_check_freeze_recomputes_the_model_sha256_once_per_invocation(self):
+        digest = mock.Mock(wraps = runner._sha256_file)
+        with mock.patch.object(runner, "_sha256_file", digest):
+            self.assertEqual(self.check(), [])
+        model_reads = [c for c in digest.call_args_list if Path(c.args[0]) == self.model_files[0]]
+        self.assertEqual(len(model_reads), 1)
+
+    def test_heldout_run_refuses_without_a_completed_freeze(self):
+        for side in self.sides():
+            (side / "complete.json").unlink()
+        problems = self.check()
+        self.assertTrue(any("no completed freeze" in p for p in problems), problems)
+        code, err, client = self.heldout()
+        self.assertEqual(code, 1)
+        client.assert_not_called()
+
+    def test_heldout_run_passes_the_check_and_waits_for_task_6(self):
+        code, err, client = self.heldout()
+        self.assertEqual(code, 2, err)
+        self.assertIn("freeze verified", err)
+        client.assert_not_called()
+
+    def test_validity_source_hash_changes_when_a_validity_function_changes(self):
+        before = runner.validity_source_hash()
+        self.assertEqual(before, runner.validity_source_hash())
+        real = runner.inspect.getsource
+        for function in (runner.cell_validity, runner._summary_problems, runner.DiagnosticRun._finish):
+            with self.subTest(function = function.__qualname__):
+                with mock.patch.object(runner.inspect, "getsource",
+                                       lambda obj, f = function: real(obj) + ("#" if obj is f else "")):
+                    self.assertNotEqual(runner.validity_source_hash(), before)

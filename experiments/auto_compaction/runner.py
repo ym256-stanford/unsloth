@@ -6,7 +6,8 @@ order is fixed now, and they refuse to run until their day lands. Day 2 adds can
 replay (every policy sees the same capped scripted source, round by round), durable
 attempts, and ``smoke``, whose ``smoke/gate.json`` is the Day 2 gate. Day 3 adds
 ``generate-diagnostics`` (sealed dev and held-out splits under ``data/``, ``--calibrate`` on dev
-and ``--full-fit``).
+and ``--full-fit``), ``run --split dev`` (tuning, confirmation, projection) and ``freeze``, whose
+``check_freeze`` a held-out run passes before it loads a model.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import inspect
 import ipaddress
 import json
 import math
@@ -64,6 +66,7 @@ from experiments.auto_compaction.studio_adapter import (
     GpuMemorySampler,
     StreamResult,
     StudioClient,
+    _flag_value,
     baseline_completion_payload,
     fit_metadata,
     has_tool_history,
@@ -1045,9 +1048,7 @@ def check_durable_root(config: Config, *, device = None) -> Path:
 
 # --- CLI --------------------------------------------------------------------------------
 
-_LATER = {
-    "freeze": "Day 3",
-}
+_LATER: dict[str, str] = {}  # commands that exist for the notebook's cell order but land on a later day
 
 
 # --- append-only logs, durable results, resume and run manifest ---------------------------
@@ -1382,7 +1383,8 @@ def _verified_environment(config: Config) -> dict:
     return {"llama_cpp_release": releases[0], "gpus": gpus}
 
 
-def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: dict[str, str]) -> Path:
+def _preflight_llama_tag(preflight_dir: Path) -> str:
+    """The llama.cpp build every preflight report's status names; they must agree."""
     tags = {}
     for path in sorted(Path(preflight_dir).glob("*.json")):
         status = json.loads(path.read_text(encoding = "utf-8")).get("status")
@@ -1394,6 +1396,11 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
         raise ValueError(f"no preflight reports in {preflight_dir}")
     if len(set(tags.values())) != 1:
         raise ValueError(f"preflight reports disagree on llama_cpp_installed_tag: {tags}")
+    return next(iter(tags.values()))
+
+
+def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: dict[str, str]) -> Path:
+    installed_tag = _preflight_llama_tag(preflight_dir)
     environment = _verified_environment(config)
     manifest = {
         "commits": [commit],
@@ -1403,7 +1410,7 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
             "gguf_variant": config.model.gguf_variant,
             "revision": config.model.revision,
         },
-        "llama_cpp_installed_tag": next(iter(tags.values())),
+        "llama_cpp_installed_tag": installed_tag,
         "seed": config.runtime.seed,
         "cases": dict(cases),
         "config_hash": config_hash(config),
@@ -3360,6 +3367,17 @@ def dev_store(config: Config, run: str) -> ArtifactStore:
     )
 
 
+def tuned_policy_hash(config: Config, policy: str, choice: Optional[dict], summary_prompt: str, shorten_prompt: str) -> Optional[str]:
+    """What a diagnostic attempt records as its policy_hash: ``policy_hash`` and, for a tuned
+    policy, the replay tuning of ``choice``, so a resume never reuses a cell replayed at other
+    settings."""
+    base = policy_hash(policy, summary_prompt, shorten_prompt)
+    if policy not in TUNED_POLICIES:
+        return base
+    tuning = dataclasses.asdict(replay_tuning(config.tuning, choice))
+    return hashlib.sha256(_canonical({"policy_hash": base, "tuning": tuning}).encode("utf-8")).hexdigest()
+
+
 # --- per-cell validity: Day 2's checks applied to one cell --------------------------------------
 
 
@@ -3561,13 +3579,7 @@ class DiagnosticRun(CellRunner):
         return self.choice if policy in TUNED_POLICIES else None
 
     def _policy_hash(self, policy: str) -> Optional[str]:
-        """A tuned policy's attempt matches only the choice it ran with, so a resume never reuses a
-        cell replayed at other settings."""
-        base = policy_hash(policy, self.summary_prompt, self.shorten_prompt)
-        if policy not in TUNED_POLICIES:
-            return base
-        tuning = dataclasses.asdict(replay_tuning(self.config.tuning, self._choice(policy)))
-        return hashlib.sha256(_canonical({"policy_hash": base, "tuning": tuning}).encode("utf-8")).hexdigest()
+        return tuned_policy_hash(self.config, policy, self._choice(policy), self.summary_prompt, self.shorten_prompt)
 
     def window(self, policy: str, ctx: ContextConfig) -> Optional[int]:
         return self.full_size if policy == "full" else ctx.context_length
@@ -4341,6 +4353,450 @@ def write_projection(config: Config) -> dict:
     return record
 
 
+# --- freeze: data, checkers, tuned policies, pins and scope, before any held-out cell -------------
+
+FREEZE_DIR = "freeze"
+FREEZE_FILE = "freeze.json"
+FREEZE_NAME = f"{FREEZE_DIR}/{FREEZE_FILE}"
+FREEZE_SCHEMA = 1
+REQUIREMENTS_LOCK_PATH = Path(__file__).resolve().parent / "requirements.lock.txt"
+MASK_ELIGIBILITY_RULE = (
+    "Mask runs only on cases whose source holds a real tool exchange (an assistant tool call answered "
+    "by a tool result: has_tool_exchange), never decided by the case's tags (ruling R35); its report "
+    "shows its own denominator"
+)
+EXCLUSION_RULE = (
+    "A held-out case is excluded only when its probe is independently verified ambiguous or broken: an "
+    "audit of the case text and its sealed answer, never a policy's held-out output (a Full miss alone "
+    "proves nothing; Full is not an upper bound). An excluded case is excluded for every policy and "
+    "size, never regenerated or edited, and every exclusion is reported with its evidence (spec 5)."
+)
+# Everything that decides a diagnostic cell's validity (validity.json and the status it forces). Their
+# source is hashed into the freeze, so a later edit cannot silently regrade held-out cells.
+VALIDITY_FUNCTIONS = (
+    cell_validity, _summary_problems, _natural_checkpoints, _middle_needles, _tool_messages, _sha,
+    _check_captures, _check_thinking, _entry, _no_room_finding, _search_results, _dropped_without_checkpoint,
+    _int0, _is_count, _calls, _result, _where, _payload_text, _strings, has_tool_exchange, thinking_problems,
+    DiagnosticRun._finish, DiagnosticRun._reuse_finish,
+)
+_GGUF_SPLIT = re.compile(r"^(?P<stem>.+)-(?P<index>[0-9]{5})-of-(?P<count>[0-9]{5})\.gguf$")
+
+
+class FreezeRefused(ValueError):
+    """Development is not finished (or not durable), so there is nothing to freeze yet."""
+
+
+class FreezeMismatch(RuntimeError):
+    """A completed freeze already exists with other content: freeze.json is immutable."""
+
+
+def validity_source_hash() -> str:
+    """sha256 of the source of every function that decides a cell's validity, in a fixed order,
+    plus the constants they compare against."""
+    digest = hashlib.sha256()
+    for function in VALIDITY_FUNCTIONS:
+        digest.update(f"{function.__module__}.{function.__qualname__}\n".encode("utf-8"))
+        digest.update(inspect.getsource(function).encode("utf-8"))
+    constants = {
+        "generations": list(_GENERATIONS), "recall_tag": _RECALL_TAG, "mask_placeholder": MASK_PLACEHOLDER,
+        "no_room_text": STUDIO_NO_ROOM_TEXT, "chunk_tokens": STUDIO_CHUNK_TOKENS,
+    }
+    digest.update(_canonical(constants).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _checkout_commit() -> Optional[str]:
+    from experiments.auto_compaction.studio_adapter import _git_commit
+
+    return _git_commit(Path(__file__).resolve().parents[2])
+
+
+def _gguf_parts(model: Path) -> list[Path]:
+    """The file llama-server's ``-m`` names and, for a split GGUF (``-00001-of-0000N.gguf``), every
+    part beside it, which llama.cpp loads too."""
+    match = _GGUF_SPLIT.match(model.name)
+    if not match:
+        return [model]
+    count = int(match["count"])
+    return [model.with_name(f"{match['stem']}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
+
+
+def model_file_paths(config: Config) -> list[Path]:
+    """Every GGUF file the loaded model reads, from this session's preflight records: the ``-m``
+    (and any ``--mmproj``) path of the one llama-server each preflight saw, which must agree, sit in
+    the Hugging Face snapshot of ``model.revision`` and name the configured variant. Studio picks
+    the cache (inside the experiment's Studio home or the runtime's default), so the path is read
+    from what llama-server actually loaded, never guessed."""
+    preflight = config.experiment_dir / "preflight"
+    records = sorted(preflight.glob("*.json"))
+    if not records:
+        raise ValueError(f"no preflight records in {preflight}: run preflight in this session first "
+                         "(the model files are found from llama-server's -m path)")
+    problems, loaded = [], set()
+    for path in records:
+        record = _read_json(path)
+        if not isinstance(record, dict):
+            problems.append(f"{path.name} is unreadable")
+            continue
+        problems += [f"{path.name}: {p}" for p in record.get("problems") or []]
+        cmdlines = record.get("llama_server_cmdlines") or []
+        if len(cmdlines) != 1:
+            problems.append(f"{path.name}: expected one llama-server command line, found {len(cmdlines)}")
+            continue
+        cmd = [str(arg) for arg in cmdlines[0]]
+        problems += [f"{path.name}: {p}" for p in model_revision_problems(cmd, revision = config.model.revision)]
+        model = _flag_value(cmd, ("-m", "--model"))
+        if model and config.model.gguf_variant not in model.split(f"/snapshots/{config.model.revision}/", 1)[-1]:
+            problems.append(f"{path.name}: -m {model} is not the {config.model.gguf_variant} variant")
+        loaded.add((model, _flag_value(cmd, ("--mmproj", "-mm"))))
+    if problems:
+        raise ValueError("; ".join(problems))
+    if len(loaded) != 1:
+        raise ValueError(f"preflight records disagree on the loaded model files: {sorted(loaded, key = str)}")
+    model, mmproj = loaded.pop()
+    files = _gguf_parts(Path(model)) + ([Path(mmproj)] if mmproj else [])
+    missing = [str(f) for f in files if not f.is_file()]
+    if missing:
+        raise ValueError(f"model files missing on disk: {missing}")
+    return files
+
+
+def model_file_digests(files: Sequence[Path]) -> list[dict]:
+    """Name, size and sha256 of each file, streamed in 1 MiB blocks (constant memory)."""
+    return [{"name": f.name, "bytes": f.stat().st_size, "sha256": _sha256_file(f)} for f in files]
+
+
+def _split_cases(config: Config, split: str) -> list[Case]:
+    """One split's cases parsed from the local data/ as they are now, unverified: the freeze
+    compares their hashes itself (``read_diagnostic_cases`` verifies them at freeze time)."""
+    cases = []
+    for line in (config.experiment_dir / _DATA_DIR / split / _CASES_NAME).read_text(encoding = "utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            cases.append(Case(**{**row, "tags": tuple(row["tags"]), "source": tuple(row["source"]), "rounds": tuple(row["rounds"])}))
+    return cases
+
+
+def _freeze_data(config: Config) -> dict:
+    """Ids and case hashes of both splits, every data file's sha256 (the sealed answers' bytes are
+    hashed, never parsed), the generation and the generator's seed and target."""
+    data = config.experiment_dir / _DATA_DIR
+    done = _read_json(data / "complete.json")
+    if not isinstance(done, dict) or not isinstance(done.get("files"), dict):
+        raise ValueError(f"{data} has no completed generation; run generate-diagnostics first")
+    files = {name: _sha256_file(data / name) for name in sorted(done["files"])}
+    splits = {split: [{"case_id": c.case_id, "case_hash": case_hash(c)} for c in _split_cases(config, split)]
+              for split in DIAGNOSTIC_SPLITS}
+    return {
+        "generation": done.get("generation"), "seed": config.diagnostics.seed,
+        "target_tokens": config.diagnostics.target_tokens, "splits": splits, "files": files,
+        "sealed_answers_sha256": files.get(SEALED_ANSWERS.name),
+    }
+
+
+def _freeze_policies(config: Config) -> dict:
+    winners = tuning_winners(config)
+    missing = [step for step in TUNING_ORDER if step not in winners]
+    if missing:
+        raise ValueError(f"tuning steps without a winner: {', '.join(missing)}")
+    prompts = (SUMMARY_PROMPT_PATH.read_text(encoding = "utf-8"), SUMMARY_SHORTEN_PROMPT_PATH.read_text(encoding = "utf-8"))
+    included, size, _ = full_plan(config)
+    return {
+        "configured": list(config.policies), "tuning_order": list(TUNING_ORDER), "winners": winners,
+        "tuning": dataclasses.asdict(replay_tuning(config.tuning, winners)),
+        "summary_policy_hash": policy_hash("summary", *prompts),
+        "attempt_policy_hashes": {p: tuned_policy_hash(config, p, winners, *prompts) for p in config.policies},
+        "mask_eligibility": {"rule": MASK_ELIGIBILITY_RULE,
+                             "heldout_cases": [c.case_id for c in _split_cases(config, "heldout") if has_tool_exchange(c)]},
+        "full": {"included": included, "context_length": size},
+    }
+
+
+def _freeze_environment(config: Config) -> dict:
+    environment = _verified_environment(config)
+    return {
+        "llama_cpp_release": environment["llama_cpp_release"],
+        "llama_cpp_installed_tag": _preflight_llama_tag(config.experiment_dir / "preflight"),
+        "gpus": environment["gpus"],
+    }
+
+
+def _freeze_scope(config: Config) -> dict:
+    """The held-out matrix after any logged cut (projection.json, ruling R54) and Full's fate
+    (full_fit.json), each with its reason."""
+    projection = _read_record(config, PROJECTION_NAME)
+    if not isinstance(projection, dict):
+        raise ValueError(f"{PROJECTION_NAME} is missing")
+    _, _, full_note = full_plan(config)
+    cuts = list(projection.get("cuts") or [])
+    return {
+        "policies": projection.get("heldout_policies"), "matrix": projection.get("matrix"), "cuts": cuts,
+        "reasons": [f"cut {c.get('cut')}: {c.get('reason')}" for c in cuts] + [full_note],
+        "projection": {k: projection.get(k) for k in ("fits", "projected_hours", "remaining_s", "ceiling_hours")},
+    }
+
+
+def _set_path(tree: dict, path: str, value: Any) -> None:
+    *parents, leaf = path.split(".")
+    for key in parents:
+        tree = tree.setdefault(key, {})
+    tree[leaf] = value
+
+
+def _get_path(tree: Any, path: str) -> Any:
+    for key in path.split("."):
+        tree = tree.get(key) if isinstance(tree, dict) else None
+    return tree
+
+
+def _freeze_sections(config: Config, commit: Optional[str], *, model: Optional[dict] = None) -> tuple[dict, dict[str, str], list[Path]]:
+    """freeze.json's content recomputed from disk now, the fields that could not be computed (and
+    why), and the model files hashed. The model files are hashed exactly once here (R53)."""
+    paths: list[Path] = []
+
+    def model_pin() -> dict:
+        paths.extend(model_file_paths(config))
+        return {"repo": config.model.repo, "gguf_variant": config.model.gguf_variant,
+                "revision": config.model.revision, "files": model_file_digests(paths)}
+
+    def commit_pin() -> str:
+        found = commit or _checkout_commit()
+        if not found:
+            raise ValueError("cannot read the checkout's commit (git rev-parse HEAD)")
+        return found
+
+    builders: list[tuple[str, Callable[[], Any]]] = [
+        ("data", lambda: _freeze_data(config)),
+        ("policies", lambda: _freeze_policies(config)),
+        ("checkers", lambda: {"checker_hash": scoring.checker_hash(), "validity_source_sha256": validity_source_hash()}),
+        ("pins.model", model_pin),
+        ("pins", lambda: _freeze_environment(config)),
+        ("pins.commit", commit_pin),
+        ("pins.requirements_lock_sha256", lambda: _sha256_file(REQUIREMENTS_LOCK_PATH)),
+        ("pins.config_hash", lambda: config_hash(config)),
+        ("exclusion_rule", lambda: EXCLUSION_RULE),
+        ("scope", lambda: _freeze_scope(config)),
+    ]
+    content: dict[str, Any] = {"schema": FREEZE_SCHEMA, "experiment_id": config.experiment_id}
+    failed: dict[str, str] = {}
+    for path, build in builders:
+        try:
+            value = build()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            failed[path] = str(exc)
+            continue
+        if path == "pins":
+            for key, item in value.items():
+                _set_path(content, f"pins.{key}", item)
+        else:
+            _set_path(content, path, value)
+    return content, failed, paths
+
+
+_ABSENT = object()
+
+
+def _keyed(items: Any) -> Optional[dict]:
+    """A list of records keyed by case_id or name, so a difference names the case or file."""
+    if not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items):
+        return None
+    for key in ("case_id", "name"):
+        if all(key in i for i in items) and len({str(i[key]) for i in items}) == len(items):
+            return {str(i[key]): i for i in items}
+    return None
+
+
+def _short(value: Any) -> str:
+    text = "absent" if value is _ABSENT else json.dumps(value, sort_keys = True, default = str)
+    return text if len(text) <= 160 else text[:157] + "..."
+
+
+def freeze_diff(frozen: Any, now: Any, path: str = "") -> list[str]:
+    """Every leaf where ``now`` differs from ``frozen``, as ``dotted.path: frozen X, now Y``."""
+    if isinstance(frozen, dict) and isinstance(now, dict):
+        out = []
+        for key in sorted(set(frozen) | set(now), key = str):
+            out += freeze_diff(frozen.get(key, _ABSENT), now.get(key, _ABSENT), f"{path}.{key}" if path else str(key))
+        return out
+    keyed = (_keyed(frozen), _keyed(now))
+    if keyed[0] is not None and keyed[1] is not None:
+        return freeze_diff(keyed[0], keyed[1], path)
+    return [] if frozen == now else [f"{path}: frozen {_short(frozen)}, now {_short(now)}"]
+
+
+def _freeze_sides(config: Config) -> list[Path]:
+    sides = [config.experiment_dir / FREEZE_DIR]
+    if config.durable_root is not None:
+        sides.append(Path(config.durable_root) / config.experiment_id / FREEZE_DIR)
+    return sides
+
+
+def _saved_freeze(side: Path) -> tuple[Optional[bytes], Optional[str]]:
+    """``side``'s completed freeze.json bytes, or None; and a problem if it is there but broken."""
+    marker = side / "complete.json"
+    if not marker.exists():
+        return None, None
+    done = _read_json(marker)
+    digest = (done.get("files") or {}).get(FREEZE_FILE) if isinstance(done, dict) else None
+    path = side / FREEZE_FILE
+    if not digest or not path.is_file() or path.is_symlink() or _sha256_file(path) != digest:
+        return None, f"{path} no longer matches its checksum in {side / 'complete.json'}"
+    return path.read_bytes(), None
+
+
+def _durable_record(config: Config, name: str, what: str) -> dict:
+    """A development record present, identical, on both sides (Drive is where a restart resumes)."""
+    local = _read_json(config.experiment_dir / name)
+    if not isinstance(local, dict):
+        raise FreezeRefused(f"{what} ({name}) is not recorded")
+    if config.durable_root is not None:
+        durable = _read_json(Path(config.durable_root) / config.experiment_id / name)
+        if durable != local:
+            raise FreezeRefused(f"{what} ({name}) is not durable: its Drive copy is missing or differs")
+    return local
+
+
+def _freeze_preconditions(config: Config) -> None:
+    """Refuse unless development is complete, durable and of this generation and config, Full's
+    fit is recorded, and the projection says the (post-cut) held-out matrix fits (R54)."""
+    if config.durable_root is None:
+        raise FreezeRefused("freeze needs durable_root: the freeze is copied to Drive before it counts")
+    generation = _generation_id(config)
+    digest = config_hash(config)
+    records = {step: _durable_record(config, f"{TUNING_DIR}/{step}.json", f"tuning step {step}") for step in TUNING_ORDER}
+    records["confirmation"] = _durable_record(config, CONFIRMATION_NAME, "the confirmation pass")
+    _durable_record(config, FULL_FIT_NAME, "the Full fit")
+    records["projection"] = projection = _durable_record(config, PROJECTION_NAME, "the held-out projection")
+    for what, record in records.items():
+        for key, expected in (("generation", generation), ("config_hash", digest)):
+            if record.get(key) != expected:
+                raise FreezeRefused(f"{what} was recorded under {key} {record.get(key)}, this run is {expected}")
+    winners = {step: records[step].get("winner") for step in TUNING_ORDER}
+    try:
+        replay_tuning(config.tuning, winners)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise FreezeRefused(f"the tuning winners {winners} are not candidates: {exc}") from exc
+    if records["confirmation"].get("choice") != winners:
+        raise FreezeRefused(f"the confirmation ran at {records['confirmation'].get('choice')}, not the tuning winners {winners}")
+    if projection.get("fits") is not True:
+        raise FreezeRefused(f"{PROJECTION_NAME} says the held-out matrix does not fit the budget even after its cuts "
+                            f"{[c.get('cut') for c in projection.get('cuts') or []]}: bring it to the user")
+    scope = projection.get("heldout_policies")
+    included, _, full_note = full_plan(config)
+    if not isinstance(scope, list) or not scope or set(scope) - set(config.policies):
+        raise FreezeRefused(f"{PROJECTION_NAME} lists held-out policies {scope}, not a subset of {list(config.policies)}")
+    if "full" in scope and not included:
+        raise FreezeRefused(f"{PROJECTION_NAME} keeps Full, but {full_note}")
+    try:
+        for split in DIAGNOSTIC_SPLITS:
+            read_diagnostic_cases(config, split)  # every file and case hash verified against the generation
+        splits = _read_json(config.experiment_dir / _DATA_DIR / _SPLITS_NAME) or {}
+        model_file_paths(config)
+    except (OSError, ValueError, KeyError) as exc:
+        raise FreezeRefused(str(exc)) from exc
+    d = config.diagnostics
+    if (splits.get("seed"), splits.get("target_tokens")) != (d.seed, d.target_tokens):
+        raise FreezeRefused(f"data was generated at seed {splits.get('seed')} target {splits.get('target_tokens')}, "
+                            f"the config says seed {d.seed} target {d.target_tokens}")
+
+
+def freeze(config: Config, *, commit: Optional[str] = None) -> dict:
+    """``runner freeze``: pin everything a held-out run depends on in ``freeze/freeze.json``.
+
+    Refuses (FreezeRefused) unless every tuning step and the confirmation pass are recorded and
+    durable, full_fit.json exists and projection.json fits. As in ``generate_diagnostics``, Drive's
+    copy is written and verified, and its ``complete.json`` (the file's sha256 and ``frozen_at``)
+    written, before the local one. The same content again is a no-op (or restores a missing side
+    from the other, byte for byte); other content raises FreezeMismatch naming every differing
+    field. A side holding freeze.json without complete.json never froze and is overwritten."""
+    _require_mounted(config.durable_root)
+    _freeze_preconditions(config)
+    content, failed, paths = _freeze_sections(config, commit)
+    if failed:
+        raise FreezeRefused("; ".join(f"{field}: {why}" for field, why in failed.items()))
+    text = json.dumps(content, sort_keys = True, indent = 1, ensure_ascii = False)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    sides = _freeze_sides(config)
+    saved = []
+    for side in sides:
+        found, problem = _saved_freeze(side)
+        if problem:
+            raise FreezeMismatch(f"refusing: {problem}")
+        if found is not None and hashlib.sha256(found).hexdigest() != digest:
+            differing = freeze_diff(json.loads(found), content)
+            raise FreezeMismatch(f"refusing: {side / FREEZE_FILE} is already frozen and differs in: " + "; ".join(differing))
+        saved.append(found is not None)
+    result = {"path": str(sides[0] / FREEZE_FILE), "sha256": digest, "model_paths": [str(p) for p in paths],
+              "sides": [str(s) for s in sides]}
+    if all(saved):
+        return {**result, "status": "unchanged"}
+    _require_mounted(config.durable_root)
+    if any(saved):
+        source = sides[saved.index(True)]
+        for side, ok in zip(sides, saved):
+            if not ok:
+                for name in (FREEZE_FILE, "complete.json"):
+                    _write_atomic(side / name, (source / name).read_text(encoding = "utf-8"))
+        return {**result, "status": "restored"}
+    done = json.dumps({"files": {FREEZE_FILE: digest}, "frozen_at": time.time(), "model_paths": result["model_paths"]},
+                      sort_keys = True, indent = 1)
+    for side in reversed(sides):  # Drive first, local last
+        _require_mounted(config.durable_root)
+        _write_atomic(side / FREEZE_FILE, text)
+        if _sha256_file(side / FREEZE_FILE) != digest:
+            raise RuntimeError(f"{side / FREEZE_FILE} failed checksum verification")
+        _write_atomic(side / "complete.json", done)
+    return {**result, "status": "written"}
+
+
+def check_freeze(config: Config, *, commit: Optional[str] = None) -> list[str]:
+    """What a held-out run checks before loading a model: a completed, verified freeze exists, and
+    recomputing every field from disk now (case hashes, data files, sealed answers' bytes, checkers,
+    validity source, Summary prompts, winners, Full, scope, model files' sha256, llama.cpp, GPU,
+    commit, lock file, config hash) gives exactly freeze.json. Returns every problem, each naming
+    its field (``pins.model.files.<name>.sha256: frozen ..., now ...``); empty means it matches."""
+    problems, texts = [], []
+    for side in _freeze_sides(config):
+        found, problem = _saved_freeze(side)
+        if problem:
+            problems.append(problem)
+        elif found is not None:
+            texts.append(found)
+    if problems:
+        return problems
+    if not texts:
+        return [f"no completed freeze in {' or '.join(str(s) for s in _freeze_sides(config))}: run freeze first"]
+    if len(set(texts)) > 1:
+        return ["the local and Drive freeze.json differ"]
+    frozen = json.loads(texts[0])
+    now, failed, _ = _freeze_sections(config, commit)
+    for field, why in failed.items():
+        problems.append(f"{field}: cannot recompute: {why}")
+        if field == "pins":
+            for key in ("llama_cpp_release", "llama_cpp_installed_tag", "gpus"):
+                _set_path(now, f"pins.{key}", _get_path(frozen, f"pins.{key}"))
+        else:
+            _set_path(now, field, _get_path(frozen, field))
+    return problems + freeze_diff(frozen, now)
+
+
+def freeze_cli(config: Config) -> int:
+    try:
+        result = freeze(config)
+    except FreezeRefused as exc:
+        print(f"freeze refused: {exc}", file = sys.stderr)
+        return 1
+    except FreezeMismatch as exc:
+        print(str(exc), file = sys.stderr)
+        return 2
+    except RuntimeError as exc:  # an unmounted Drive or a copy that failed verification
+        print(f"freeze failed: {exc}", file = sys.stderr)
+        return 1
+    print(f"freeze {result['status']}: {result['path']} (sha256 {result['sha256']}); model files "
+          f"{', '.join(result['model_paths'])}")
+    return 0
+
+
 def _studio_client(config: Config, base_url: Optional[str]):
     base_url = base_url or f"http://{config.studio.host}:{config.studio.port}"
     client = StudioClient(base_url)
@@ -4405,8 +4861,15 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
         print(f"run --suite {suite} lands on Day 4", file = sys.stderr)
         return 2
     if split != "dev":
-        print("run --split heldout needs a successful freeze first; it lands with the held-out run (Task 6)",
-              file = sys.stderr)
+        problems = check_freeze(config)
+        if problems:
+            for problem in problems:
+                print(f"  - {problem}", file = sys.stderr)
+            print("run refused before loading a model: the held-out run needs a freeze that matches what is "
+                  "on disk now (every field above differs from freeze/freeze.json)", file = sys.stderr)
+            return 1
+        print("freeze verified (every hash and pin matches freeze/freeze.json); the held-out run itself "
+              "lands with Task 6", file = sys.stderr)
         return 2
     try:
         stage = next_dev_stage(config)
@@ -4465,7 +4928,7 @@ def _describe(config: Config) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog = "python -m experiments.auto_compaction.runner")
     sub = parser.add_subparsers(dest = "command", required = True)
-    for name in ("validate-config", "preflight", "smoke", "generate-diagnostics", "run", *_LATER):
+    for name in ("validate-config", "preflight", "smoke", "generate-diagnostics", "run", "freeze", *_LATER):
         command = sub.add_parser(name)
         command.add_argument("--config", required = True)
         if name == "run":
@@ -4514,6 +4977,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return generate_diagnostics_cli(
             config, calibrate = args.calibrate, fit_full = args.full_fit, base_url = args.base_url
         )
+    if args.command == "freeze":
+        return freeze_cli(config)
     if args.command == "run":
         return run_cli(
             config, suite = args.suite, split = args.split, resume = args.resume, base_url = args.base_url,
