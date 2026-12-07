@@ -18,6 +18,7 @@ only hook (`studio_server.install_capture_hook`) records payloads without alteri
 | `datasets.py` | Cases with gold answers kept apart, case hashes, the smoke fixtures | Day 2 |
 | `configs/run.yaml`, `configs/summary_prompt.txt` | Budgets, model, runtime pins, tuning candidates; the Summary prompt | Day 1; prompt Day 2 |
 | `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells (optional now) and Day 2 smoke cells |
+| `notebooks/rebuild_gate_from_drive.ipynb` | CPU only: rebuilds each Day 2 gate from Drive at the run's commit, compares it with the saved gate, zips the evidence from Drive | Day 2 |
 | `tests/` | Pure CPU tests plus `test_studio_live.py` (Day 1 gate and Day 2 `smoke/gate.json` check, Colab only) | Day 1 and Day 2 |
 | `scoring.py`, `report.py`, further `configs/*_prompt.txt` | Scoring and report | Days 3–6 |
 
