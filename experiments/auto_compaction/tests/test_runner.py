@@ -1966,12 +1966,127 @@ class NotebookTests(unittest.TestCase):
         # Drive keeps completed cells across sessions, so a fixed id would refuse on a rerun.
         self.assertIn("int(NOTEBOOK_STARTED)", self.code("int_raw = dict(raw, experiment_id="))
 
+    def test_the_evidence_zip_includes_what_resume_reused_from_drive(self):
+        code = self.code("files.download")
+        self.assertIn("write_evidence_zip(", code)
+        self.assertNotIn('"zip", "-qr"', code)
+
     def test_the_smoke_sections_resume_completed_cells(self):
         # A rerun in a new session must reuse the cells Drive already holds; without --resume the
         # smoke command refuses to score a completed cell twice.
         for scope in ("constrained_a", "constrained_b", "full"):
             with self.subTest(scope):
                 self.assertIn('"--resume"', self.code(f'"smoke", "--config", RUN_CONFIG, "--context", "{scope}"'))
+
+
+class EvidenceZipTests(unittest.TestCase):
+    """notebooks/colab.ipynb section 16: the zip holds what the gate graded, local or on Drive,
+    and never a Studio home."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "drive").mkdir()  # check_durable_root's folder
+
+    def config(self, experiment_id = "day2-smoke", durable = True):
+        raw = sample_config()
+        raw["experiment_id"] = experiment_id
+        raw["runtime_root"] = str(self.root / "run")
+        raw["durable_root"] = str(self.root / "drive") if durable else None
+        return validate_config(raw)
+
+    def put(self, path: Path, text: str = "x") -> None:
+        path.parent.mkdir(parents = True, exist_ok = True)
+        path.write_text(text, encoding = "utf-8")
+
+    def drive(self, config) -> Path:
+        return config.durable_root / config.experiment_id
+
+    def entries(self, zip_path: Path) -> dict:
+        import zipfile
+
+        with zipfile.ZipFile(zip_path) as archive:
+            return {name: archive.read(name).decode("utf-8") for name in archive.namelist()}
+
+    def test_cells_reused_from_drive_are_zipped_and_local_copies_win(self):
+        # Day 2 runs 2 and 3: the graded Summary attempts ran in an earlier session, so only Drive had them.
+        config = self.config()
+        local, drive = config.experiment_dir, self.drive(config)
+        self.put(local / "smoke" / "gate.json", "local gate")
+        self.put(local / "cases" / "c1" / "constrained_a" / "trim" / "attempt-1" / "result.json", "local")
+        self.put(drive / "smoke" / "gate.json", "drive gate")
+        self.put(drive / "cases" / "c1" / "constrained_a" / "trim" / "attempt-1" / "result.json", "drive")
+        self.put(drive / "cases" / "c2" / "constrained_a" / "summary" / "attempt-3" / "result.json", "only on drive")
+        self.put(drive / "manifest.json", "{}")
+        zip_path = self.root / "evidence.zip"
+        counts = runner.write_evidence_zip(zip_path, [config])
+        entries = self.entries(zip_path)
+        self.assertEqual(entries["day2-smoke/smoke/gate.json"], "local gate")
+        self.assertEqual(entries["day2-smoke/cases/c1/constrained_a/trim/attempt-1/result.json"], "local")
+        self.assertEqual(entries["day2-smoke/cases/c2/constrained_a/summary/attempt-3/result.json"], "only on drive")
+        self.assertEqual(entries["day2-smoke/manifest.json"], "{}")
+        self.assertEqual(counts, {"day2-smoke": {"local": 2, "drive": 2}})
+
+    def test_every_experiment_gets_its_own_folder(self):
+        main, interrupt = self.config(), self.config("day2-smoke-interrupt-1")
+        self.put(main.experiment_dir / "manifest.json", "main")
+        self.put(self.drive(interrupt) / "smoke" / "gate.json", "interrupt")
+        zip_path = self.root / "evidence.zip"
+        runner.write_evidence_zip(zip_path, [main, interrupt])
+        self.assertEqual(set(self.entries(zip_path)), {"day2-smoke/manifest.json", "day2-smoke-interrupt-1/smoke/gate.json"})
+
+    def test_the_studio_home_is_never_zipped(self):
+        config = self.config()
+        home = config.studio.home.relative_to(config.experiment_dir)
+        self.put(config.studio.home / ".harness_credentials.json", "secret")
+        self.put(config.studio.home / "auth" / ".bootstrap_password", "secret")
+        self.put(self.drive(config) / home / "copied" / ".harness_credentials.json", "secret")
+        self.put(config.experiment_dir / "manifest.json")
+        zip_path = self.root / "evidence.zip"
+        runner.write_evidence_zip(zip_path, [config])
+        self.assertEqual(set(self.entries(zip_path)), {"day2-smoke/manifest.json"})
+
+    def test_a_credential_file_outside_the_studio_home_stops_the_zip(self):
+        config = self.config()
+        self.put(config.experiment_dir / "copied" / ".harness_credentials.json", "secret")
+        zip_path = self.root / "evidence.zip"
+        with self.assertRaisesRegex(RuntimeError, "credential"):
+            runner.write_evidence_zip(zip_path, [config])
+        self.assertFalse(zip_path.exists())
+
+    def test_a_symlink_is_refused_and_no_zip_is_left(self):
+        config = self.config()
+        self.put(self.root / "outside" / "secret.txt", "secret")
+        config.experiment_dir.mkdir(parents = True)
+        (config.experiment_dir / "link.txt").symlink_to(self.root / "outside" / "secret.txt")
+        zip_path = self.root / "evidence.zip"
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
+            runner.write_evidence_zip(zip_path, [config])
+        self.assertFalse(zip_path.exists())
+
+    def test_an_unmounted_drive_is_refused(self):
+        config = self.config()
+        self.put(config.experiment_dir / "manifest.json")
+        (self.root / "drive").rmdir()
+        with self.assertRaisesRegex(RuntimeError, "mounted"):
+            runner.write_evidence_zip(self.root / "evidence.zip", [config])
+
+    def test_without_drive_the_local_files_are_zipped(self):
+        config = self.config(durable = False)
+        self.put(config.experiment_dir / "smoke" / "gate.json", "g")
+        zip_path = self.root / "evidence.zip"
+        counts = runner.write_evidence_zip(zip_path, [config])
+        self.assertEqual(set(self.entries(zip_path)), {"day2-smoke/smoke/gate.json"})
+        self.assertEqual(counts, {"day2-smoke": {"local": 1, "drive": 0}})
+
+    def test_an_existing_zip_is_replaced(self):
+        config = self.config()
+        self.put(config.experiment_dir / "manifest.json")
+        zip_path = self.root / "evidence.zip"
+        zip_path.write_text("stale", encoding = "utf-8")
+        runner.write_evidence_zip(zip_path, [config])
+        self.assertEqual(set(self.entries(zip_path)), {"day2-smoke/manifest.json"})
 
 
 class SummaryPromptTests(unittest.TestCase):

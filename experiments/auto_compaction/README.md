@@ -102,4 +102,9 @@ that would score a cell twice refuses); `--stop-after-case N` stops cleanly afte
   under `commits`, oldest first, and still refuses any other difference.
 - Studio's home, database, archive and credentials live under the experiment directory. Never
   under `~/.unsloth/studio`.
+- The evidence zip (notebook section 16, `write_evidence_zip`) holds each experiment's local
+  files plus every file its Drive folder has that the local disk does not, so cells a resumed
+  run reused from an earlier session are in it too; a file on both sides comes from the local
+  disk. It never holds a Studio home, refuses symlinks and an unmounted Drive, and is checked for
+  credential files.
 - Weights, data, run artifacts, credentials and notebook outputs stay out of Git (`.gitignore`).

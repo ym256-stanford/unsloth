@@ -22,6 +22,7 @@ import shutil
 import sys
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Protocol, Sequence
@@ -1372,6 +1373,76 @@ def write_manifest(config: Config, *, commit: str, preflight_dir: Path, cases: d
         _write_atomic(side, text)
     return path
 
+
+
+# --- evidence for review ------------------------------------------------------------------
+
+_CREDENTIAL_NAMES = (".harness_credentials", ".bootstrap_password")
+
+
+def _evidence_files(root: Path, home: str) -> list[tuple[str, Path]]:
+    """(relative posix path, file) under ``root``, skipping the Studio home at ``home`` and
+    partial ``.tmp`` writes. A symlink is refused: it could carry a file from outside the run."""
+    found: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        relative = here.relative_to(root)
+        kept = []
+        for name in sorted(dirnames):
+            if (relative / name).as_posix() == home:
+                continue
+            if (here / name).is_symlink():
+                raise RuntimeError(f"{here / name} is a symlink; evidence files are copied, never followed")
+            kept.append(name)
+        dirnames[:] = kept
+        for name in sorted(filenames):
+            path = here / name
+            if path.is_symlink():
+                raise RuntimeError(f"{path} is a symlink; evidence files are copied, never followed")
+            if not name.endswith(".tmp"):
+                found.append(((relative / name).as_posix(), path))
+    return found
+
+
+def write_evidence_zip(zip_path: Path, configs: Sequence[Config]) -> dict[str, dict[str, int]]:
+    """The evidence for review, one folder per experiment: its local files plus whatever its
+    Drive folder holds that the local disk does not. A resumed run reuses cells an earlier
+    session completed, and those exist only on Drive. A file on both sides comes from the local
+    disk, as resume reads it. The Studio home (credentials, chat DB, archive) is skipped on both
+    sides and the finished zip is checked for credential files. Refuses an unmounted Drive, which
+    would silently drop the reused cells. Returns each experiment's file count from each side."""
+    zip_path = Path(zip_path)
+    if zip_path.exists():
+        zip_path.unlink()
+    planned: list[tuple[str, Path]] = []
+    homes: list[str] = []
+    counts: dict[str, dict[str, int]] = {}
+    for config in configs:
+        name = config.experiment_dir.name
+        home = config.studio.home.relative_to(config.experiment_dir).as_posix()
+        homes.append(f"{name}/{home}/")
+        sides = [("local", config.experiment_dir)]
+        if config.durable_root is not None:
+            _require_mounted(config.durable_root)
+            sides.append(("drive", Path(config.durable_root) / config.experiment_id))
+        counts[name] = {"local": 0, "drive": 0}
+        seen: set[str] = set()
+        for side, root in sides:
+            if not root.is_dir():
+                continue
+            for relative, path in _evidence_files(root, home):
+                if relative not in seen:
+                    seen.add(relative)
+                    planned.append((f"{name}/{relative}", path))
+                    counts[name][side] += 1
+    with zipfile.ZipFile(zip_path, "w", compression = zipfile.ZIP_DEFLATED) as archive:
+        for arcname, path in planned:
+            archive.write(path, arcname)
+    leaked = [n for n, _ in planned if any(c in n for c in _CREDENTIAL_NAMES) or any(n.startswith(h) for h in homes)]
+    if leaked:
+        zip_path.unlink()
+        raise RuntimeError(f"credential or Studio home files would be in the evidence zip: {leaked[:5]}")
+    return counts
 
 # --- smoke: the Day 2 gate ----------------------------------------------------------------
 
