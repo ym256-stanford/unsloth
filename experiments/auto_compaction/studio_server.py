@@ -154,6 +154,108 @@ def install_upstream_capture_hook(upstream_cls: type, log) -> Callable[[], None]
     return restore
 
 
+# --- proof that the hooks are installed ---------------------------------------------------
+#
+# ``launch`` writes ``<capture_log>.hooks.json`` once every hook is in place (verified on the
+# patched classes themselves) and removes it on restore. A run in another process (the runner is a
+# subprocess of the notebook) reads it to check the hooks are active in a live Studio process,
+# since the capture log itself only appears with the first payload (count requests never reach
+# llama-server through the hooked paths). A bare file at the capture log's path proves nothing.
+
+HOOK_MARKER_SUFFIX = ".hooks.json"
+HOOKED_METHODS = ("LlamaCppBackend._open_stream", "_LlamaUpstream.build_request", "_LlamaUpstream.post")
+
+
+def hook_marker_path(capture_log: Path) -> Path:
+    capture_log = Path(capture_log)
+    return capture_log.with_name(capture_log.name + HOOK_MARKER_SUFFIX)
+
+
+def _process_identity(pid: int) -> dict:
+    """The pid plus, on Linux, the boot id and the process start time, so a recycled pid after a
+    restart does not pass for the process that installed the hooks."""
+    identity: dict = {"pid": pid, "boot_id": None, "start_ticks": None}
+    try:
+        identity["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text(encoding = "utf-8").strip() or None
+    except OSError:
+        pass
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding = "utf-8")
+        identity["start_ticks"] = int(stat[stat.rindex(")") + 2 :].split()[19])
+    except (OSError, ValueError, IndexError):
+        pass
+    return identity
+
+
+def hook_marker_record(capture_log: Path, hooks = HOOKED_METHODS) -> dict:
+    return {
+        "capture_log": str(Path(capture_log).resolve()), "hooks": sorted(hooks), "installed_at": time.time(),
+        **_process_identity(os.getpid()),
+    }
+
+
+def write_hook_marker(capture_log: Path, hooked: dict) -> Path:
+    """``hooked`` maps each HOOKED_METHODS label to ``(class, method name)``. Refuses unless every
+    one carries the capture wrapper right now, then writes the marker beside the capture log."""
+    missing = sorted(set(HOOKED_METHODS) - set(hooked))
+    unhooked = [label for label, (cls, name) in sorted(hooked.items())
+                if not hasattr(cls.__dict__.get(name), _HOOK_MARKER)]
+    if missing or unhooked:
+        raise ServerError(f"capture hooks not installed: {missing + unhooked}")
+    path = hook_marker_path(capture_log)
+    path.parent.mkdir(parents = True, exist_ok = True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(hook_marker_record(capture_log, hooked)), encoding = "utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def remove_hook_marker(capture_log: Path) -> None:
+    try:
+        hook_marker_path(capture_log).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def capture_hook_problems(capture_log) -> list[str]:
+    """Why the capture hooks cannot be trusted to be recording into ``capture_log`` now (empty
+    when they are): no marker from ``launch``, a marker for another log, a hook missing, or the
+    process that installed them is gone (pid, boot id and start time must still match)."""
+    if capture_log is None:
+        return ["no capture log given: launch Studio with studio_server.launch(capture_log=...) and pass --capture-log"]
+    path = hook_marker_path(capture_log)
+    hint = "launch Studio with studio_server.launch(capture_log=...) in this runtime (notebook section 5)"
+    try:
+        marker = json.loads(path.read_text(encoding = "utf-8"))
+    except FileNotFoundError:
+        return [f"no capture-hook marker {path}: nothing shows the hooks are installed; {hint}"]
+    except (OSError, ValueError) as exc:
+        return [f"capture-hook marker {path} is unreadable: {exc}"]
+    if not isinstance(marker, dict):
+        return [f"capture-hook marker {path} is not a JSON object"]
+    problems = []
+    if marker.get("capture_log") != str(Path(capture_log).resolve()):
+        problems.append(f"the hooks write to {marker.get('capture_log')}, not {Path(capture_log).resolve()}")
+    absent = sorted(set(HOOKED_METHODS) - set(marker.get("hooks") or []))
+    if absent:
+        problems.append(f"capture hooks missing: {absent}")
+    pid = marker.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return problems + [f"capture-hook marker {path} names no process"]
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return problems + [f"the Studio process {pid} that installed the capture hooks is gone; {hint}"]
+    except PermissionError:
+        pass  # alive, owned by someone else
+    now = _process_identity(pid)
+    for key in ("boot_id", "start_ticks"):
+        if marker.get(key) is not None and now[key] is not None and marker[key] != now[key]:
+            problems.append(f"process {pid} is not the Studio process that installed the hooks ({key} differs); {hint}")
+            break
+    return problems
+
+
 def generation_records(records: list[dict]) -> list[dict]:
     """Only sends that generate text, so /tokenize and friends never count as a prompt."""
     kept = []
@@ -194,6 +296,12 @@ def launch(repo_root: Path, home: Path, *, host: str = "127.0.0.1", port: int = 
         from routes.inference import _LlamaUpstream
 
         restores.append(install_upstream_capture_hook(_LlamaUpstream, log))
+        write_hook_marker(capture_log, {
+            "LlamaCppBackend._open_stream": (LlamaCppBackend, "_open_stream"),
+            "_LlamaUpstream.build_request": (_LlamaUpstream, "build_request"),
+            "_LlamaUpstream.post": (_LlamaUpstream, "post"),
+        })
+        restores.append(lambda: remove_hook_marker(capture_log))  # restore runs in reverse: marker goes first
     bound = getattr(getattr(app, "state", None), "server_port", None) or port
 
     def restore() -> None:

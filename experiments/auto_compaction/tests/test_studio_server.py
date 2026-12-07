@@ -284,5 +284,68 @@ class GenerationRecordTests(unittest.TestCase):
         self.assertEqual(kept, ["http://h:1/v1/chat/completions", "http://h:1/completion", "http://h:1/v1/completions"])
 
 
+class HookMarkerTests(unittest.TestCase):
+    """Ruling R52: a run checks the hooks are active (the marker launch writes once they are
+    installed, from a live process), never that a capture log file exists."""
+
+    def hooked(self):
+        from experiments.auto_compaction import studio_server
+
+        backend = type("LlamaCppBackend", (FakeBackend,), {"_open_stream": FakeBackend._open_stream})
+        upstream = type("_LlamaUpstream", (FakeUpstream,), {"build_request": FakeUpstream.build_request,
+                                                              "post": FakeUpstream.post})
+        return studio_server, backend, upstream
+
+    def test_marker_needs_every_hook_installed_and_restore_removes_it(self):
+        studio_server, backend, upstream = self.hooked()
+        labels = lambda: {"LlamaCppBackend._open_stream": (backend, "_open_stream"),
+                          "_LlamaUpstream.build_request": (upstream, "build_request"),
+                          "_LlamaUpstream.post": (upstream, "post")}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "captured.jsonl"
+            restores = [install_capture_hook(backend, log)]
+            with self.assertRaises(ServerError):  # the passthrough is not hooked yet
+                studio_server.write_hook_marker(log, labels())
+            self.assertFalse(studio_server.hook_marker_path(log).exists())
+            restores.append(install_upstream_capture_hook(upstream, log))
+            marker = studio_server.write_hook_marker(log, labels())
+            self.assertEqual(marker, studio_server.hook_marker_path(log))
+            self.assertFalse(log.exists())  # nothing captured yet, and that is fine
+            self.assertEqual(studio_server.capture_hook_problems(log), [])
+            record = json.loads(marker.read_text())
+            self.assertEqual(record["pid"], os.getpid())
+            self.assertEqual(record["hooks"], sorted(studio_server.HOOKED_METHODS))
+            studio_server.remove_hook_marker(log)
+            for undo in reversed(restores):
+                undo()
+            self.assertTrue(any("no capture-hook marker" in p for p in studio_server.capture_hook_problems(log)))
+
+    def test_problems_for_a_bare_file_another_log_a_missing_hook_or_a_dead_process(self):
+        from experiments.auto_compaction import studio_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "captured.jsonl"
+            log.touch()
+            self.assertIn("no capture-hook marker", studio_server.capture_hook_problems(log)[0])
+            self.assertTrue(studio_server.capture_hook_problems(None))
+            marker = studio_server.hook_marker_path(log)
+
+            def write(**changes):
+                marker.write_text(json.dumps({**studio_server.hook_marker_record(log), **changes}))
+                return " ".join(studio_server.capture_hook_problems(log))
+
+            self.assertEqual(write(), "")
+            self.assertIn("not " + str(log.resolve()), write(capture_log = str(Path(tmp) / "other.jsonl")))
+            self.assertIn("missing", write(hooks = ["LlamaCppBackend._open_stream"]))
+            with mock.patch.object(studio_server.os, "kill", side_effect = ProcessLookupError):
+                self.assertIn("is gone", write())
+            self.assertIn("names no process", write(pid = None))
+            current = studio_server._process_identity(os.getpid())
+            if current["start_ticks"] is not None:  # Linux: a recycled pid does not pass
+                self.assertIn("start_ticks differs", write(start_ticks = current["start_ticks"] + 1))
+            marker.write_text("{")
+            self.assertIn("unreadable", studio_server.capture_hook_problems(log)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

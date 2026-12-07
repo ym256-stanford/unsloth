@@ -1145,7 +1145,9 @@ def preflight_cli(config, *, base_url: Optional[str], only: Optional[str]) -> in
             "llama_server_cmdlines": cmdlines,
             "problems": problems,
         }
-        (evidence_dir / f"{name}.json").write_text(json.dumps(record, indent = 2, default = str), encoding = "utf-8")
+        from experiments.auto_compaction.runner import record_preflight  # runner imports this module
+
+        record_preflight(config, name, record)  # local, a Drive copy and runs/preflight.jsonl (R52)
         verdict = "ok" if not problems else "FAILED"
         print(f"{name}: {verdict} (load {load_seconds:.0f}s)")
         for problem in problems:

@@ -36,6 +36,7 @@ from experiments.auto_compaction.runner import (
     validate_config,
     write_manifest,
 )
+from experiments.auto_compaction import scoring, studio_server
 from experiments.auto_compaction.studio_adapter import StreamResult
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1985,6 +1986,47 @@ class NotebookTests(unittest.TestCase):
             with self.subTest(scope):
                 self.assertIn('"--resume"', self.code(f'"smoke", "--config", RUN_CONFIG, "--context", "{scope}"'))
 
+    # Day 3 (Task 6)
+
+    def day3(self) -> list[tuple[int, str]]:
+        start = next(i for i, (src, kind) in enumerate(self.cells) if kind == "markdown" and src.startswith("## 18. Day 3"))
+        return [(i, src) for i, (src, kind) in enumerate(self.cells) if i > start and kind == "code"]
+
+    def test_the_day3_sections_follow_the_ruled_order(self):
+        # R59: launch (section 5) -> preflight A -> preflight B -> generate -> Full fit -> calibrate under the
+        # Full load -> dev tuning -> confirmation -> projection -> R41 review -> freeze -> (held-out session)
+        # preflights again -> held-out A -> B -> Full -> summary -> evidence zip -> shut down.
+        needles = [
+            '"--context", "constrained_a"])', '"--context", "constrained_b"])', '["generate-diagnostics", "--config"',
+            '"--full-fit"', '"--calibrate"', "runner.TUNING_ORDER", '== "confirmation"', '== "projection"',
+            'conf["scores"]', '["freeze", "--config"', 'for context in ("constrained_a", "constrained_b")',
+            '"--context", "constrained_a", "--resume"', '"--context", "constrained_b", "--resume"',
+            '"--context", "full", "--resume"', "write_heldout_summary", "write_evidence_zip", "drive.flush_and_unmount()",
+        ]
+        cells = self.day3()
+        positions = [next(i for i, src in cells if needle in src) for needle in needles]
+        self.assertEqual(positions, sorted(positions), list(zip(needles, positions)))
+        self.assertEqual(len(set(positions)), len(positions))
+
+    def test_the_day3_cells_resume_check_the_hooks_and_never_write_in_the_harness(self):
+        cells = self.day3()
+        joined = "\n".join(src for _, src in cells)
+        for _, src in cells:
+            for line in src.splitlines():
+                if '"--split"' in line and "projection" not in src:
+                    self.assertIn('"--resume"', line)
+            for verb in ("write_text", "write_bytes", '"w"', "'w'", ".touch(", "mkdir", "!"):
+                self.assertNotIn(verb, src.replace("!=", ""))
+        self.assertIn("capture_hook_problems(CAPTURE_LOG)", joined)
+        self.assertIn('"-k", "Day3Tests"', joined)
+        self.assertIn("freeze_before_first_call", joined)
+        self.assertIn('frozen["pins"]["commit"]', joined)  # the held-out session checks out the frozen commit
+        accept = [l for l in joined.splitlines() if "--accept-below-min-checkpoints" in l]
+        self.assertTrue(accept)
+        self.assertTrue(all(l.lstrip().startswith("#") for l in accept), accept)
+        self.assertIn("DEV_SCORES_REVIEWED = False", joined)
+        self.assertEqual(re.search(r'^REF = "([^"]+)"', self.cells[1][0], re.M).group(1), "claude/day-3-eval")
+
 
 class EvidenceZipTests(unittest.TestCase):
     """notebooks/colab.ipynb section 16: the zip holds what the gate graded, local or on Drive,
@@ -2890,11 +2932,20 @@ class DevRunBase(unittest.TestCase):
         return json.loads(((config or self.config).experiment_dir / name).read_text())
 
 
+def mark_hooks(capture_log: Path) -> Path:
+    """What studio_server.launch writes once its capture hooks are installed, from this process."""
+    path = studio_server.hook_marker_path(capture_log)
+    path.parent.mkdir(parents = True, exist_ok = True)
+    path.write_text(json.dumps(studio_server.hook_marker_record(capture_log)))
+    return path
+
+
 def _dev(holder, config, studio, *, resume = True) -> int:
-    # A capture log per invocation, as each notebook session starts one.
+    # A capture log per invocation, as each notebook session starts one; the hooks are installed
+    # (their marker) but nothing has been captured yet, so the log file itself does not exist.
     holder.runs = getattr(holder, "runs", 0) + 1
     studio.capture_log = Path(holder.root) / f"captured_payloads-{holder.runs}.jsonl"
-    studio.capture_log.touch()
+    mark_hooks(studio.capture_log)
     tuning = runner.DevTuning(config, studio, capture_log = studio.capture_log,
                               cmdlines = lambda: FAKE_CMDLINE(studio.context_length))
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -3115,13 +3166,18 @@ class DevRunTests(DevRunBase):
                 self.assertEqual((self.studio.payloads, self.studio.counted), ([], []))
                 self.assertFalse((self.config.experiment_dir / "dev" / "fixed").exists())
         record.write_text(json.dumps({"problems": []}))
-        tuning = runner.DevTuning(self.config, self.studio, capture_log = self.root / "missing.jsonl",
-                                  cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length))
-        err = io.StringIO()
-        with redirect_stdout(io.StringIO()), redirect_stderr(err):
-            self.assertEqual(tuning.execute(resume = True), 1)
-        self.assertIn("capture log", err.getvalue())
-        self.assertEqual(self.studio.payloads, [])
+        touched = self.root / "touched.jsonl"
+        touched.touch()  # a capture log file alone proves nothing about the hooks (R52)
+        for log in (self.root / "missing.jsonl", touched):
+            with self.subTest(capture_log = log.name):
+                tuning = runner.DevTuning(self.config, self.studio, capture_log = log,
+                                          cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length))
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    self.assertEqual(tuning.execute(resume = True), 1)
+                self.assertIn("capture hooks not verified active", err.getvalue())
+                self.assertIn("no capture-hook marker", err.getvalue())
+                self.assertEqual(self.studio.payloads, [])
 
     def test_a_wrong_loaded_context_stops_before_generating(self):
         class StuckStudio(FakeStudio):
@@ -3250,10 +3306,11 @@ class RunCliTests(DevRunBase):
         path.write_text(json.dumps(self.raw))
         argv = ["run", "--suite", "diagnostic", "--split", "dev", "--config", str(path), "--capture-log", str(self.capture)]
         err = io.StringIO()
+        self.capture.touch()  # the file alone is not enough: no hook marker (R52)
         with redirect_stdout(io.StringIO()), redirect_stderr(err):
-            self.assertEqual(runner.main(argv), 1)  # no capture log yet: refused before connecting
-        self.assertIn("capture log", err.getvalue())
-        self.capture.touch()
+            self.assertEqual(runner.main(argv), 1)  # hooks not verified: refused before connecting
+        self.assertIn("capture hooks are not verified active", err.getvalue())
+        mark_hooks(self.capture)
         execute = mock.Mock(return_value = 0)
         err = io.StringIO()
         with mock.patch.object(runner, "_studio_client", return_value = self.studio), \
@@ -3266,6 +3323,7 @@ class RunCliTests(DevRunBase):
         for argv, fragment, expected in (
             (["run", "--suite", "diagnostic", "--split", "heldout", "--config", str(path)], "no completed freeze", 1),
             (["run", "--suite", "longmemeval", "--split", "dev", "--config", str(path)], "Day 4", 2),
+            (["run", "--suite", "diagnostic", "--split", "dev", "--context", "full", "--config", str(path)], "heldout only", 2),
         ):
             with self.subTest(argv = argv):
                 err = io.StringIO()
@@ -3294,7 +3352,8 @@ def _frozen_environment(root: Path, *, split_files: int = 0) -> tuple[dict, runn
     runner._write_record(config, runner.CONFIRMATION_NAME, {
         "choice": winners, "native_checkpoints": checkpoints, "invalid_protocol": [], **common})
     runner._write_record(config, runner.PROJECTION_NAME, {
-        "fits": True, "heldout_policies": list(config.policies), "matrix": {"native/constrained_a": 24},
+        "fits": True, "heldout_policies": list(config.policies),
+        "matrix": runner.heldout_matrix(runner.heldout_shape(config), config.policies),
         "cuts": [], "projected_hours": 5.0, "remaining_s": 25000.0, "ceiling_hours": 8.0, **common,
     })
     snapshot = root / "hf" / "models--unsloth--Qwen3.8-27B-GGUF" / "snapshots" / SMOKE_REVISION / "UD-Q4_K_XL"
@@ -3794,10 +3853,13 @@ class FreezeMismatchTests(FreezeBase):
         self.assertEqual(code, 1)
         client.assert_not_called()
 
-    def test_heldout_run_passes_the_check_and_waits_for_task_6(self):
+    def test_heldout_run_passes_the_check_then_refuses_unverified_capture_hooks(self):
+        log = self.config.experiment_dir / "captured_payloads.jsonl"
+        log.touch()  # a bare capture log file is not a verified hook (R52)
         code, err, client = self.heldout()
-        self.assertEqual(code, 2, err)
+        self.assertEqual(code, 1, err)
         self.assertIn("freeze verified", err)
+        self.assertIn("no capture-hook marker", err)
         client.assert_not_called()
 
     def test_validity_source_hash_changes_when_a_validity_function_changes(self):
@@ -3809,3 +3871,345 @@ class FreezeMismatchTests(FreezeBase):
                 with mock.patch.object(runner.inspect, "getsource",
                                        lambda obj, f = function: real(obj) + ("#" if obj is f else "")):
                     self.assertNotEqual(runner.validity_source_hash(), before)
+
+
+# --- held-out run (Task 6) -----------------------------------------------------------------------
+
+
+class HeldoutMatrixTests(unittest.TestCase):
+    """The registered held-out matrix, on the real generated held-out cases."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = diagnostic_cases(3407, "heldout")[0]
+        cls.tools = sorted(c.case_id for c in cls.cases if runner.has_tool_exchange(c))
+
+    def cells(self, policies = runner.POLICIES, mask_cases = None):
+        return runner.heldout_cells(self.cases, policies = policies,
+                                    mask_cases = self.tools if mask_cases is None else mask_cases)
+
+    def test_heldout_matrix_counts(self):
+        self.assertEqual(len(self.cases), 24)
+        cells = self.cells()
+        count = lambda policy, context = None: sum(1 for c in cells if c[2] == policy and context in (None, c[1]))
+        for policy in ("native", "trim", "summary"):
+            for context in runner.CONSTRAINED:
+                self.assertEqual(count(policy, context), 24, (policy, context))
+        self.assertEqual(sum(count(p) for p in ("native", "trim", "summary")), 144)
+        self.assertEqual(count("mask"), 2 * len(self.tools))
+        self.assertEqual(len(self.tools), 8)  # 4 oversized_tool + 4 tool-sourced non_user variants
+        self.assertEqual(count("full"), 48)  # registered at both sizes ...
+        by_id = {c.case_id: c for c in self.cases}
+        plan = runner.plan_full_runs([(by_id[c[0]], c[1]) for c in cells if c[2] == "full"])
+        ran = [p for p in plan if p["run"]]
+        reused = [p for p in plan if not p["run"]]
+        self.assertEqual(len(ran), 16 + 2 * 8)  # ... one run per tool-free case, one per size per tool case
+        self.assertEqual(len(reused), 16)
+        self.assertTrue(all(p["reused_from"] == "constrained_a" and p["context"] == "constrained_b" for p in reused))
+        self.assertFalse({p["case_id"] for p in reused} & set(self.tools))
+        self.assertEqual(len(cells), 144 + 16 + 48)
+        shape = [(c.case_id, runner.has_tool_exchange(c)) for c in self.cases]
+        matrix = runner.heldout_matrix(shape, runner.POLICIES)
+        self.assertEqual(matrix["full/full"], len(ran))
+        for key, n in matrix.items():
+            if key != "full/full":
+                policy, context = key.split("/")
+                self.assertEqual(count(policy, context), n, key)
+        without_mask = self.cells(policies = ["native", "trim", "summary", "full"])
+        self.assertFalse([c for c in without_mask if c[2] == "mask"])
+
+    def test_mask_only_on_tool_cases(self):
+        cells = self.cells()
+        masked = {c[0] for c in cells if c[2] == "mask"}
+        self.assertEqual(masked, set(self.tools))
+        oversized = {c.case_id for c in self.cases if "oversized_tool" in c.tags}
+        self.assertEqual(len(oversized), 4)
+        self.assertLessEqual(oversized, masked)
+        # The frozen list decides, never the tags (R35): a tag alone adds nothing.
+        retagged = [dataclasses.replace(c, tags = (*c.tags, "tool")) for c in self.cases]
+        self.assertEqual({c[0] for c in runner.heldout_cells(retagged, policies = ["mask"], mask_cases = self.tools)},
+                         set(self.tools))
+        self.assertEqual(runner.heldout_cells(self.cases, policies = ["mask"], mask_cases = []), [])
+
+
+def _flaky_replay(flaky: dict):
+    """CellRunner._replay that raises (an infrastructure failure, after the cell's count calls)
+    for the cells in ``flaky`` while their remaining failure count is positive."""
+    real = runner.CellRunner._replay
+
+    def replay(self, case, ctx, policy, *args):
+        key = (case.case_id, ctx.name, policy)
+        if flaky.get(key, 0) > 0:
+            flaky[key] -= 1
+            raise RuntimeError("Studio connection reset by peer")
+        return real(self, case, ctx, policy, *args)
+
+    return replay
+
+
+class HeldoutRunTests(unittest.TestCase):
+    """The whole frozen held-out matrix on the fakes, once per class: a freeze, then ``run --split
+    heldout`` for constrained A, constrained B and Full, with one Native cell failing for good
+    (given up after MAX_INCOMPLETE_ATTEMPTS) and one failing once (retried as a new attempt).
+    Scoring is attempted (and must refuse) while cells are pending, and only at the end succeeds."""
+
+    PERMANENT = ("diag-heldout-correction-user-early", "constrained_b", "native")
+    ONCE = ("diag-heldout-early_fact-user-late", "constrained_a", "native")
+    FULL = ("diag-heldout-abstention-late-same_entity", "constrained_a", "full")  # tool-free: reused at B
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls._tmp.name)
+        cls.raw, cls.config, _ = _frozen_environment(cls.root)
+        git = mock.patch.object(runner, "_harness_porcelain", return_value = "")
+        commit = mock.patch.object(runner, "_checkout_commit", return_value = FREEZE_COMMIT)
+        git.start(), commit.start()
+        try:
+            cls._run_fixture()
+        finally:
+            git.stop(), commit.stop()
+
+    @classmethod
+    def _run_fixture(cls):
+        with redirect_stdout(io.StringIO()):
+            cls.frozen_result = runner.freeze(cls.config, commit = FREEZE_COMMIT)
+        cls.path = cls.root / "run.json"
+        cls.path.write_text(json.dumps(cls.raw))
+        cls.capture = cls.config.experiment_dir / "captured_payloads.jsonl"
+        mark_hooks(cls.capture)
+        cls.studio = FakeStudio(cls.capture)
+        cls.flaky = {cls.PERMANENT: runner.MAX_INCOMPLETE_ATTEMPTS, cls.ONCE: 1, cls.FULL: runner.MAX_INCOMPLETE_ATTEMPTS}
+        cls.registered = runner.heldout_cells(
+            runner.read_diagnostic_cases(cls.config, "heldout"), policies = cls.config.policies,
+            mask_cases = sorted(c.case_id for c in runner.read_diagnostic_cases(cls.config, "heldout")
+                                if runner.has_tool_exchange(c)))
+        cls.codes, cls.pending_scores = [], []
+        never = mock.Mock(side_effect = AssertionError("run never scores or opens the sealed answers"))
+        # The notebook's held-out A, B and Full cells, then plain --resume runs until everything is terminal.
+        invocations = [["--context", "constrained_a"], ["--context", "constrained_b"], ["--context", "full"],
+                       [], [], []]
+        for extra in invocations:
+            with mock.patch.object(runner, "_studio_client", return_value = cls.studio), \
+                    mock.patch.object(runner, "running_llama_server_cmdlines",
+                                      side_effect = lambda: FAKE_CMDLINE(cls.studio.context_length)), \
+                    mock.patch.object(runner.CellRunner, "_replay", _flaky_replay(cls.flaky)), \
+                    mock.patch.object(runner.scoring, "score_run", never), \
+                    mock.patch.object(runner.scoring, "read_sealed_answers", never), \
+                    mock.patch.object(runner, "check_answer", never), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                cls.codes.append(runner.main(["run", "--suite", "diagnostic", "--split", "heldout", "--resume",
+                                              "--config", str(cls.path), "--capture-log", str(cls.capture)] + extra))
+            try:
+                cls.score()
+                cls.pending_scores.append(None)
+            except RuntimeError as exc:
+                cls.pending_scores.append(str(exc))
+        cls.summary = json.loads((cls.config.experiment_dir / runner.HELDOUT_SUMMARY_NAME).read_text())
+
+    @classmethod
+    def score(cls):
+        return scoring.score_run(cls.config.experiment_dir / "heldout", "heldout", cells = cls.registered,
+                                 answers_path = cls.config.experiment_dir / "data" / "answers.sealed.jsonl")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def cell(self, cell) -> Path:
+        return self.config.experiment_dir / "heldout" / "cases" / cell[0] / cell[1] / cell[2]
+
+    def latest(self, cell) -> dict:
+        return json.loads(sorted(self.cell(cell).glob("attempt-*"), key = lambda p: int(p.name[8:]))[-1]
+                          .joinpath("result.json").read_text())
+
+    def test_every_cell_gets_a_terminal_status(self):
+        # A, B and Full each leave their flaky cell pending (exit 1). The next plain --resume retries
+        # ONCE (now completes), PERMANENT and FULL (fail again), the one after fails those a third
+        # time, and the last gives both up as interrupted: exit 0.
+        self.assertEqual(self.codes, [1, 1, 1, 1, 1, 0])
+        self.assertEqual(len(self.registered), 144 + 16 + 48)
+        for cell in self.registered:
+            with self.subTest(cell = "/".join(cell)):
+                attempts = sorted(self.cell(cell).glob("attempt-*"))
+                self.assertTrue((attempts[-1] / "complete.json").exists())
+                self.assertIn(self.latest(cell)["status"], runner.TERMINAL_STATUSES)
+                validity = json.loads((attempts[-1] / runner.VALIDITY_NAME).read_text())
+                self.assertTrue(validity["passed"] is True or self.latest(cell)["status"] in ("invalid_protocol", "interrupted"))
+        self.assertTrue(self.summary["all_terminal"])
+        self.assertEqual(self.summary["registered_cells"], len(self.registered))
+        self.assertEqual(self.summary["terminal_cells"], len(self.registered))
+        self.assertEqual(sum(self.summary["counts"]["by_status"].values()), len(self.registered))
+        # Durable: every terminal attempt is on Drive, so a restart resumes and scores from there.
+        drive = self.config.durable_root / self.config.experiment_id / "heldout" / "cases"
+        self.assertEqual(len(list(drive.glob("*/*/*/attempt-*/complete.json"))),
+                         len(list((self.config.experiment_dir / "heldout" / "cases").glob("*/*/*/attempt-*/complete.json"))))
+
+    def test_a_cell_is_retried_then_given_up_as_interrupted(self):
+        once = sorted(self.cell(self.ONCE).glob("attempt-*"))
+        self.assertEqual([p.name for p in once], ["attempt-1", "attempt-2"])
+        self.assertTrue((once[0] / "interrupted.json").exists())
+        self.assertFalse((once[0] / "complete.json").exists())
+        self.assertIn("connection reset", json.loads((once[0] / runner.INFRA_FAILURE_NAME).read_text())["error"])
+        self.assertEqual(self.latest(self.ONCE)["status"], "completed")
+        attempts = sorted(self.cell(self.PERMANENT).glob("attempt-*"))
+        self.assertEqual(len(attempts), runner.MAX_INCOMPLETE_ATTEMPTS + 1)
+        for path in attempts[:-1]:
+            self.assertFalse((path / "complete.json").exists())
+            self.assertTrue((path / "interrupted.json").exists())
+        result = self.latest(self.PERMANENT)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual([i["attempt"] for i in result["gave_up"]["incomplete_attempts"]], [1, 2, 3])
+        self.assertTrue(all("connection reset" in i["error"] for i in result["gave_up"]["incomplete_attempts"]))
+        self.assertFalse((attempts[-1] / "calls.jsonl").exists())  # the give-up makes no call
+        # The Full cell at B reuses the given-up A cell, so it keeps "interrupted" and says why (R32).
+        reused = ("diag-heldout-abstention-late-same_entity", "constrained_b", "full")
+        self.assertEqual((self.latest(reused)["status"], self.latest(reused)["reused_from"]), ("interrupted", "constrained_a"))
+        interrupted = {i["cell"]: i["reason"] for i in self.summary["validity"]["interrupted"]}
+        self.assertEqual(set(interrupted), {"/".join(c) for c in (self.PERMANENT, self.FULL, reused)})
+        self.assertIn("given up", interrupted["/".join(self.PERMANENT)])
+        self.assertIn("given up", interrupted["/".join(self.FULL)])
+        self.assertIn("ended interrupted", interrupted["/".join(reused)])
+
+    def test_score_run_waits_for_terminal_heldout(self):
+        # After each of the first five runs a cell was pending, so scoring refused, naming it.
+        for message in self.pending_scores[:5]:
+            self.assertIsNotNone(message)
+            self.assertIn("pending, not scoring", message)
+        self.assertIn("/full: no attempt", self.pending_scores[1])  # B done, Full not yet run
+        self.assertIn("abstention-late-same_entity/constrained_b/full: no attempt", self.pending_scores[4])
+        for message in self.pending_scores[1:5]:
+            self.assertIn("/".join(self.PERMANENT), message)
+        for message in self.pending_scores[:3]:  # ONCE's attempt-1 alone (interrupted) is pending
+            self.assertIn("/".join(self.ONCE) + ": attempt-1 has no complete.json", message)
+        self.assertNotIn("/".join(self.ONCE), self.pending_scores[3])
+        self.assertIsNone(self.pending_scores[5])  # every cell terminal: scoring went through
+        rows = _read_scores(self.config.experiment_dir / "heldout" / "heldout" / "scores.jsonl")
+        self.assertEqual(len(rows), len(self.registered))
+        given_up = next(r for r in rows if (r["case_id"], r["context"], r["policy"]) == self.PERMANENT)
+        self.assertEqual((given_up["label"], given_up["status"]), ("not_applicable", "interrupted"))
+        with self.assertRaises(ValueError):  # the registered matrix is required for held-out (R42)
+            scoring.score_run(self.config.experiment_dir / "heldout", "heldout")
+
+    def test_mask_and_full_cells_follow_the_frozen_scope(self):
+        cases = self.config.experiment_dir / "heldout" / "cases"
+        frozen = json.loads((self.config.experiment_dir / "freeze" / "freeze.json").read_text())
+        masked = {p.parents[1].name for p in cases.glob("*/*/mask")}
+        self.assertEqual(masked, set(frozen["policies"]["mask_eligibility"]["heldout_cases"]))
+        reused = self.summary["reused_full"]
+        self.assertEqual(len(reused), 16)
+        for key in reused:
+            case_id, context, _ = key.split("/")
+            self.assertEqual(context, "constrained_b")
+            self.assertEqual(self.latest((case_id, context, "full"))["reused_from"], "constrained_a")
+        # Tuned policies ran at the frozen winners, under the frozen attempt policy hashes.
+        for policy in ("trim", "mask", "summary"):
+            done = json.loads(next(cases.glob(f"*/*/{policy}/attempt-1/complete.json")).read_text())
+            self.assertEqual(done["policy_hash"], frozen["policies"]["attempt_policy_hashes"][policy])
+
+    def test_summary_records_the_task7_gate_evidence(self):
+        s = self.summary
+        freeze = s["freeze"]
+        self.assertIsNotNone(freeze["first_call_at"])
+        self.assertEqual(freeze["calls_without_timestamp"], 0)
+        self.assertLess(freeze["frozen_at"], freeze["first_stage_started_at"])
+        self.assertLess(freeze["frozen_at"], freeze["first_call_at"])
+        self.assertIs(freeze["freeze_before_first_call"], True)
+        self.assertEqual(freeze["commit"], FREEZE_COMMIT)
+        natives = [c for c in self.registered if c[2] == "native"]
+        self.assertEqual(set(s["native_checkpoints"]), {f"{c[0]}/{c[1]}" for c in natives})
+        for cell, row in s["native_checkpoints"].items():
+            self.assertEqual(row["below_min"], not isinstance(row["observed"], int) or row["observed"] < 3, cell)
+        self.assertEqual(s["native_below_min"], sorted(k for k, v in s["native_checkpoints"].items() if v["below_min"]))
+        self.assertIn("never regenerated", s["native_below_min_rule"])
+        self.assertEqual(s["validity"]["unexplained"], [])
+        self.assertEqual(s["validity"]["passed"] + len(s["validity"]["invalid_protocol"]) + len(s["validity"]["interrupted"]),
+                         len(self.registered))
+        for row in s["validity"]["invalid_protocol"]:
+            self.assertTrue(row["failed"], row)
+        for policy in ("native", "trim", "summary"):
+            self.assertEqual(sum(s["counts"]["by_policy"][policy].values()), 48)
+        self.assertEqual(sum(s["counts"]["by_policy"]["mask"].values()), 16)
+        kinds = s["cost"]["by_call_kind"]
+        self.assertIn("count", kinds)
+        self.assertIn("final", kinds)
+        self.assertEqual(kinds["count"]["prompt_tokens"], 0)  # tokenize-only, never priced
+        self.assertEqual(s["cost"]["total"]["calls"], sum(k["calls"] for k in kinds.values()))
+        self.assertEqual(s["cost"]["total"]["total_tokens"],
+                         sum(k["prompt_tokens"] + k["completion_tokens"] for k in kinds.values()))
+        self.assertTrue(all(f["kind"] == "native_search_no_room" for f in s["findings"]))
+        self.assertIn("never scores", s["scoring"])
+        drive = self.config.durable_root / self.config.experiment_id / runner.HELDOUT_SUMMARY_NAME
+        self.assertEqual(json.loads(drive.read_text()), s)
+        stages = _read_scores(self.config.experiment_dir / runner.HELDOUT_STAGES_NAME)
+        self.assertEqual(sum(1 for r in stages if r.get("event") == "started"), 6)
+        self.assertEqual(len(s["reused_full"]), 16)
+        self.assertEqual(s["native_checkpoints"]["/".join(self.PERMANENT[:2])]["status"], "interrupted")
+
+    def test_without_resume_a_rerun_refuses_and_a_scope_mismatch_refuses(self):
+        with mock.patch.object(runner, "_harness_porcelain", return_value = ""), \
+                mock.patch.object(runner, "_checkout_commit", return_value = FREEZE_COMMIT):
+            run = runner.HeldoutRun(self.config, self.studio, capture_log = self.capture,
+                                    cmdlines = lambda: FAKE_CMDLINE(self.studio.context_length))
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(run.execute(only = "constrained_a", resume = False), 2)
+            self.assertIn("--resume", err.getvalue())
+            self.assertEqual(run.problems(), [])
+            run.scope["mask_cases"] = run.scope["mask_cases"][1:]
+            self.assertTrue(any("Mask-eligible" in p for p in run.problems()))
+
+
+def _read_scores(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+class Day3RecordTests(unittest.TestCase):
+    """Ruling R52: preflight records reach Drive, and every preflight, calibration and Full-fit
+    run counts against the Day 3 budget."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.raw, self.config, self.files = _frozen_environment(self.root)
+
+    def test_preflight_records_are_durable_and_every_run_counts(self):
+        config = self.config
+        local = config.experiment_dir / "preflight"
+        records = {name: json.loads((local / f"{name}.json").read_text()) for name in runner.CONSTRAINED}
+        shutil.rmtree(local)
+        for seconds in (30.0, 45.0):
+            for name, record in records.items():
+                runner.record_preflight(config, name, {**record, "load_seconds": seconds})
+        drive = config.durable_root / config.experiment_id / "preflight"
+        for name in runner.CONSTRAINED:
+            self.assertEqual((drive / f"{name}.json").read_text(), (local / f"{name}.json").read_text())
+        components, missing = runner.day3_other_seconds(config)
+        self.assertEqual(components["preflight_constrained_a_s"], 75.0)
+        self.assertEqual(components["preflight_constrained_b_s"], 75.0)
+        self.assertNotIn("preflight_constrained_a", missing)
+        # A runtime restart loses /content: the model path and the run history come from Drive.
+        shutil.rmtree(local)
+        shutil.rmtree(config.experiment_dir / "runs")
+        self.assertEqual(runner.model_file_paths(config), self.files)
+        self.assertEqual(runner.day3_other_seconds(config)[0]["preflight_constrained_b_s"], 75.0)
+
+    def test_every_calibration_and_full_fit_run_counts(self):
+        config = self.config
+        studio = FakeStudio(self.root / "captures.jsonl")
+        ticks = iter(range(0, 10 ** 9, 50))
+        with mock.patch.object(runner.time, "monotonic", side_effect = lambda: float(next(ticks))):
+            runner.calibrate_diagnostics(config, studio)
+            runner.calibrate_diagnostics(config, studio)
+        history = config.durable_root / config.experiment_id / runner.CALIBRATION_RUNS_NAME
+        runs = [json.loads(line)["elapsed_s"] for line in history.read_text().splitlines()]
+        self.assertEqual(len(runs), 2)
+        last = json.loads((config.experiment_dir / "calibration.json").read_text())["elapsed_s"]
+        self.assertEqual(runs[-1], last)
+        components, _ = runner.day3_other_seconds(config)
+        self.assertEqual(components["calibrate_s"], sum(runs))  # both runs, not only the last
+        self.assertGreater(components["calibrate_s"], last)
+        runner._append_stage(config, {"elapsed_s": 50.0}, runner.FULL_FIT_RUNS_NAME)
+        runner._append_stage(config, {"elapsed_s": 70.0}, runner.FULL_FIT_RUNS_NAME)
+        self.assertEqual(runner.day3_other_seconds(config)[0]["full_fit_s"], 120.0)

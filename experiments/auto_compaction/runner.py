@@ -32,7 +32,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional, Protocol, Sequence
 
 # Standard library only, like this module.
-from experiments.auto_compaction.studio_server import generation_records
+from experiments.auto_compaction.studio_server import capture_hook_problems, generation_records
 from experiments.auto_compaction.datasets import (
     CHARS_PER_TOKEN,
     LATE_WINDOW,
@@ -2932,6 +2932,13 @@ _SPLITS_NAME = "splits.json"
 CALIBRATION_NAME = "calibration.json"
 FULL_FIT_NAME = "full_fit.json"
 CHECKPOINT_ESTIMATE_RULE = "floor(rendered source tokens / prompt_budget)"
+# Every run of a GPU-attached Day 3 step, one line each (local and Drive): a re-run replaces its
+# record file but keeps its time here, so the projection counts every run (ruling R52).
+RUNS_DIR = "runs"
+PREFLIGHT_DIR = "preflight"
+PREFLIGHT_RUNS_NAME = f"{RUNS_DIR}/preflight.jsonl"
+CALIBRATION_RUNS_NAME = f"{RUNS_DIR}/calibration.jsonl"
+FULL_FIT_RUNS_NAME = f"{RUNS_DIR}/full_fit.jsonl"
 FULL_DROP_RULE = "Full is dropped from the affected cells and reported, never truncated"
 
 
@@ -3120,6 +3127,8 @@ def calibrate_diagnostics(config: Config, client) -> dict:
         "elapsed_s": round(time.monotonic() - started, 3),  # GPU-attached time, for projection.json (R48)
     }
     _write_record(config, CALIBRATION_NAME, record)
+    _append_stage(config, {"elapsed_s": record["elapsed_s"], "measured_at": record["measured_at"],
+                           "generation": record["generation"], "passed": record["passed"]}, CALIBRATION_RUNS_NAME)
     return record
 
 
@@ -3190,6 +3199,8 @@ def full_fit(
     record.update(problems = problems, fit = fit, outcome = full_fit_outcome(fit, ids), measured_at = time.time(),
                   elapsed_s = round(time.monotonic() - began, 3))  # counting + load, for projection.json (R48)
     _write_record(config, FULL_FIT_NAME, record)
+    _append_stage(config, {"elapsed_s": record["elapsed_s"], "measured_at": record["measured_at"],
+                           "generation": record["generation"], "fit": fit}, FULL_FIT_RUNS_NAME)
     return record
 
 
@@ -3568,8 +3579,10 @@ class DiagnosticRun(CellRunner):
     REUSE_KEEPS = TERMINAL_STATUSES
 
     def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines, run: str,
-                 choice: Optional[dict], cases: dict[str, Case], full_size: Optional[int] = None):
-        super().__init__(config, client, capture_log = capture_log, cmdlines = cmdlines, store = dev_store(config, run))
+                 choice: Optional[dict], cases: dict[str, Case], full_size: Optional[int] = None,
+                 store: Optional[ArtifactStore] = None):
+        super().__init__(config, client, capture_log = capture_log, cmdlines = cmdlines,
+                         store = store or dev_store(config, run))
         self.run = run
         self.choice = choice
         self.cases = cases
@@ -3794,11 +3807,11 @@ def choose(step_results: Sequence[dict]) -> dict:
     return {"index": index, "value": step_results[index]["value"], "decided_by": decided_by}
 
 
-def _append_stage(config: Config, record: dict) -> None:
-    """Append one stage run to dev/stages.jsonl (local and Drive): its loads and wall time feed
-    the projection."""
-    local = config.experiment_dir / STAGES_NAME
-    durable = Path(config.durable_root) / config.experiment_id / STAGES_NAME if config.durable_root else None
+def _append_stage(config: Config, record: dict, name: str = STAGES_NAME) -> None:
+    """Append one line to ``name`` (default dev/stages.jsonl), local and Drive: a stage run's loads
+    and wall time feed the projection. Reads the local copy, else Drive's (after a restart)."""
+    local = config.experiment_dir / name
+    durable = Path(config.durable_root) / config.experiment_id / name if config.durable_root else None
     existing = local.read_text(encoding = "utf-8") if local.exists() else (
         durable.read_text(encoding = "utf-8") if durable is not None and durable.exists() else "")
     text = existing + json.dumps(record, sort_keys = True, default = str) + "\n"
@@ -3811,10 +3824,10 @@ def _append_stage(config: Config, record: dict) -> None:
 HEARTBEATS_DIR = f"{DEV_DIR}/heartbeats"
 
 
-def _write_heartbeat(config: Config, record: dict) -> None:
+def _write_heartbeat(config: Config, record: dict, directory: str = HEARTBEATS_DIR) -> None:
     """``dev/heartbeats/<run_id>.json`` (local and Drive): when this stage run was last alive."""
     beat = {"run_id": record["run_id"], "stage": record["stage"], "started": record["started"], "last_seen": time.time()}
-    _write_record(config, f"{HEARTBEATS_DIR}/{record['run_id']}.json", beat)
+    _write_record(config, f"{directory}/{record['run_id']}.json", beat)
 
 
 def dev_stage_seconds(config: Config) -> dict:
@@ -3836,33 +3849,75 @@ def dev_stage_seconds(config: Config) -> dict:
             "interrupted_runs": interrupted, "total_s": round(finished_s + sum(i["seconds"] for i in interrupted), 3)}
 
 
+def _seconds(value: Any) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def day3_other_seconds(config: Config) -> tuple[dict[str, float], list[str]]:
     """GPU-attached Day 3 time outside the dev stages (R48): preflight loads (both sizes),
-    calibration and the Full fit. Returns the seconds per component and the components with no record."""
+    calibration and the Full fit, every run of each (ruling R52: ``runs/<kind>.jsonl``, local or
+    Drive, so a re-run or a restart loses nothing). A record written before the run history
+    existed counts once from its own file. Returns the seconds per component and the components
+    with no record."""
     components: dict[str, float] = {}
     missing: list[str] = []
+    preflights = _stage_records(config, PREFLIGHT_RUNS_NAME)
     for name in CONSTRAINED:
-        record = _read_json(config.experiment_dir / "preflight" / f"{name}.json")
-        seconds = record.get("load_seconds") if isinstance(record, dict) else None
-        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
-            components[f"preflight_{name}_s"] = float(seconds)
+        runs = [_seconds(r.get("load_seconds")) for r in preflights if r.get("context") == name]
+        if not runs:
+            record = _read_record(config, f"{PREFLIGHT_DIR}/{name}.json")
+            runs = [_seconds(record.get("load_seconds")) if isinstance(record, dict) else None]
+        if any(v is not None for v in runs):
+            components[f"preflight_{name}_s"] = sum(v for v in runs if v is not None)
         else:
             missing.append(f"preflight_{name}")
-    for key, name in (("calibrate_s", CALIBRATION_NAME), ("full_fit_s", FULL_FIT_NAME)):
-        record = _read_record(config, name)
-        seconds = record.get("elapsed_s") if isinstance(record, dict) else None
-        if not isinstance(seconds, (int, float)) and isinstance(record, dict):
-            seconds = record.get("load_seconds")  # a record from before elapsed_s: at least its load
-        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
-            components[key] = float(seconds)
+    for key, name, history in (("calibrate_s", CALIBRATION_NAME, CALIBRATION_RUNS_NAME),
+                               ("full_fit_s", FULL_FIT_NAME, FULL_FIT_RUNS_NAME)):
+        runs = [_seconds(r.get("elapsed_s")) for r in _stage_records(config, history)]
+        if not runs:
+            record = _read_record(config, name)
+            seconds = _seconds(record.get("elapsed_s")) if isinstance(record, dict) else None
+            if seconds is None and isinstance(record, dict):
+                seconds = _seconds(record.get("load_seconds"))  # a record from before elapsed_s: at least its load
+            runs = [seconds]
+        if any(v is not None for v in runs):
+            components[key] = sum(v for v in runs if v is not None)
         else:
             missing.append(key[:-2])
     return components, missing
 
 
-def _stage_records(config: Config) -> list[dict]:
-    for path in (config.experiment_dir / STAGES_NAME,
-                 *( [Path(config.durable_root) / config.experiment_id / STAGES_NAME] if config.durable_root else [])):
+def record_preflight(config: Config, name: str, record: dict) -> Path:
+    """preflight's record for one size: ``preflight/<name>.json`` locally (as before), a Drive copy
+    and a line in ``runs/preflight.jsonl`` (ruling R52), so its load time and the model path it
+    saw survive a runtime restart and every preflight run counts against the budget."""
+    text = json.dumps(record, indent = 2, default = str)
+    path = config.experiment_dir / PREFLIGHT_DIR / f"{name}.json"
+    path.parent.mkdir(parents = True, exist_ok = True)
+    path.write_text(text, encoding = "utf-8")
+    if config.durable_root is not None:
+        _require_mounted(config.durable_root)
+        _write_atomic(Path(config.durable_root) / config.experiment_id / PREFLIGHT_DIR / f"{name}.json", text)
+    _append_stage(config, {"context": name, "load_seconds": record.get("load_seconds"), "at": time.time(),
+                           "problems": len(record.get("problems") or [])}, PREFLIGHT_RUNS_NAME)
+    return path
+
+
+def _preflight_record_files(config: Config) -> list[Path]:
+    """Each size's preflight record: this runtime's local file, else its Drive copy."""
+    sides = [config.experiment_dir / PREFLIGHT_DIR]
+    if config.durable_root is not None:
+        sides.append(Path(config.durable_root) / config.experiment_id / PREFLIGHT_DIR)
+    found: dict[str, Path] = {}
+    for side in sides:
+        for path in sorted(side.glob("*.json")):
+            found.setdefault(path.name, path)
+    return [found[name] for name in sorted(found)]
+
+
+def _stage_records(config: Config, name: str = STAGES_NAME) -> list[dict]:
+    for path in (config.experiment_dir / name,
+                 *( [Path(config.durable_root) / config.experiment_id / name] if config.durable_root else [])):
         if path.exists():
             return _read_jsonl(path)
     return []
@@ -3976,10 +4031,12 @@ class DevTuning:
         if stage not in (*TUNING_ORDER, "confirmation"):
             print(f"development tuning and confirmation are recorded; next stage: {stage}")
             return 0
-        if self.capture_log is None or not Path(self.capture_log).is_file():
-            print(f"no capture log at {self.capture_log}: without it every cell fails captures_complete and ends "
-                  "invalid_protocol. Launch Studio with the capture hook (notebook launch cell) and pass --capture-log.",
-                  file = sys.stderr)
+        hooks = capture_hook_problems(self.capture_log)
+        if hooks:
+            print(f"capture hooks not verified active for {self.capture_log}: without them every cell fails "
+                  "captures_complete and ends invalid_protocol (ruling R52).", file = sys.stderr)
+            for problem in hooks:
+                print(f"  - {problem}", file = sys.stderr)
             return 1
         preflight = [p for name in CONSTRAINED for p in preflight_record_problems(self.config.experiment_dir, name)]
         if preflight:
@@ -4471,9 +4528,9 @@ def model_file_paths(config: Config) -> list[Path]:
     the cache (inside the experiment's Studio home or the runtime's default), so the path is read
     from what llama-server actually loaded, never guessed."""
     preflight = config.experiment_dir / "preflight"
-    records = sorted(preflight.glob("*.json"))
+    records = _preflight_record_files(config)  # local first, else Drive's copy (ruling R52)
     if not records:
-        raise ValueError(f"no preflight records in {preflight}: run preflight in this session first "
+        raise ValueError(f"no preflight records in {preflight} or on Drive: run preflight in this session first "
                          "(the model files are found from llama-server's -m path)")
     problems, loaded = [], set()
     for path in records:
@@ -4870,6 +4927,384 @@ def freeze_cli(config: Config, *, accept_below_min: Optional[str] = None) -> int
     return 0
 
 
+# --- the held-out diagnostic run ---------------------------------------------------------------
+
+HELDOUT_DIR = "heldout"
+HELDOUT_SUMMARY_NAME = f"{HELDOUT_DIR}/summary.json"
+HELDOUT_STAGES_NAME = f"{HELDOUT_DIR}/stages.jsonl"
+HELDOUT_HEARTBEATS_DIR = f"{HELDOUT_DIR}/heartbeats"
+HELDOUT_RUN = "heldout"
+HELDOUT_SCOPES = (*CONSTRAINED, "full")
+INFRA_FAILURE_NAME = "infrastructure.json"
+# A cell is retried (a new attempt, R21) after an infrastructure failure: Studio unreachable, a
+# killed process or Colab restart, an exception outside the replay. After this many incomplete
+# attempts it is given up: one more attempt records the terminal status "interrupted" (R40).
+MAX_INCOMPLETE_ATTEMPTS = 3
+GIVE_UP_RULE = (
+    f"an attempt without complete.json (interrupted.json, or none after a kill) is pending and --resume "
+    f"retries the cell as a new attempt; once a cell has {MAX_INCOMPLETE_ATTEMPTS} incomplete attempts, the next "
+    "visit gives it up: a final attempt records status \"interrupted\" with the earlier attempts and their "
+    "infrastructure errors, makes no call, and is never retried; scoring counts it not_applicable"
+)
+HELDOUT_SCORING_NOTE = (
+    "run never scores: scoring.score_run(<experiment>/heldout, 'heldout', cells=<registered>) refuses until every "
+    "registered cell is terminal; it runs at the end of Day 3 if time allows, else on Day 4"
+)
+
+
+def heldout_store(config: Config) -> ArtifactStore:
+    """``heldout/cases/<case>/<context>/<policy>/attempt-N`` (the Day 2 layout, ruling R31),
+    mirrored on Drive at the same relative path."""
+    return ArtifactStore(config.experiment_dir / HELDOUT_DIR, config.durable_root,
+                         experiment_id = f"{config.experiment_id}/{HELDOUT_DIR}")
+
+
+def read_frozen(config: Config) -> tuple[dict, dict]:
+    """The completed freeze (``freeze.json`` content and its ``complete.json``), local first.
+    ``check_freeze`` has already verified it against everything on disk."""
+    for side in _freeze_sides(config):
+        found, problem = _saved_freeze(side)
+        if problem:
+            raise ValueError(problem)
+        if found is not None:
+            return json.loads(found), _read_json(side / "complete.json") or {}
+    raise ValueError("no completed freeze: run freeze first")
+
+
+def frozen_heldout_scope(frozen: dict) -> dict:
+    """What the held-out run runs, read from the freeze only (ruling R54): the post-cut policies,
+    the tuning winners, Mask's eligible held-out cases and Full's inclusion and window."""
+    scope = frozen.get("scope") or {}
+    policies = frozen.get("policies") or {}
+    full = policies.get("full") or {}
+    kept = list(scope.get("policies") or [])
+    if not kept or set(kept) - set(POLICIES):
+        raise ValueError(f"freeze.json scope.policies is {kept}")
+    if "full" in kept and (full.get("included") is not True or not _is_count(full.get("context_length"))):
+        raise ValueError(f"freeze.json keeps Full in scope but policies.full is {full}")
+    winners = policies.get("winners") or {}
+    if set(winners) != set(TUNING_ORDER):
+        raise ValueError(f"freeze.json policies.winners is {winners}")
+    return {
+        "policies": [p for p in POLICIES if p in kept], "winners": {k: winners[k] for k in TUNING_ORDER},
+        "mask_cases": sorted((policies.get("mask_eligibility") or {}).get("heldout_cases") or []),
+        "full_size": full.get("context_length") if "full" in kept else None,
+        "matrix": scope.get("matrix"), "cuts": scope.get("cuts") or [], "reasons": scope.get("reasons") or [],
+    }
+
+
+def heldout_cells(cases: Sequence[Case], *, policies: Sequence[str], mask_cases: Sequence[str]) -> list[tuple[str, str, str]]:
+    """The registered held-out matrix ``(case_id, context, policy)``: every policy in the frozen
+    scope on every case at both sizes, except Mask, which runs only on the frozen Mask-eligible
+    cases. Full is registered at both sizes too; ``plan_full_runs`` decides which of its cells run
+    and which reuse an earlier one (tool-free cases)."""
+    eligible = set(mask_cases)
+    return [
+        (case.case_id, context, policy)
+        for policy in policies
+        for case in cases
+        if policy != "mask" or case.case_id in eligible
+        for context in CONSTRAINED
+    ]
+
+
+class HeldoutCellRunner(DiagnosticRun):
+    """Held-out cells at the frozen winners, into ``heldout/``: Day 3's validity per cell
+    (``DiagnosticRun._finish``), a timestamp on every call (gate: no held-out call before the
+    freeze), each infrastructure error kept in its attempt, and the give-up rule."""
+
+    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines, choice: dict,
+                 cases: dict[str, Case], full_size: Optional[int]):
+        super().__init__(config, client, capture_log = capture_log, cmdlines = cmdlines, run = HELDOUT_RUN,
+                         choice = choice, cases = cases, full_size = full_size, store = heldout_store(config))
+        self.given_up = 0
+
+    def _logger(self, attempt: Attempt) -> CallLog:
+        log = super()._logger(attempt)
+        return lambda record: log({**record, "logged_at": time.time()})
+
+    def _infra(self, where: dict, exc: BaseException) -> None:
+        super()._infra(where, exc)
+        if "attempt" in where:
+            path = self.store._cell(where["case"], where["context"], where["policy"]) / f"attempt-{where['attempt']}"
+            if path.is_dir():
+                _write_atomic(path / INFRA_FAILURE_NAME, json.dumps({**where, "error": self.failures[-1]["error"],
+                                                                     "at": time.time()}, sort_keys = True))
+
+    def incomplete_attempts(self, case_id: str, context: str, policy: str) -> list[dict]:
+        out = []
+        for number, path in self.store._attempts(case_id, context, policy, local_only = True):
+            if (path / "complete.json").exists():
+                continue
+            failure = _read_json(path / INFRA_FAILURE_NAME)
+            out.append({"attempt": number, "interrupted_marker": (path / "interrupted.json").exists(),
+                        "error": failure.get("error") if isinstance(failure, dict) else None})
+        return out
+
+    def _give_up(self, case: Case, context: str, policy: str, incomplete: list[dict]) -> bool:
+        where = {"case": case.case_id, "context": context, "policy": policy}
+        reason = (f"given up after {len(incomplete)} incomplete attempt(s) "
+                  f"{[i['attempt'] for i in incomplete]} (GIVE_UP_RULE)")
+        try:
+            attempt = self.store.begin(
+                case.case_id, context, policy, case_hash = case_hash(case), config_hash = self.config_digest,
+                suite = case.suite, policy_hash = self._policy_hash(policy),
+            )
+            result = {**where, "attempt": attempt.number, "status": "interrupted", "prediction": None,
+                      "tags": list(case.tags), "forced": False, "run": self.run,
+                      "gave_up": {"rule": GIVE_UP_RULE, "reason": reason, "incomplete_attempts": incomplete},
+                      "validity": {"passed": None, "failed": [], "findings": [], "not_applicable": reason}}
+            validity = {**where, "passed": None, "failed": [], "checks": {}, "findings": [], "not_applicable": reason}
+            _write_atomic(attempt.dir / VALIDITY_NAME, json.dumps(validity, sort_keys = True, indent = 1))
+            attempt.complete(result)
+        except Exception as exc:  # noqa: BLE001
+            self._infra(where, exc)
+            return False
+        self.given_up += 1
+        print(f"{case.case_id} / {context} / {policy}: interrupted ({reason})", flush = True)
+        return True
+
+    def _run_cell(self, case: Case, ctx: ContextConfig, policy: str) -> bool:
+        incomplete = self.incomplete_attempts(case.case_id, ctx.name, policy)
+        if len(incomplete) >= MAX_INCOMPLETE_ATTEMPTS:
+            return self._give_up(case, ctx.name, policy, incomplete)
+        return super()._run_cell(case, ctx, policy)
+
+    def _reuse_cell(self, case: Case, context: str, source_context: str) -> bool:
+        incomplete = self.incomplete_attempts(case.case_id, context, "full")
+        if len(incomplete) >= MAX_INCOMPLETE_ATTEMPTS:
+            return self._give_up(case, context, "full", incomplete)
+        return super()._reuse_cell(case, context, source_context)
+
+
+class HeldoutRun(DevTuning):
+    """``run --suite diagnostic --split heldout [--context A|B|full] --resume``: the frozen held-out
+    matrix (``frozen_heldout_scope``) to terminal cells, one load per size, verified like dev
+    tuning. Never opens the sealed answers and never scores; writes ``heldout/summary.json``.
+    ``run_cli`` has already checked the freeze (``check_freeze``) and the capture hooks."""
+
+    def __init__(self, config: Config, client, *, capture_log: Optional[Path], cmdlines = None):
+        self.config = config
+        self.client = client
+        self.capture_log = capture_log
+        self.cmdlines = cmdlines or (lambda: running_llama_server_cmdlines())
+        self.failures: list[dict] = []
+        self._heartbeat: Callable[[], None] = lambda: None
+        frozen, _ = read_frozen(config)
+        self.scope = frozen_heldout_scope(frozen)
+        self.cases = {case.case_id: case for case in read_diagnostic_cases(config, "heldout")}
+        self.cells = heldout_cells(list(self.cases.values()), policies = self.scope["policies"],
+                                   mask_cases = self.scope["mask_cases"])
+        self.runner = HeldoutCellRunner(config, client, capture_log = capture_log, cmdlines = self.cmdlines,
+                                        choice = self.scope["winners"], cases = self.cases,
+                                        full_size = self.scope["full_size"])
+
+    def problems(self) -> list[str]:
+        """Refusals before anything loads: both preflights clean in this runtime (R59), and the
+        registered matrix exactly the frozen one (Mask eligibility recomputed from the case text)."""
+        problems = [p for name in CONSTRAINED for p in preflight_record_problems(self.config.experiment_dir, name)]
+        tools = sorted(c.case_id for c in self.cases.values() if has_tool_exchange(c))
+        if tools != self.scope["mask_cases"]:
+            problems.append(f"Mask-eligible held-out cases {tools} differ from the frozen {self.scope['mask_cases']}")
+        shape = [(c.case_id, has_tool_exchange(c)) for c in self.cases.values()]
+        if heldout_matrix(shape, self.scope["policies"]) != self.scope["matrix"]:
+            problems.append(f"the held-out matrix {heldout_matrix(shape, self.scope['policies'])} is not the frozen "
+                            f"scope.matrix {self.scope['matrix']}")
+        return problems
+
+    def scoped(self, only: Optional[str]) -> list[tuple[str, str, str]]:
+        if only is None:
+            return list(self.cells)
+        if only == "full":
+            return [c for c in self.cells if c[2] == "full"]
+        return [c for c in self.cells if c[1] == only and c[2] != "full"]
+
+    def execute(self, *, only: Optional[str] = None, resume: bool = False) -> int:
+        problems = self.problems()
+        if problems:
+            print("held-out run refused before loading a model:", file = sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file = sys.stderr)
+            return 1
+        if only == "full" and "full" not in self.scope["policies"]:
+            print(f"Full is not in the frozen held-out scope: {self.scope['reasons']}")
+            write_heldout_summary(self.config)
+            return 0
+        cells = self.scoped(only)
+        store, runner_ = self.runner.store, self.runner
+        _restore_durable(store, cells)  # cells Drive holds count as done after a restart (R40)
+        done = [c for c in cells if runner_._done(self.cases[c[0]], c[1], c[2])]
+        if done and not resume:
+            print(f"{len(done)} held-out cell(s) already completed (first {'/'.join(done[0])}); pass --resume to skip "
+                  "them. Nothing is run or scored twice.", file = sys.stderr)
+            return 2
+        stage = only or "all"
+        record: dict[str, Any] = {"stage": stage, "started": time.time(), "resume": resume, "loads": [],
+                                  "groups": [HELDOUT_RUN], "run_id": uuid.uuid4().hex, "event": "finished",
+                                  "full": f"Full at {self.scope['full_size']}" if self.scope["full_size"] else "Full not in scope"}
+        _append_stage(self.config, {"event": "started", "run_id": record["run_id"], "stage": stage,
+                                    "started": record["started"]}, HELDOUT_STAGES_NAME)
+        self._heartbeat = lambda: _write_heartbeat(self.config, record, HELDOUT_HEARTBEATS_DIR)
+        self._heartbeat()
+        print(f"held-out {stage}: {len(cells)} registered cell(s), {len(done)} already terminal", flush = True)
+        loaded = False
+        try:
+            loaded = self._run([{"run": HELDOUT_RUN, "cells": cells}], {HELDOUT_RUN: runner_},
+                               self.scope["full_size"], record, resume = True)
+        except Exception as exc:  # noqa: BLE001 - e.g. Studio gone
+            self.failures.append({"stage": stage, "error": f"{type(exc).__name__}: {exc}"})
+            print(f"INFRA FAILURE {self.failures[-1]}", file = sys.stderr, flush = True)
+        failures = self.failures + runner_.failures
+        record.update(finished = time.time(), infra_failures = failures, cells_completed = runner_.completed,
+                      given_up = runner_.given_up)
+        record["wall_s"] = round(record["finished"] - record["started"], 3)
+        _append_stage(self.config, record, HELDOUT_STAGES_NAME)
+        summary = write_heldout_summary(self.config)
+        pending = [p for p in summary["pending"] if tuple(p["cell"].split("/")) in set(cells)]
+        print(f"held-out {stage}: {len(cells) - len(pending)}/{len(cells)} terminal; whole matrix "
+              f"{summary['terminal_cells']}/{summary['registered_cells']} terminal {summary['counts']['by_status']}")
+        if not loaded or failures or pending:
+            print(f"held-out {stage}: {len(pending)} cell(s) not terminal ({len(failures)} infrastructure failure(s)); "
+                  f"rerun with --resume ({GIVE_UP_RULE})", file = sys.stderr)
+            return 1
+        return 0
+
+
+def _cell_purpose_cost(store: ArtifactStore, cell: tuple[str, str, str]) -> tuple[dict, list[float], int]:
+    """Per call kind over every attempt (both sides): calls, seconds and tokens (COST_RULE: count
+    calls are timed, not priced); each call's start time (``logged_at`` minus its duration); and
+    how many calls carry no ``logged_at``."""
+    kinds: dict[str, dict] = {}
+    starts: list[float] = []
+    untimed = 0
+    for _, path in store._attempts(*cell):
+        log = path / "calls.jsonl"
+        if not log.exists():
+            continue
+        for row in _read_jsonl(log):
+            kind = kinds.setdefault(row.get("purpose") or "unknown", {
+                "calls": 0, "elapsed_s": 0.0, "prompt_tokens": 0, "completion_tokens": 0, "calls_with_unknown_usage": 0})
+            kind["calls"] += 1
+            elapsed = _seconds(row.get("elapsed_s")) or 0.0
+            kind["elapsed_s"] += elapsed
+            if row.get("purpose") != "count":
+                usage = row.get("usage") if isinstance(row.get("usage"), dict) else {}
+                if not all(_is_count(usage.get(k)) for k in _USAGE_FIELDS):
+                    kind["calls_with_unknown_usage"] += 1
+                for key in _USAGE_FIELDS:
+                    if _is_count(usage.get(key)):
+                        kind[key] += usage[key]
+            logged = _seconds(row.get("logged_at"))
+            if logged is None:
+                untimed += 1
+            else:
+                starts.append(logged - elapsed)
+    return kinds, starts, untimed
+
+
+def write_heldout_summary(config: Config) -> dict:
+    """``heldout/summary.json`` (local and Drive) from the saved attempts of the frozen matrix:
+    terminal and pending cells, counts per status, policy and size, validity (failures with their
+    checks, given-up cells with their reason), observed Native checkpoints per case and size
+    (below ``min_checkpoints`` reported, never regenerated), ``native_search_no_room`` findings,
+    cost per call kind, and the freeze time against the first held-out call. Scores nothing."""
+    frozen, done = read_frozen(config)
+    scope = frozen_heldout_scope(frozen)
+    cases = {case.case_id: case for case in read_diagnostic_cases(config, "heldout")}
+    cells = heldout_cells(list(cases.values()), policies = scope["policies"], mask_cases = scope["mask_cases"])
+    store = heldout_store(config)
+    _restore_durable(store, cells)
+    minimum = config.diagnostics.min_checkpoints
+    by_status: dict[str, int] = {}
+    by_policy: dict[str, dict[str, int]] = {}
+    by_context: dict[str, dict[str, int]] = {}
+    by_policy_context: dict[str, dict[str, int]] = {}
+    pending, invalid, interrupted, unexplained, findings, reused = [], [], [], [], [], []
+    checkpoints: dict[str, dict] = {}
+    passed = 0
+    cost: dict[str, dict] = {}
+    cost_by_policy: dict[str, dict] = {}
+    starts: list[float] = []
+    untimed = 0
+    for cell in cells:
+        case_id, context, policy = cell
+        key = "/".join(cell)
+        kinds, cell_starts, cell_untimed = _cell_purpose_cost(store, cell)
+        starts += cell_starts
+        untimed += cell_untimed
+        mine = cost_by_policy.setdefault(policy, {"calls": 0, "elapsed_s": 0.0, "prompt_tokens": 0, "completion_tokens": 0})
+        for purpose, kind in kinds.items():
+            total = cost.setdefault(purpose, {k: 0 for k in kind})
+            for k, v in kind.items():
+                total[k] += v
+            for k in mine:
+                mine[k] += kind[k]
+        number, result, why = scoring._terminal_result(store._cell(*cell))
+        if result is None:
+            pending.append({"cell": key, "why": why})
+            continue
+        status = result["status"]
+        for table, name in ((by_policy, policy), (by_context, context), (by_policy_context, f"{policy}/{context}")):
+            table.setdefault(name, {})
+            table[name][status] = table[name].get(status, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+        if result.get("reused_from"):
+            reused.append(key)
+        validity = _read_json(store._cell(*cell) / f"attempt-{number}" / VALIDITY_NAME)
+        validity = validity if isinstance(validity, dict) else {}
+        if status == "interrupted":  # given up here, or a reused Full cell whose source was given up
+            interrupted.append({"cell": key, "attempt": number,
+                                "reason": (result.get("gave_up") or {}).get("reason") or result.get("reuse_failure"),
+                                "incomplete_attempts": (result.get("gave_up") or {}).get("incomplete_attempts")})
+        elif validity.get("passed") is True and status != "invalid_protocol":
+            passed += 1
+        elif status == "invalid_protocol":
+            checks = validity.get("checks") or {}
+            invalid.append({"cell": key, "attempt": number, "failed": validity.get("failed") or [],
+                            "status_before_validity": result.get("status_before_validity"),
+                            "problems": {name: (checks.get(name) or {}).get("problems") for name in validity.get("failed") or []}})
+        else:
+            unexplained.append({"cell": key, "attempt": number, "status": status, "validity_passed": validity.get("passed")})
+        if policy == "native":
+            observed = result.get("natural_checkpoints")
+            checkpoints[f"{case_id}/{context}"] = {"observed": observed, "status": status,
+                                                   "below_min": not _is_count(observed) or observed < minimum}
+        findings += [{"cell": key, **{k: f.get(k) for k in ("kind", "summary")}} for f in validity.get("findings") or []
+                     if f.get("kind") == "native_search_no_room"]
+    totals = {k: sum(c[k] for c in cost.values()) for k in ("calls", "elapsed_s", "prompt_tokens", "completion_tokens")}
+    totals["total_tokens"] = totals["prompt_tokens"] + totals["completion_tokens"]
+    frozen_at = _seconds(done.get("frozen_at"))
+    stages = [r for r in _stage_records(config, HELDOUT_STAGES_NAME) if r.get("event") == "started"]
+    first_stage = min((float(r["started"]) for r in stages), default = None)
+    first_call = min(starts, default = None)
+    registered = len(cells)
+    summary = {
+        "split": "heldout", "experiment_id": config.experiment_id, "generation": _generation_id(config),
+        "config_hash": config_hash(config), "generated_at": time.time(),
+        "freeze": {"frozen_at": frozen_at, "commit": (frozen.get("pins") or {}).get("commit"),
+                   "first_stage_started_at": first_stage, "first_call_at": first_call,
+                   "calls_without_timestamp": untimed,
+                   "freeze_before_first_call": (None if frozen_at is None or untimed or first_call is None
+                                                else frozen_at < first_call and (first_stage is None or frozen_at < first_stage))},
+        "scope": {k: scope[k] for k in ("policies", "winners", "full_size", "cuts", "reasons")},
+        "mask_cases": scope["mask_cases"], "matrix": scope["matrix"],
+        "registered_cells": registered, "terminal_cells": registered - len(pending), "all_terminal": not pending,
+        "pending": pending,
+        "counts": {"by_status": by_status, "by_policy": by_policy, "by_context": by_context,
+                   "by_policy_context": by_policy_context},
+        "reused_full": reused,
+        "validity": {"passed": passed, "invalid_protocol": invalid, "interrupted": interrupted, "unexplained": unexplained},
+        "native_checkpoints": checkpoints, "min_checkpoints": minimum,
+        "native_below_min": sorted(k for k, v in checkpoints.items() if v["below_min"]),
+        "native_below_min_rule": "reported, never regenerated: held-out results never change the generator",
+        "findings": findings,
+        "cost": {"by_call_kind": cost, "by_policy": cost_by_policy, "total": totals, "rule": COST_RULE},
+        "give_up_rule": GIVE_UP_RULE, "scoring": HELDOUT_SCORING_NOTE,
+    }
+    _write_record(config, HELDOUT_SUMMARY_NAME, summary)
+    return summary
+
+
 def _studio_client(config: Config, base_url: Optional[str]):
     base_url = base_url or f"http://{config.studio.host}:{config.studio.port}"
     client = StudioClient(base_url)
@@ -4926,10 +5361,26 @@ def smoke_cli(config: Config, *, base_url: Optional[str], scope: str, resume: bo
     return SmokeRun(config, client, capture_log = capture).execute(scope, resume = resume, stop_after = stop_after)
 
 
+def _refuse_unhooked(capture: Path) -> bool:
+    """Print why and return True unless the capture hooks are verified active (ruling R52): the
+    marker ``studio_server.launch`` writes once every hook is installed, from a live process.
+    The capture log file itself appears only with the first payload, so its presence proves nothing."""
+    problems = capture_hook_problems(capture)
+    for problem in problems:
+        print(f"  - {problem}", file = sys.stderr)
+    if problems:
+        print(f"run refused: the capture hooks are not verified active for {capture}; every cell would fail "
+              "captures_complete. Launch Studio with the capture hooks (notebook section 5) and pass --capture-log.",
+              file = sys.stderr)
+    return bool(problems)
+
+
 def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: Optional[str],
-            capture_log: Optional[str]) -> int:
+            capture_log: Optional[str], context: Optional[str] = None) -> int:
     """``run --suite diagnostic --split dev``: the next pending development stage. Tuning steps and
-    the confirmation pass need Studio; the projection reads saved records only."""
+    the confirmation pass need Studio; the projection reads saved records only.
+    ``--split heldout [--context constrained_a|constrained_b|full]``: the frozen held-out matrix
+    (or one size of it), after ``check_freeze`` and the capture-hook check, before any Studio call."""
     if suite != "diagnostic":
         print(f"run --suite {suite} lands on Day 4", file = sys.stderr)
         return 2
@@ -4941,8 +5392,28 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
             print("run refused before loading a model: the held-out run needs a freeze that matches what is "
                   "on disk now (every field above differs from freeze/freeze.json)", file = sys.stderr)
             return 1
-        print("freeze verified (every hash and pin matches freeze/freeze.json); the held-out run itself "
-              "lands with Task 6", file = sys.stderr)
+        print("freeze verified (every hash and pin matches freeze/freeze.json)", file = sys.stderr)
+        capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
+        if _refuse_unhooked(capture):
+            return 1
+        try:
+            run = HeldoutRun(config, None, capture_log = capture)
+            problems = run.problems()
+        except ValueError as exc:
+            print(f"run refused: {exc}", file = sys.stderr)
+            return 1
+        if problems:
+            for problem in problems:
+                print(f"  - {problem}", file = sys.stderr)
+            print("run refused before loading a model", file = sys.stderr)
+            return 1
+        client = _studio_client(config, base_url)
+        if client is None:
+            return 1
+        run.client = run.runner.client = client
+        return run.execute(only = context, resume = resume)
+    if context is not None:
+        print("--context applies to --split heldout only; dev stages load each size themselves", file = sys.stderr)
         return 2
     try:
         stage = next_dev_stage(config)
@@ -4962,9 +5433,7 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
                 return 1
             return 0
         capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
-        if not capture.is_file():
-            print(f"run refused: no capture log at {capture}; every cell would fail captures_complete. Launch Studio "
-                  "with the capture hook (notebook launch cell) and pass --capture-log.", file = sys.stderr)
+        if _refuse_unhooked(capture):
             return 1
         client = _studio_client(config, base_url)
         if client is None:
@@ -5010,6 +5479,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command.add_argument("--resume", action = "store_true")
             command.add_argument("--base-url", default = None)
             command.add_argument("--capture-log", default = None)
+            command.add_argument("--context", choices = HELDOUT_SCOPES, default = None,
+                                 help = "held-out only: run one size (or Full) of the frozen matrix")
         if name == "freeze":
             command.add_argument("--accept-below-min-checkpoints", default = None, metavar = "REASON",
                                  help = "freeze although dev Native cells are below min_checkpoints; the reason is recorded")
@@ -5058,7 +5529,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "run":
         return run_cli(
             config, suite = args.suite, split = args.split, resume = args.resume, base_url = args.base_url,
-            capture_log = args.capture_log,
+            capture_log = args.capture_log, context = args.context,
         )
     print(f"{args.command} is not implemented yet (lands on {_LATER[args.command]})", file = sys.stderr)
     return 2

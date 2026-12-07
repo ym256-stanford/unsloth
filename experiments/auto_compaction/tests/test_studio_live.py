@@ -18,6 +18,15 @@ constrained_b and full; these tests read <experiment_dir>/smoke/gate.json (from 
 AUTO_COMPACTION_CONFIG) and require every entry to pass. They need no model loaded:
 
   python -m pytest experiments/auto_compaction/tests/test_studio_live.py -m live -k Day2SmokeTests -v
+
+Day 3 (``Day3Tests``): the held-out run has finished (``run --split heldout`` for both sizes and
+Full) and the notebook's summary cell wrote heldout/summary.json. They read only saved artifacts
+and check the plan's Task 7 gate: the freeze was completed before the first held-out call, every
+held-out cell is terminal, every cell's validity.json passes or the cell is reported (an
+invalid_protocol cell with its failed checks, an interrupted cell with why it was given up), and
+every Native cell recorded its observed checkpoints. No model needs to be loaded:
+
+  python -m pytest experiments/auto_compaction/tests/test_studio_live.py -m live -k Day3Tests -v
 """
 
 import json
@@ -430,6 +439,97 @@ class Day2SmokeTests(unittest.TestCase):
         self.assertTrue(forced, "no gate entry carries forced: true")
         for entry in forced:
             self.assertIs(entry["detail"]["counted_under_check_1"], False)
+
+
+@unittest.skipUnless(LIVE, "set AUTO_COMPACTION_LIVE=1 in Colab after the held-out run")
+class Day3Tests(unittest.TestCase):
+    """The plan's Task 7 gate, from the saved held-out artifacts of the config in
+    AUTO_COMPACTION_CONFIG (the frozen matrix, read from freeze.json as the run read it)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from experiments.auto_compaction import runner
+
+        cls.runner = runner
+        cls.config = load_config(os.environ["AUTO_COMPACTION_CONFIG"])
+        cls.frozen, cls.done = runner.read_frozen(cls.config)
+        scope = runner.frozen_heldout_scope(cls.frozen)
+        cases = runner.read_diagnostic_cases(cls.config, "heldout")
+        cls.cells = runner.heldout_cells(cases, policies = scope["policies"], mask_cases = scope["mask_cases"])
+        cls.store = runner.heldout_store(cls.config)
+        path = cls.config.experiment_dir / runner.HELDOUT_SUMMARY_NAME
+        if not path.exists():
+            raise AssertionError(f"{path} is missing: run the held-out summary cell first")
+        cls.summary = json.loads(path.read_text(encoding = "utf-8"))
+
+    def latest(self, cell):
+        from experiments.auto_compaction import scoring
+
+        return scoring._terminal_result(self.store._cell(*cell))
+
+    def test_summary_belongs_to_this_config_and_freeze(self):
+        from experiments.auto_compaction.runner import config_hash
+
+        self.assertEqual(self.summary["experiment_id"], self.config.experiment_id)
+        self.assertEqual(self.summary["config_hash"], config_hash(self.config))
+        self.assertEqual(self.summary["registered_cells"], len(self.cells))
+        self.assertEqual(self.summary["freeze"]["frozen_at"], self.done.get("frozen_at"))
+
+    def test_1_freeze_was_complete_before_the_first_heldout_call(self):
+        frozen_at = self.done.get("frozen_at")
+        self.assertIsInstance(frozen_at, (int, float), "freeze/complete.json has no frozen_at")
+        first, untimed = None, []
+        for cell in self.cells:
+            for _, path in self.store._attempts(*cell):
+                log = path / "calls.jsonl"
+                for line in (log.read_text(encoding = "utf-8").splitlines() if log.exists() else []):
+                    row = json.loads(line)
+                    if not isinstance(row.get("logged_at"), (int, float)):
+                        untimed.append(f"{path}:{row.get('call_id')}")
+                        continue
+                    start = row["logged_at"] - float(row.get("elapsed_s") or 0.0)
+                    first = start if first is None else min(first, start)
+        self.assertEqual(untimed[:5], [], "held-out calls without a timestamp")
+        self.assertIsNotNone(first, "no held-out call was logged")
+        self.assertLess(frozen_at, first, f"freeze completed at {frozen_at}, first held-out call at {first}")
+        self.assertIs(self.summary["freeze"]["freeze_before_first_call"], True)
+
+    def test_2_every_heldout_cell_is_terminal(self):
+        pending = []
+        for cell in self.cells:
+            _, result, why = self.latest(cell)
+            if result is None:
+                pending.append(f"{'/'.join(cell)}: {why}")
+        self.assertEqual(pending, [], f"{len(pending)} held-out cell(s) not terminal; rerun with --resume")
+        self.assertTrue(self.summary["all_terminal"], self.summary["pending"][:10])
+
+    def test_3_every_validity_passes_or_the_cell_is_reported(self):
+        for cell in self.cells:
+            number, result, _ = self.latest(cell)
+            if result is None:
+                continue  # test 2 reports it
+            with self.subTest(cell = "/".join(cell)):
+                validity = json.loads((self.store._cell(*cell) / f"attempt-{number}" / self.runner.VALIDITY_NAME)
+                                      .read_text(encoding = "utf-8"))
+                if result["status"] == "invalid_protocol":
+                    self.assertTrue(validity.get("failed"), "invalid_protocol without a failed check")
+                elif result["status"] == "interrupted":
+                    reason = (result.get("gave_up") or {}).get("reason") or result.get("reuse_failure")
+                    self.assertTrue(reason, "interrupted without a give-up reason")
+                else:
+                    self.assertIs(validity.get("passed"), True, validity.get("failed"))
+        self.assertEqual(self.summary["validity"]["unexplained"], [])
+
+    def test_4_every_native_cell_recorded_its_checkpoints(self):
+        natives = [c for c in self.cells if c[2] == "native"]
+        self.assertTrue(natives)
+        for cell in natives:
+            _, result, _ = self.latest(cell)
+            if result is None or result["status"] == "interrupted":
+                continue  # tests 2 and 3 report these
+            with self.subTest(cell = "/".join(cell)):
+                self.assertIsInstance(result.get("natural_checkpoints"), int)
+                self.assertIn(f"{cell[0]}/{cell[1]}", self.summary["native_checkpoints"])
 
 
 if __name__ == "__main__":

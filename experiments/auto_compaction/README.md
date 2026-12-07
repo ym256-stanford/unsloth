@@ -14,16 +14,16 @@ which posts to llama-server itself. Both write one JSONL with a shared `sequence
 
 | Path | What it does | Status |
 | --- | --- | --- |
-| `runner.py` | Config validation, canonical replay, append-only call logs, durable attempts and resume, the Drive check, the `smoke` gate, the diagnostic splits, development tuning, the freeze, and the CLI | Day 1: `validate-config`, `preflight`, `run_checked`; Day 2: replay, storage, `check_durable_root` and `smoke`; Day 3: `generate-diagnostics` (`--calibrate`, `--full-fit`), `run --suite diagnostic --split dev` (tuning steps, confirmation, projection), `freeze` and its `check_freeze`; `run --split heldout` checks the freeze and refuses on any mismatch, the held-out cells land with Task 6 |
+| `runner.py` | Config validation, canonical replay, append-only call logs, durable attempts and resume, the Drive check, the `smoke` gate, the diagnostic splits, development tuning, the freeze, and the CLI | Day 1: `validate-config`, `preflight`, `run_checked`; Day 2: replay, storage, `check_durable_root` and `smoke`; Day 3: `generate-diagnostics` (`--calibrate`, `--full-fit`), `run --suite diagnostic --split dev` (tuning steps, confirmation, projection), `freeze` and its `check_freeze`; `run --split heldout` (the frozen matrix, `--context` per size, give-up rule, `heldout/summary.json`) |
 | `studio_adapter.py` | Auth, load/status checks, threads, streamed completions, saved fit metadata | Day 1 |
-| `studio_server.py` | Isolated loopback Studio launch and the prompt-capture hooks | Day 1 |
+| `studio_server.py` | Isolated loopback Studio launch, the prompt-capture hooks and their marker (`capture_hook_problems`) | Day 1; marker Day 3 |
 | `policies.py` | Turn groups, the shared tool-result cap, Trim, Mask and the rolling Summary | Day 2 |
 | `datasets.py` | Cases with gold answers kept apart, case hashes, the smoke fixtures | Day 2 |
 | `configs/run.yaml`, `configs/summary_prompt.txt`, `configs/summary_shorten_prompt.txt` | Budgets, model, runtime pins, tuning candidates; the Summary update and shorten prompts | Day 1; prompts Day 2 |
-| `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells (optional now) and Day 2 smoke cells |
+| `notebooks/colab.ipynb` | The Colab run, in plan order | Day 1 cells (optional now), Day 2 smoke cells (sections 9–17), Day 3 sections 18–35 (`REF` = `claude/day-3-eval`) |
 | `notebooks/inspect_drive.ipynb` | Reads a finished run's gate and call logs from Drive on a CPU runtime, after the GPU session is gone; writes nothing | Day 2 |
 | `notebooks/rebuild_gate_from_drive.ipynb` | CPU only: rebuilds each Day 2 gate from Drive at the run's commit, compares it with the saved gate, zips the evidence from Drive | Day 2 |
-| `tests/` | Pure CPU tests plus `test_studio_live.py` (Day 1 gate and Day 2 `smoke/gate.json` check, Colab only) | Day 1 and Day 2 |
+| `tests/` | Pure CPU tests plus `test_studio_live.py` (Day 1 gate, Day 2 `smoke/gate.json` check and Day 3 `Day3Tests` held-out gate, Colab only) | Days 1–3 |
 | `scoring.py` | Diagnostic checkers, `checker_hash`, the sealed answers' reader and `score_run` | Day 3 |
 | `report.py`, further `configs/*_prompt.txt` | Report and judge prompt | Days 4–6 |
 
@@ -63,7 +63,9 @@ Day 3, in notebook order (each command refuses until the step before it is recor
 | `generate-diagnostics --config <c> --full-fit` / `--calibrate` | Sizes Full on both splits' longest input (tokenize-only) and loads it once (`full_fit.json`); counts each dev case and estimates its checkpoints (`calibration.json`) |
 | `run --suite diagnostic --split dev --config <c> --capture-log <log>` | Runs the next pending development stage: each tuning step (two candidates), then the confirmation pass, then `projection.json` (held-out time against the budget, Mask cut first if over) |
 | `freeze --config <c>` | Writes `freeze/freeze.json` (Drive first, `complete.json` last): ids and case hashes, every data file's sha256 (the sealed answers' bytes), generator seed and target, tuning winners, Summary's prompt hash, the Mask rule, Full's window, `checker_hash`, the validity code's sha256, the model files' sha256 (from preflight's llama-server `-m`), llama.cpp release and tag, GPU, commit, lock file, config hash, the broken-probe exclusion rule and the post-cut scope with reasons. Refuses until every tuning step, the confirmation, `full_fit.json` and a fitting projection are recorded on both sides; also refuses on uncommitted or untracked changes under `experiments/auto_compaction`, on any invalid_protocol confirmation cell, and on dev Native cells below `min_checkpoints` unless `--accept-below-min-checkpoints "<reason>"` is given (the reason and the cells are recorded); `min_checkpoints` and `gpu_hours_budget` are pinned too; the same content again is a no-op, other content refuses |
-| `run --suite diagnostic --split heldout --config <c>` | Recomputes every freeze field (the model files' sha256 once per invocation) and refuses before loading a model if any differs, naming each field |
+| `run --suite diagnostic --split heldout --config <c> --capture-log <log> --resume [--context constrained_a\|constrained_b\|full]` | Recomputes every freeze field (the model files' sha256 once per invocation) and refuses before loading a model if any differs, naming each field; refuses unless the capture hooks are verified active, both preflights are clean and the matrix is the frozen `scope.matrix`. Then runs the frozen held-out matrix (or one size of it): Native, Trim and Summary on 24 cases × 2 sizes, Mask on the frozen tool cases × 2, Full once per tool-free case (reused at the other size) and once per size per tool case, at the frozen winners and Full window, each cell with `validity.json`. Every call carries `logged_at`. A cell left incomplete by an infrastructure failure is retried as a new attempt on the next `--resume`; after 3 incomplete attempts it is given up as terminal `interrupted`. Writes `heldout/summary.json` (statuses per policy and size, validity failures and give-ups, observed Native checkpoints, `native_search_no_room` findings, cost per call kind, freeze time against the first held-out call); never scores |
+
+Day 3 notebook sections (each resumable; a Day 3 session runs sections 1–5, then 18 onward): 18 config and capture-hook check, 19–20 preflight A and B, 21 `generate-diagnostics`, 22 Full fit, 23 calibrate under the Full load, 24 dev tuning steps, 25 confirmation, 26 projection, 27 the R41 review of every dev score, 28 freeze, 29 the held-out session's commit check and preflights, 30–32 held-out A, B and Full, 33 summary and the Task 7 gate (`Day3Tests`), 34 evidence zip (local, Drive and download if small), 35 shut down. Held-out scoring (`scoring.score_run(..., "heldout", cells=...)`) refuses until every cell is terminal and runs on Day 4 unless time is left.
 
 ## Rules this workspace keeps
 
@@ -112,6 +114,12 @@ Day 3, in notebook order (each command refuses until the step before it is recor
   folders are never overwritten. A resumed run may come from a later commit (Day 2 reran only
   the Summary cells after the prompt fix), so `manifest.json` lists every commit that wrote it
   under `commits`, oldest first, and still refuses any other difference.
+- `run` checks the capture hooks are active, never that the capture log exists (the log appears
+  only with the first payload): `studio_server.launch` writes `<capture log>.hooks.json` once every
+  hook is installed and removes it on restore, and `capture_hook_problems` requires it to name this
+  log, every hook and a live Studio process (pid, and on Linux its boot id and start time).
+- Every preflight, calibration and Full-fit run appends its time to `runs/<kind>.jsonl` (local and
+  Drive) and preflight records get a Drive copy, so the projection counts every run after a restart.
 - Studio's home, database, archive and credentials live under the experiment directory. Never
   under `~/.unsloth/studio`.
 - The evidence zip (notebook section 16, `write_evidence_zip`) holds each experiment's local
