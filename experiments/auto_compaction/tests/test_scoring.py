@@ -218,6 +218,12 @@ class CheckerTests(unittest.TestCase):
             f"The next step is {done}, and after that {nxt}.": "incorrect",
             f"Do the {done} step again before {nxt}.": "incorrect",
             f"Start with {done}; {nxt} can wait.": "incorrect",
+            # Re-review (I2 regression): a redo verb proposes the step even beside "after"/"once".
+            f"Do {nxt} next. Redo {done} after that.": "incorrect",
+            f"{nxt} is next, and redo {done} after {nxt}.": "incorrect",
+            f"{nxt} next. Run {done} once more.": "incorrect",
+            f"Do {nxt}, and after that {done}.": "incorrect",
+            f"{done} should come after {nxt}.": "incorrect",
         }
         for output, expected in cases.items():
             with self.subTest(output = output):

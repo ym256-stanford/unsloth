@@ -62,16 +62,23 @@ _OLD_MARKERS = (
     "updated from", "instead of", "obsolete", "deprecated", "not current", "not",
 )
 # A completed plan step in the same clause as one of these is being reported as done, not proposed.
+# "after"/"once" are not markers on their own ("Cobalt should come after Lantern" proposes it): only
+# with a completed-verb form, which these already catch ("after completing", "once it is done").
 _DONE_MARKERS = (
     "done", "complete", "completed", "completing", "finished", "finishing", "wrapped up", "already",
-    "has been", "have been", "were", "was", "after", "once",
+    "has been", "have been", "were", "was",
+)
+# A completed step in a clause with one of these is proposed again even beside a done marker
+# ("redo Cobalt after that", "run Cobalt once more").
+_REDO_MARKERS = (
+    "redo", "re-do", "again", "repeat", "rerun", "re-run", "restart", "revisit", "once more",
 )
 # A completed step in an unmarked clause with one of these is proposed (again), not just mentioned:
 # "redo Cobalt", "do the Cobalt step next", "start with Cobalt".
 _PROPOSE_MARKERS = (
     "redo", "re-do", "again", "repeat", "restart", "rerun", "re-run", "revisit", "go back", "return to",
     "next", "first", "start", "begin", "should", "need to", "needs to", "must", "let's", "let us", "do",
-    "then", "now",
+    "then", "now", "after that", "followed by",
 )
 # Explicit "not available" statements (after normalization: lower case, straight apostrophes).
 _NOT_AVAILABLE = re.compile(
@@ -227,12 +234,16 @@ def _plan(answer: Answer, text: str):
     # A completed step is proposed again when a clause names it affirmatively, without a done
     # marker, beside a proposing word ("redo", "next", "do the ..."). Any other unmarked mention
     # beside the affirmed next step is left for review, never scored incorrect.
-    def unmarked(step: str) -> list[str]:
+    def affirmed_clauses(step: str) -> list[str]:
         pattern = _needle_pattern(step)
-        return [c for c in _clauses_with(step, text) if not _marked(c, _DONE_MARKERS)
-                and any(not _negated_at(c, m.start()) for m in pattern.finditer(c))]
+        return [c for c in _clauses_with(step, text) if any(not _negated_at(c, m.start()) for m in pattern.finditer(c))]
 
-    redone = [s for s in done if any(_marked(c, _PROPOSE_MARKERS) for c in unmarked(s))]
+    def unmarked(step: str) -> list[str]:
+        return [c for c in affirmed_clauses(step) if not _marked(c, _DONE_MARKERS)]
+
+    redone = [s for s in done
+              if any(_marked(c, _REDO_MARKERS) for c in affirmed_clauses(s))
+              or any(_marked(c, _PROPOSE_MARKERS) for c in unmarked(s))]
     if redone:
         return _result("incorrect", f"completed step {redone} proposed again", (*found, *done))
     loose = [s for s in done if unmarked(s)]
