@@ -1993,8 +1993,8 @@ class NotebookTests(unittest.TestCase):
         return [(i, src) for i, (src, kind) in enumerate(self.cells) if i > start and kind == "code"]
 
     def test_the_day3_sections_follow_the_ruled_order(self):
-        # R59: launch (section 5) -> preflight A -> preflight B -> generate -> Full fit -> calibrate under the
-        # Full load -> dev tuning -> confirmation -> projection -> R41 review -> freeze -> (held-out session)
+        # R59: launch (section 5) -> preflight A -> preflight B -> generate -> Full fit -> calibrate (Full
+        # happens to be loaded; counting does not depend on it, R64) -> dev tuning -> confirmation -> projection -> R41 review -> freeze -> (held-out session)
         # preflights again -> held-out A -> B -> Full -> summary -> evidence zip -> shut down.
         needles = [
             '"--context", "constrained_a"])', '"--context", "constrained_b"])', '["generate-diagnostics", "--config"',
@@ -2021,8 +2021,14 @@ class NotebookTests(unittest.TestCase):
         self.assertIn('"-k", "Day3Tests"', joined)
         self.assertIn("freeze_before_first_call", joined)
         self.assertIn('frozen["pins"]["commit"]', joined)  # the held-out session checks out the frozen commit
-        accept = [l for l in joined.splitlines() if "--accept-below-min-checkpoints" in l]
-        self.assertTrue(accept)
+        # I1: the held-out session restores data/ (generate-diagnostics, a same-generation no-op) before
+        # its preflights, in the cell that checks the frozen commit.
+        session = next(src for _, src in cells if "assert COMMIT == frozen" in src)
+        self.assertLess(session.index('["generate-diagnostics", "--config", RUN_CONFIG]'), session.index('"preflight"'))
+        section = next(src for src, kind in self.cells if kind == "markdown" and src.startswith("## 29."))
+        self.assertIn("then this section and sections 30 onward", section)
+        accept = [l for l in joined.splitlines() if "--accept-below-min-checkpoints" in l or "--accept-invalid-protocol" in l]
+        self.assertEqual(len(accept), 2)
         self.assertTrue(all(l.lstrip().startswith("#") for l in accept), accept)
         self.assertIn("DEV_SCORES_REVIEWED = False", joined)
         # R62: section 33 retries once, and gives up only on the user's explicit flag (default False).
