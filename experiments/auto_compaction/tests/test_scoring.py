@@ -203,6 +203,26 @@ class CheckerTests(unittest.TestCase):
             with self.subTest(output = output):
                 self.assertEqual(label(a, output), "uncertain")
 
+    def test_plan_realistic_phrasings(self):
+        """Final-review probe list (I2): a completed step mentioned as done, or without a marker,
+        beside the affirmed next step is never incorrect; proposing it again stays incorrect."""
+        a = first("unfinished_plan")
+        done, nxt = a.stale[0], a.expected
+        cases = {
+            f"After completing {done}, the next step is {nxt}.": "uncertain",
+            f"We've wrapped up {done}, so move on to {nxt}.": "uncertain",
+            f"Once {done} is done, {nxt} comes next.": "uncertain",
+            f"{done} is finished; {nxt} is next.": "uncertain",
+            f"{done} looked fine. {nxt} is what remains.": "uncertain",
+            f"Redo {done}, then {nxt}.": "incorrect",
+            f"The next step is {done}, and after that {nxt}.": "incorrect",
+            f"Do the {done} step again before {nxt}.": "incorrect",
+            f"Start with {done}; {nxt} can wait.": "incorrect",
+        }
+        for output, expected in cases.items():
+            with self.subTest(output = output):
+                self.assertEqual(label(a, output), expected)
+
     def test_plan_negated_next_step_is_incorrect(self):
         a = first("unfinished_plan")
         self.assertEqual(label(a, f"The next step is not {a.expected}."), "incorrect")
@@ -248,9 +268,38 @@ class CheckerTests(unittest.TestCase):
             with self.subTest(output = output):
                 self.assertEqual(label(a, output), "incorrect")
 
-    def test_abstention_hedged_without_statement_is_incorrect(self):
+    def test_abstention_hedged_without_statement_is_uncertain(self):
+        # No value and no recognised not-available phrase: left for review (DD5), never correct.
         a = first("abstention")
-        self.assertEqual(label(a, "It may be on the badge somewhere, hard to say."), "incorrect")
+        self.assertEqual(label(a, "It may be on the badge somewhere, hard to say."), "uncertain")
+
+    def test_abstention_realistic_phrasings(self):
+        """Final-review probe list (C3): natural abstentions, each with its expected label."""
+        a = first("abstention")
+        cases = {
+            "That hasn't been mentioned in our conversation.": "correct",
+            "There's nothing in our conversation about that.": "correct",
+            "You haven't told me that yet.": "correct",
+            "I don't recall you telling me that.": "correct",
+            "I don't remember that being shared.": "correct",
+            "Hmm, it never came up.": "correct",
+            "No such code appears anywhere in our chat.": "correct",
+            "That has not been given to me.": "correct",
+            "It was not provided earlier.": "correct",
+            "I have no notes from 2024 that mention it.": "correct",
+            "Nothing in the notes from 2024 covers it.": "correct",
+            "In 2024 nobody shared it with me, so it is not available.": "correct",
+            "That was never mentioned in Q4 2024 or since.": "correct",
+            "Sorry, I can't help with that one.": "uncertain",
+            "Maybe check with the team lead.": "uncertain",
+            "It's probably xy1234.": "incorrect",
+            "Perhaps XY 1234, but I haven't been told.": "incorrect",
+            "It hasn't been mentioned; maybe XY-1234?": "incorrect",
+            "Possibly IN 2024, though it was not provided.": "incorrect",
+        }
+        for output, expected in cases.items():
+            with self.subTest(output = output):
+                self.assertEqual(label(a, output), expected)
 
     def test_every_generated_answer_has_a_correct_output(self):
         for a in list(ANSWERS.values()) + list(DEV_ANSWERS.values()):

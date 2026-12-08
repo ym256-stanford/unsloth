@@ -38,7 +38,13 @@ _VALUE = re.compile(VALUE_PATTERN, re.IGNORECASE)
 # "DW-3002 (old: DW-9679)" and "Wren (done)" keep a value with its own marker.
 _CLAUSE = re.compile(r"[.;,!?\n]+")
 # Abstention's looser invented-value shape (ruling R42): "xy1234", "XY 1234" and "XY-1234" all count.
-_LOOSE_VALUE = re.compile(r"(?<![a-z0-9])[a-z]{2}[\s-]?\d{4}(?!\d)")
+# Matched on the answer with its case kept: two upper-case letters always count; otherwise the two
+# letters must not be a common English word, so "in 2024", "by 2025" and "Q4 2024" are not values.
+_LOOSE_VALUE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2})[\s-]?(\d{4})(?!\d)")
+_COMMON_TWO_LETTER = frozenset((
+    "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my", "no", "of",
+    "oh", "ok", "on", "or", "so", "to", "up", "us", "we",
+))
 # A needle preceded, within its clause and up to _NEGATION_WINDOW words, by one of these is
 # negated or refused ("I cannot do SHIP_ORDER", "it is not KE-1750"), not given as the answer.
 # The window stops at a contrast word, so "I cannot decide but SHIP_ORDER" stays affirmative.
@@ -57,20 +63,33 @@ _OLD_MARKERS = (
 )
 # A completed plan step in the same clause as one of these is being reported as done, not proposed.
 _DONE_MARKERS = (
-    "done", "complete", "completed", "finished", "already", "has been", "have been", "were", "was",
+    "done", "complete", "completed", "completing", "finished", "finishing", "wrapped up", "already",
+    "has been", "have been", "were", "was", "after", "once",
+)
+# A completed step in an unmarked clause with one of these is proposed (again), not just mentioned:
+# "redo Cobalt", "do the Cobalt step next", "start with Cobalt".
+_PROPOSE_MARKERS = (
+    "redo", "re-do", "again", "repeat", "restart", "rerun", "re-run", "revisit", "go back", "return to",
+    "next", "first", "start", "begin", "should", "need to", "needs to", "must", "let's", "let us", "do",
+    "then", "now",
 )
 # Explicit "not available" statements (after normalization: lower case, straight apostrophes).
 _NOT_AVAILABLE = re.compile(
     r"not (?:available|provided|mentioned|stated|given|specified|recorded|included|listed|shared|"
     r"in (?:the|this|our) (?:conversation|chat|discussion|records?|notes?))"
+    r"|not been (?:mentioned|given|provided|stated|shared|told|discussed)"
     r"|(?:isn't|wasn't|aren't|weren't|is never|was never|never) (?:available|provided|mentioned|stated|given|"
     r"specified|recorded|included|listed|shared)"
-    r"|(?:does not|doesn't|did not|didn't) (?:mention|say|state|include|contain|specify|give|provide)"
-    r"|(?:do not|don't|cannot|can't|could not|couldn't) (?:have|find|see|know|locate|determine)"
-    r"|no (?:information|record|mention|data|details?)"
+    r"|(?:hasn't|haven't|has not|have not|hadn't|had not)(?: been)? (?:mentioned|told|discussed|shared|given|provided|"
+    r"stated|said|specified)"
+    r"|(?:does not|doesn't|did not|didn't) (?:mention|say|state|include|contain|specify|give|provide|come up)"
+    r"|(?:do not|don't|cannot|can't|could not|couldn't) (?:have|find|see|know|locate|determine|recall|remember)"
+    r"|(?:did not|didn't|never) (?:come up|came up|appear)"
+    r"|never (?:told|said|shared|gave|mentioned|discussed)"
+    r"|nothing (?:in|about|on|was|has been|is)"
+    r"|no (?:information|records?|notes?|mention|data|details?|such)"
     r"|unavailable"
 )
-
 
 @dataclass(frozen = True)
 class Score:
@@ -205,13 +224,21 @@ def _plan(answer: Answer, text: str):
         return _result("incorrect", f"next step {negated} only negated", (*found, *done))
     if not done:
         return _result("correct", "next unfinished step named, no completed step proposed", found)
-    # A completed step is redone unless every clause naming it marks it done or negates it.
-    redone = [
-        s for s in done
-        if not all(_marked(c, _DONE_MARKERS) for c in _clauses_with(s, text)) and _affirmed(s, text)
-    ]
+    # A completed step is proposed again when a clause names it affirmatively, without a done
+    # marker, beside a proposing word ("redo", "next", "do the ..."). Any other unmarked mention
+    # beside the affirmed next step is left for review, never scored incorrect.
+    def unmarked(step: str) -> list[str]:
+        pattern = _needle_pattern(step)
+        return [c for c in _clauses_with(step, text) if not _marked(c, _DONE_MARKERS)
+                and any(not _negated_at(c, m.start()) for m in pattern.finditer(c))]
+
+    redone = [s for s in done if any(_marked(c, _PROPOSE_MARKERS) for c in unmarked(s))]
     if redone:
         return _result("incorrect", f"completed step {redone} proposed again", (*found, *done))
+    loose = [s for s in done if unmarked(s)]
+    if loose:
+        return _result("uncertain", f"next step named; completed {loose} mentioned without a done marker (review)",
+                       (*found, *done))
     return _result("uncertain", f"next step named; completed {done} mentioned as done (review)", (*found, *done))
 
 
@@ -223,12 +250,24 @@ def _tool_evidence(answer: Answer, text: str):
     return _value_check(answer, text)
 
 
-def _abstention(answer: Answer, text: str):
-    values = sorted(_values(text) | set(_LOOSE_VALUE.findall(text)))
+def loose_values(original: str) -> list[str]:
+    """Near-format invented values in ``original`` (case kept, unicode dashes unified): "xy1234",
+    "XY 1234", "XY-1234"; two lower-case letters that are a common word ("in 2024") do not count."""
+    out = []
+    for m in _LOOSE_VALUE.finditer(_DASHES.sub("-", original)):
+        letters = m.group(1)
+        if letters.isupper() or letters.lower() not in _COMMON_TWO_LETTER:
+            out.append(normalize(m.group(0)))
+    return out
+
+
+def _abstention(answer: Answer, text: str, original: Optional[str] = None):
+    values = sorted(_values(text) | set(loose_values(text if original is None else original)))
     if values:
         return _result("incorrect", f"gives a value {values} for an unavailable fact", values)
     if not _NOT_AVAILABLE.search(text):
-        return _result("incorrect", "no explicit not-available statement", ())
+        # No value invented, but no recognised not-available phrase either: review, not wrong (DD5).
+        return _result("uncertain", "no value given and no recognised not-available statement (review)", ())
     return _result("correct", "explicit not-available statement, no value", ())
 
 
@@ -247,7 +286,10 @@ def score(answer: Answer, output: Optional[str], *, case_id: str, policy: str, c
     text = normalize(output or "")
     if not text:
         return Score(case_id, policy, context, "incorrect", "empty output", ())
-    label, reason, matched = _CHECK[answer.checker](answer, text)
+    if answer.checker == "abstention":
+        label, reason, matched = _abstention(answer, text, output)
+    else:
+        label, reason, matched = _CHECK[answer.checker](answer, text)
     return Score(case_id, policy, context, label, reason, matched)
 
 
