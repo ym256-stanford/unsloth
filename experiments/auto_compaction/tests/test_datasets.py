@@ -537,3 +537,42 @@ class DiagnosticCaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoundCeilingTests(unittest.TestCase):
+    """C2 / R65: every round's atomic group (its user turn and the assistant/tool turns after it)
+    must fit a Summary update request at 2,048 next to a full previous summary at the largest
+    allocation candidate, or Trim/Mask/Summary would hit a new cannot_fit on one round alone."""
+
+    FRAMING_MARGIN = 64  # chat-template framing, tag lines and the 4-chars-per-token estimate's error
+
+    @staticmethod
+    def ceiling() -> int:
+        from pathlib import Path
+
+        from experiments.auto_compaction import datasets
+        from experiments.auto_compaction.policies import summary_request
+
+        root = Path(__file__).resolve().parents[1] / "configs"
+        allocations = re.search(r"summary_allocations:\s*\[([^\]]*)\]", (root / "run.yaml").read_text()).group(1)
+        allocation = max(int(a) for a in allocations.split(","))
+        prompt = (root / "summary_prompt.txt").read_text(encoding = "utf-8")
+        empty = summary_request(prompt, "x" * datasets.CHARS_PER_TOKEN * allocation, [], allocation)
+        overhead = sum(approx_tokens(m["content"]) for m in empty)
+        return SMOKE_PROMPT_BUDGET - overhead - RoundCeilingTests.FRAMING_MARGIN
+
+    def test_every_round_stays_under_the_2048_per_round_ceiling(self):
+        from experiments.auto_compaction import datasets
+
+        ceiling = self.ceiling()
+        self.assertEqual(ceiling, 620)  # 1,536 - 852 (prompt + 512-token summary + tags) - 64
+        for split in ("dev", "heldout"):
+            cases, _ = diagnostic_cases(3407, split)
+            for case in cases:
+                ends = list(case.rounds[1:]) + [len(case.source)]
+                for start, end in zip(case.rounds, ends):
+                    group = case.source[start:end]
+                    # What a 2,048 replay holds: tool results capped at constrained_a's 384 first.
+                    tokens = sum(datasets._message_tokens(m, approx_tokens, datasets.SMOKE_TOOL_CAP) for m in group)
+                    with self.subTest(case = case.case_id, round = start):
+                        self.assertLessEqual(tokens, ceiling)

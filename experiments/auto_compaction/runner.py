@@ -1132,6 +1132,22 @@ def _write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _copy_atomic(src: Path, dst: Path) -> None:
+    """Byte-for-byte copy to a temp name in ``dst``'s directory, fsync, then ``os.replace``: a copy
+    cut short (Drive gone mid-write) never leaves a truncated file under the final name. Keeps
+    ``src``'s mode (the sealed answers' 0444)."""
+    dst.parent.mkdir(parents = True, exist_ok = True)
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    if tmp.exists() or tmp.is_symlink():
+        tmp.unlink()  # a copy cut short earlier (unlinking needs no write permission on the file)
+    with open(src, "rb") as reader, open(tmp, "wb") as writer:
+        shutil.copyfileobj(reader, writer, 1 << 20)
+        writer.flush()
+        os.fsync(writer.fileno())
+    shutil.copymode(src, tmp)
+    os.replace(tmp, dst)
+
+
 def _attempt_files(directory: Path) -> list[str]:
     return sorted(
         path.relative_to(directory).as_posix()
@@ -2975,9 +2991,11 @@ def diagnostic_files(config: Config) -> dict[str, str]:
     return files
 
 
-def _generation_saved(side: Path, generation: str, digests: dict[str, str]) -> bool:
+def _generation_saved(side: Path, generation: str, digests: dict[str, str], *, overwrite_unfinished: bool = False) -> bool:
     """True when ``side`` holds this generation, complete and verified; False when it holds
-    nothing yet, or an unfinished copy of this same generation. Anything else refuses."""
+    nothing yet, or an unfinished copy of this same generation. Anything else refuses, except an
+    unfinished side (no complete.json) when ``overwrite_unfinished``: the caller has a complete,
+    verified copy of this generation to overwrite it with (a Drive copy cut short)."""
     marker = side / "complete.json"
     if marker.exists():
         done = _read_json(marker)
@@ -2991,6 +3009,8 @@ def _generation_saved(side: Path, generation: str, digests: dict[str, str]) -> b
         if done.get("files") != digests or not _verifies(side, digests):
             raise GenerationMismatch(f"refusing: {side} no longer matches its checksums in complete.json")
         return True
+    if overwrite_unfinished:
+        return False
     for name, digest in digests.items():
         path = side / name
         if path.exists() and (path.is_symlink() or _sha256_file(path) != digest):
@@ -3014,7 +3034,10 @@ def generate_diagnostics(config: Config) -> dict:
     generation = hashlib.sha256(_canonical(digests).encode("utf-8")).hexdigest()
     _require_mounted(config.durable_root)
     sides = _data_sides(config)
-    saved = [_generation_saved(side, generation, digests) for side in sides]
+    saved = [_generation_saved(sides[0], generation, digests)]
+    # With a complete, verified local copy of this generation, an unfinished Drive side (a copy cut
+    # short, no complete.json) is overwritten rather than refused (it would suggest a regeneration).
+    saved += [_generation_saved(side, generation, digests, overwrite_unfinished = saved[0]) for side in sides[1:]]
     result = {"generation": generation, "files": digests, "data_dirs": [str(s) for s in sides]}
     if all(saved):
         return {**result, "status": "unchanged"}
@@ -3035,10 +3058,12 @@ def generate_diagnostics(config: Config) -> dict:
         if ok:
             continue
         _require_mounted(config.durable_root)
-        for name in digests:
-            if not (side / name).exists():
-                (side / name).parent.mkdir(parents = True, exist_ok = True)
-                shutil.copy2(local / name, side / name)  # keeps the sealed file's 0444
+        for name, digest in digests.items():
+            target = side / name
+            if target.is_symlink() or not target.is_file() or _sha256_file(target) != digest:
+                if target.is_symlink():
+                    target.unlink()
+                _copy_atomic(local / name, target)  # temp name, then os.replace; keeps the sealed file's 0444
         if not _verifies(side, digests):
             raise RuntimeError(f"durable copy {side} failed checksum verification")
         _write_atomic(side / "complete.json", done)
@@ -3047,11 +3072,44 @@ def generate_diagnostics(config: Config) -> dict:
     return {**result, "status": "written"}
 
 
+def restore_local_data(config: Config) -> bool:
+    """A runtime with no local ``data/complete.json`` (a fresh VM after freeze) gets Drive's data
+    back: Drive's complete.json and every file it lists verified by sha256, each copied byte for
+    byte (temp name, then os.replace; the sealed answers keep 0444, and their bytes are copied,
+    never parsed), the copy verified, and the local complete.json written last. Returns whether it
+    restored. A local file that differs from Drive's listed digest refuses (ValueError)."""
+    sides = _data_sides(config)
+    local = sides[0]
+    if (local / "complete.json").exists() or len(sides) < 2:
+        return False
+    drive = sides[1]
+    done = _read_json(drive / "complete.json")
+    if not isinstance(done, dict) or not isinstance(done.get("files"), dict):
+        return False
+    digests = done["files"]
+    if not _verifies(drive, digests) or any((drive / name).is_symlink() for name in digests):
+        raise ValueError(f"{drive} does not match its complete.json; not restoring data/ from it")
+    for name, digest in sorted(digests.items()):
+        target = local / name
+        if target.exists() or target.is_symlink():
+            if target.is_symlink() or _sha256_file(target) != digest:
+                raise ValueError(f"{target} differs from Drive's {drive / name}; not restoring over it")
+            continue
+        _copy_atomic(drive / name, target)
+    if not _verifies(local, digests):
+        raise RuntimeError(f"restored {local} failed checksum verification")
+    _copy_atomic(drive / "complete.json", local / "complete.json")
+    print(f"restored data/ from {drive} (every file verified by sha256)", file = sys.stderr)
+    return True
+
+
 def read_diagnostic_cases(config: Config, split: str) -> list[Case]:
-    """One split's cases from the local ``data/`` (``generate-diagnostics`` restores it from
-    Drive), each verified against ``splits.json``. Opens no answer file and no other split."""
+    """One split's cases from the local ``data/`` (restored from Drive first when it is missing,
+    ``restore_local_data``), each verified against ``splits.json``. Opens no answer file and no
+    other split."""
     if split not in DIAGNOSTIC_SPLITS:
         raise ValueError(f"split must be one of {DIAGNOSTIC_SPLITS}, got {split!r}")
+    restore_local_data(config)
     data = config.experiment_dir / _DATA_DIR
     done = _read_json(data / "complete.json")
     if not isinstance(done, dict):
@@ -3072,6 +3130,7 @@ def read_diagnostic_cases(config: Config, split: str) -> list[Case]:
 
 
 def _generation_id(config: Config) -> str:
+    restore_local_data(config)
     return json.loads((config.experiment_dir / _DATA_DIR / "complete.json").read_text(encoding = "utf-8"))["generation"]
 
 
@@ -3138,11 +3197,13 @@ def _calibrate_diagnostics(config: Config, client, started: float) -> dict:
     cases = read_diagnostic_cases(config, "dev")
     minimum = config.diagnostics.min_checkpoints
     counters = {name: LiveCounter(client, max_tokens = ctx.max_output_tokens) for name, ctx in config.contexts.items()}
+    window = _loaded_window(client)  # R64: whatever is loaded; counting does not depend on it
     rows = []
     for case in cases:
         for name in CONSTRAINED:
             ctx = config.contexts[name]
-            tokens = counters[name].count(_rendered(case, ctx, counters[name]))
+            tokens = _count_or_refuse(counters[name], _rendered(case, ctx, counters[name]),
+                                      case_id = case.case_id, context = name, window = window)
             estimate = tokens // ctx.prompt_budget
             rows.append({
                 "case_id": case.case_id, "case_hash": case_hash(case), "context": name,
@@ -3160,17 +3221,52 @@ def _calibrate_diagnostics(config: Config, client, started: float) -> dict:
         "measured_checkpoints": "measured from the dev Native cells' checkpoints (Task 4), not here",
         "contexts": {n: dataclasses.asdict(c) for n, c in config.contexts.items()},
         "cases": rows, "below_min": below, "passed": not below, "measured_at": time.time(),
+        "counting_context_length": window,
         "elapsed_s": round(time.monotonic() - started, 3),  # GPU-attached time, for projection.json (R48)
     }
     _write_record(config, CALIBRATION_NAME, record)
     return record
 
 
-def full_fit_outcome(fit: bool, case_ids: Sequence[str]) -> dict:
-    """The scope cut: Full runs at the window it was sized for, or not at all."""
+FULL_ERROR_RULE = (
+    "a configuration problem (llama-server flags, model revision, a loaded window other than the one "
+    "requested, an explicit full.context_length below the longest input) is an error to fix and re-run, "
+    "never a reason to drop Full; only a capacity failure at the derived window (load failure such as "
+    "out of memory, or the model not resident on the GPU) drops it"
+)
+
+
+def full_fit_outcome(fit: bool, case_ids: Sequence[str], config_problems: Sequence[str] = ()) -> dict:
+    """The scope cut: Full runs at the window it was sized for, or not at all. A configuration
+    problem is neither: the outcome is ``error`` and nothing downstream decides on it."""
+    if config_problems:
+        return {"full": "error", "config_problems": list(config_problems), "rule": FULL_ERROR_RULE}
     if fit:
         return {"full": "included"}
     return {"full": "dropped", "affected_cases": sorted(case_ids), "rule": FULL_DROP_RULE}
+
+
+class CountRefused(RuntimeError):
+    """Studio refused a token count (R64): names the case, the size and the window loaded."""
+
+
+def _loaded_window(client) -> Optional[int]:
+    """The context window Studio reports loaded now (None when the status cannot be read)."""
+    try:
+        status = client.status()
+    except Exception:  # noqa: BLE001 - recorded as unknown, never guessed
+        return None
+    window = status.get("context_length") if isinstance(status, dict) else None
+    return window if _is_count(window) else None
+
+
+def _count_or_refuse(counter: "LiveCounter", messages: list[dict], *, case_id: str, context: str, window: Optional[int]) -> int:
+    try:
+        return counter.count(messages)
+    except (AdapterError, ValueError) as exc:
+        raise CountRefused(f"Studio refused to count {case_id} [{context}] with a {window}-token window loaded: {exc}. "
+                           "Counting is tokenize-only and should not depend on the loaded window (R64); bring this "
+                           "message to the user") from exc
 
 
 def full_fit(
@@ -3202,13 +3298,15 @@ def _full_fit(
     is dropped from the affected cells and reported."""
     output = config.full.max_output_tokens
     measures, ids = [], []
+    window = _loaded_window(client)  # R64: recorded, not required (count_tokens ignores n_ctx)
     for split in DIAGNOSTIC_SPLITS:
         for case in read_diagnostic_cases(config, split):
             ids.append(case.case_id)
             for name in CONSTRAINED:
                 counter = LiveCounter(client, max_tokens = output)
                 messages = _rendered(case, config.contexts[name], counter)
-                tokens = counter.count(messages + [_probe_message(case.probe, messages)])
+                tokens = _count_or_refuse(counter, messages + [_probe_message(case.probe, messages)],
+                                          case_id = case.case_id, context = name, window = window)
                 measures.append({"case_id": case.case_id, "split": split, "context": name, "tokens": tokens})
     longest = max(measures, key = lambda m: m["tokens"])
     derived = derive_full_context(longest["tokens"], output)
@@ -3218,12 +3316,13 @@ def _full_fit(
         "longest_tokens": longest["tokens"], "longest_cell": f"{longest['case_id']}/{longest['context']}",
         "margin": full_margin(longest["tokens"]), "margin_rule": FULL_MARGIN_RULE,
         "derived_context_length": derived, "context_length": size, "max_output_tokens": output,
+        "counting_context_length": window,
         "measures": measures, "load_reply": None, "load_error": None, "load_seconds": None, "status": None,
         "llama_server_cmdlines": [], "peak_vram_mib": None, "vram_samples": 0, "vram_read_errors": 0,
     }
-    problems = []
+    problems, config_problems = [], []  # capacity failures drop Full; configuration problems are errors
     if size < longest["tokens"] + output:
-        problems.append(f"full.context_length {size} is below the longest input {longest['tokens']} plus {output} output")
+        config_problems.append(f"full.context_length {size} is below the longest input {longest['tokens']} plus {output} output")
     else:
         sampler = GpuMemorySampler(read_memory)
         started = time.time()
@@ -3238,16 +3337,19 @@ def _full_fit(
             record["load_seconds"] = round(time.time() - started, 1)
             if record["load_error"] is None:
                 record["status"] = status = client.status()
-                problems += verify_loaded_status(status, context_length = size)
+                for problem in verify_loaded_status(status, context_length = size):
+                    # Not resident on the GPU is capacity; any other status mismatch is configuration.
+                    (problems if problem.startswith("resident_on_gpu") else config_problems).append(problem)
                 found = record["llama_server_cmdlines"] = cmdlines()
                 if len(found) != 1:
-                    problems.append(f"expected one llama-server process, found {len(found)}")
+                    config_problems.append(f"expected one llama-server process, found {len(found)}")
                 else:
-                    problems += llama_server_flag_problems(found[0], context_length = size)
-                    problems += model_revision_problems(found[0], revision = config.model.revision)
+                    config_problems += llama_server_flag_problems(found[0], context_length = size)
+                    config_problems += model_revision_problems(found[0], revision = config.model.revision)
         record.update(peak_vram_mib = sampler.peak_mib, vram_samples = sampler.samples, vram_read_errors = sampler.errors)
-    fit = not problems
-    record.update(problems = problems, fit = fit, outcome = full_fit_outcome(fit, ids), measured_at = time.time(),
+    fit = not problems and not config_problems
+    record.update(problems = config_problems + problems, config_problems = config_problems, capacity_problems = problems,
+                  fit = fit, outcome = full_fit_outcome(fit, ids, config_problems), measured_at = time.time(),
                   elapsed_s = round(time.monotonic() - began, 3))  # counting + load, for projection.json (R48)
     _write_record(config, FULL_FIT_NAME, record)
     return record
@@ -3390,14 +3492,14 @@ def tuning_winners(config: Config) -> dict:
 
 def next_dev_stage(config: Config) -> str:
     """The first development stage without its record: a tuning step (``tuning/<step>.json``),
-    then ``confirmation`` (``tuning/confirmation.json``), then ``projection`` (``projection.json``),
-    else ``done``."""
+    then ``confirmation`` (``tuning/confirmation.json``), then ``projection`` (``projection.json``,
+    again when it was projected against another ``gpu_hours_budget``), else ``done``."""
     for step in TUNING_ORDER:
         if not isinstance(_read_record(config, f"{TUNING_DIR}/{step}.json"), dict):
             return step
     if not isinstance(_read_record(config, CONFIRMATION_NAME), dict):
         return "confirmation"
-    if not isinstance(_read_record(config, PROJECTION_NAME), dict):
+    if not isinstance(_read_record(config, PROJECTION_NAME), dict) or projection_stale(config):
         return "projection"
     return "done"
 
@@ -3410,6 +3512,10 @@ def full_plan(config: Config) -> tuple[bool, Optional[int], str]:
     if not isinstance(record, dict):
         raise ValueError(f"{FULL_FIT_NAME} is missing: run generate-diagnostics --full-fit before dev tuning")
     outcome = record.get("outcome") or {}
+    if outcome.get("full") == "error" or record.get("config_problems"):
+        raise ValueError(f"{FULL_FIT_NAME} records a configuration problem, not a capacity failure: "
+                         f"{outcome.get('config_problems') or record.get('config_problems')}. Fix it and re-run "
+                         "generate-diagnostics --full-fit; Full is never dropped for a configuration problem")
     if outcome.get("full") != "included" or record.get("fit") is not True:
         return False, None, f"Full dropped by {FULL_FIT_NAME}: {outcome.get('rule') or record.get('problems')}"
     size = record.get("context_length")
@@ -3743,23 +3849,70 @@ def score_group(config: Config, store: ArtifactStore, cells: Sequence[tuple[str,
     restoring Drive-only attempts. Scores that still name each cell's latest attempt are reused;
     otherwise a regrade file records why. Each scores file is copied to Drive."""
     _restore_durable(store, cells)
+    _restore_scores(store)
     run_dir = store.experiment_dir
     registered = sorted(set(cells))
     latest = _latest_scores(run_dir)
+    reason = None
     if latest is not None:
         rows = _read_jsonl(latest)
         current = {(r["case_id"], r["context"], r["policy"]): r.get("attempt") for r in rows}
-        if set(current) == set(registered) and all(current[c] == _latest_attempt_number(store, c) for c in registered):
+        same_attempts = set(current) == set(registered) and all(current[c] == _latest_attempt_number(store, c) for c in registered)
+        digest = scoring.checker_hash()
+        stale = sorted({r.get("checker_hash") for r in rows if r.get("checker_hash") != digest}, key = str)
+        if same_attempts and not stale:
             return rows
+        reason = (f"checkers changed since the last dev scoring (checker_hash {', '.join(map(str, stale))} -> {digest})"
+                  if same_attempts else "new attempts since the last dev scoring (resume)")
     path = scoring.score_run(
         run_dir, "dev", cells = registered, answers_path = config.experiment_dir / SEALED_ANSWERS,
-        regrade_reason = "new attempts since the last dev scoring (resume)" if latest is not None else None,
+        regrade_reason = reason,
     )
     if config.durable_root is not None:
         store.require_mounted()
         for written in [path, *path.parent.glob(path.name.replace(".jsonl", ".reason.json"))]:
             _write_atomic(store.durable_attempt_dir(written), written.read_text(encoding = "utf-8"))
     return _read_jsonl(path)
+
+
+def _restore_scores(store: ArtifactStore) -> None:
+    """After a restart only Drive holds a run group's dev scores files: copy back (byte for byte)
+    the ones missing locally, so a regrade numbers after them and never rewrites history."""
+    local = store.experiment_dir / DEV_DIR
+    durable = store.durable_attempt_dir(local) if store.durable_root is not None else None
+    if durable is None or not durable.is_dir():
+        return
+    for path in sorted(durable.glob("scores*.json*")):
+        target = local / path.name
+        if not target.exists() and path.is_file() and not path.is_symlink():
+            _copy_atomic(path, target)
+
+
+def dev_score_rows(config: Config, run: str) -> list[dict]:
+    """The latest dev scores rows of run group ``run`` (local, else Drive's copy); [] if unscored."""
+    store = dev_store(config, run)
+    _restore_scores(store)
+    latest = _latest_scores(store.experiment_dir)
+    return _read_jsonl(latest) if latest is not None else []
+
+
+def dev_decision_runs(config: Config) -> list[str]:
+    """Every run group whose scores feed a tuning decision or the confirmation: the fixed group,
+    every candidate of every tuning step, and the confirmation."""
+    return [FIXED_RUN, *(candidate_run(step, value) for step in TUNING_ORDER for value in getattr(config.tuning, step)),
+            CONFIRMATION_RUN]
+
+
+def stale_checker_rows(config: Config) -> list[str]:
+    """``run:case/context/policy (checker_hash X)`` for every dev score row scored under other
+    checkers than ``scoring.checker_hash()`` now (I3)."""
+    digest = scoring.checker_hash()
+    out = []
+    for run in dev_decision_runs(config):
+        for row in dev_score_rows(config, run):
+            if row.get("checker_hash") != digest:
+                out.append(f"{run}:{_cell_key(row)} (checker_hash {row.get('checker_hash')})")
+    return out
 
 
 def cell_usage(store: ArtifactStore, cell: tuple[str, str, str]) -> dict:
@@ -3972,6 +4125,9 @@ def _stage_records(config: Config, name: str = STAGES_NAME) -> list[dict]:
     return []
 
 
+_NO_EXPECTATION = object()
+
+
 class DevTuning:
     """``run --suite diagnostic --split dev``: each invocation runs the next pending stage (a tuning
     step, then the confirmation pass) to terminal cells, scores them on dev and writes the stage
@@ -4145,7 +4301,40 @@ class DevTuning:
             return 0
         return self._tuning_record(stage, groups, runners, scored, winners)
 
-    def _tuning_record(self, stage, groups, runners, scored, winners) -> int:
+    def rescore(self) -> int:
+        """``run --suite diagnostic --split dev --rescore``: no Studio. Every recorded stage's run
+        groups are scored again through ``score_group`` (a regrade with its reason wherever a row's
+        checker_hash is not the current one), then the tuning records and the confirmation record
+        are rewritten from those scores. A tuning winner that would change is not written: the later
+        steps ran at the old winner, so the development phase starts over under a new experiment_id."""
+        winners: dict = {}
+        for stage in [*TUNING_ORDER, "confirmation"]:
+            name = CONFIRMATION_NAME if stage == "confirmation" else f"{TUNING_DIR}/{stage}.json"
+            recorded = _read_record(self.config, name)
+            if not isinstance(recorded, dict):
+                print(f"{stage}: not recorded yet, nothing to rescore from here on")
+                return 0
+            full_included, full_size = False, None
+            if stage == TUNING_ORDER[0]:
+                full_included, full_size, _ = full_plan(self.config)
+            groups = dev_stage_plan(self.config, list(self.cases.values()), winners, stage, full_included = full_included)
+            runners = {g["run"]: DiagnosticRun(self.config, None, capture_log = None, cmdlines = self.cmdlines, run = g["run"],
+                                               choice = g["choice"], cases = self.cases, full_size = full_size) for g in groups}
+            try:
+                scored = {g["run"]: score_group(self.config, runners[g["run"]].store, g["cells"]) for g in groups}
+            except RuntimeError as exc:
+                print(f"{stage}: cannot rescore: {exc}", file = sys.stderr)
+                return 1
+            if stage == "confirmation":
+                print(f"confirmation rescored: {self._confirmation(groups[0], runners[groups[0]['run']], scored[groups[0]['run']])}")
+                return 0
+            code = self._tuning_record(stage, groups, runners, scored, winners, expect_winner = recorded.get("winner"))
+            if code:
+                return code
+            winners[stage] = recorded["winner"]
+        return 0
+
+    def _tuning_record(self, stage, groups, runners, scored, winners, *, expect_winner: Any = _NO_EXPECTATION) -> int:
         candidates = [g for g in groups if g["run"] != FIXED_RUN]
         results = []
         for group in candidates:
@@ -4163,6 +4352,11 @@ class DevTuning:
                 return 1
         else:
             picked = {"index": 0, "value": results[0]["value"], "decided_by": "no_affected_policy_configured"}
+        if expect_winner is not _NO_EXPECTATION and picked["value"] != expect_winner:
+            print(f"{stage}: rescored under the current checkers the winner would be {picked['value']}, not the recorded "
+                  f"{expect_winner}; the later steps ran at {expect_winner}, so nothing is rewritten. Start development "
+                  "over under a new experiment_id (pre-freeze, development only).", file = sys.stderr)
+            return 1
         winner = candidates[picked["index"]]["choice"]
         fixed = next((g for g in groups if g["run"] == FIXED_RUN), None)
         record = {
@@ -4295,6 +4489,7 @@ def heldout_matrix(heldout: Sequence[tuple[str, bool]], policies: Sequence[str])
 def project_heldout(
     *, measured: Sequence[dict], loads: dict[str, list[float]], wall_s: float, heldout: Sequence[tuple[str, bool]],
     policies: Sequence[str], budget_hours: float, other_spent: Optional[dict[str, float]] = None,
+    proxies: Optional[dict[str, str]] = None,
 ) -> dict:
     """Project the held-out matrix from measured dev time, and cut scope in the spec's order when it
     does not fit what is left of ``budget_hours``.
@@ -4308,7 +4503,8 @@ def project_heldout(
     calibration, Full fit: everything GPU-attached on Day 3, ruling R48). If the
     projection is over the remaining budget, Mask is cut first (SPEC_CUT_ORDER); the other cuts
     are LongMemEval's, so if it still does not fit the run stops before freeze. No validity gate
-    is ever cut."""
+    is ever cut. ``proxies`` (policy -> measured policy) projects a policy with no dev cell yet at
+    another's per-cell time at the same size (the early projection's lower bound, EARLY_PROXY_RULE)."""
     per_kind: dict[str, dict] = {}
     for row in measured:
         for purpose, kind in (row.get("by_purpose") or {}).items():
@@ -4338,11 +4534,19 @@ def project_heldout(
     ceiling_s = budget_hours * 3600.0
     remaining_s = ceiling_s - spent_s
 
+    proxied: dict[str, str] = {}
+
     def projected(kept: Sequence[str]) -> tuple[float, dict, list[str]]:
         matrix = heldout_matrix(heldout, kept)
         problems, compute = [], 0.0
         for key, n in matrix.items():
             if n and key not in per_cell:
+                policy, _, context = key.partition("/")
+                stand_in = f"{(proxies or {}).get(policy)}/{context}"
+                if stand_in in per_cell:
+                    proxied[key] = stand_in
+                    compute += n * per_cell[stand_in]["mean_s"]
+                    continue
                 problems.append(f"{key}: no measured dev cell to project {n} held-out cell(s) from")
                 continue
             compute += n * per_cell[key]["mean_s"] if n else 0.0
@@ -4388,7 +4592,7 @@ def project_heldout(
         fits = not problems and total_s <= remaining_s
     record.update(
         projected_s = round(total_s, 1), projected_hours = round(total_s / 3600, 3), matrix = matrix,
-        heldout_policies = kept, problems = problems, fits = fits,
+        heldout_policies = kept, problems = problems, fits = fits, proxied = proxied,
     )
     if not fits:
         record["next_step"] = ("stop before freeze and bring projection.json to the user: the remaining cuts "
@@ -4425,14 +4629,7 @@ def _dev_measured(config: Config, cases: Sequence[Case]) -> list[dict]:
     return rows
 
 
-def write_projection(config: Config) -> dict:
-    """After the confirmation pass: measured seconds per call kind on this GPU, the projected
-    held-out matrix against ``diagnostics.gpu_hours_budget``, and any scope cut -> projection.json."""
-    if not isinstance(_read_record(config, CONFIRMATION_NAME), dict):
-        raise ValueError("the projection comes after the confirmation pass; run --split dev until it is recorded")
-    cases = read_diagnostic_cases(config, "dev")
-    measured = _dev_measured(config, cases)
-    stages = _stage_records(config)
+def _measured_loads(config: Config, stages: Sequence[dict]) -> dict[str, list[float]]:
     loads: dict[str, list[float]] = {}
     for stage in stages:
         if stage.get("event", "finished") != "finished":
@@ -4443,6 +4640,15 @@ def write_projection(config: Config) -> dict:
     fit = _read_record(config, FULL_FIT_NAME) or {}
     if "full" not in loads and isinstance(fit.get("load_seconds"), (int, float)):
         loads["full"] = [float(fit["load_seconds"])]
+    return loads
+
+
+def _projection_record(config: Config, *, proxies: Optional[dict[str, str]] = None) -> dict:
+    """The held-out projection from every dev cell measured so far (R48 accounting)."""
+    cases = read_diagnostic_cases(config, "dev")
+    measured = _dev_measured(config, cases)
+    stages = _stage_records(config)
+    loads = _measured_loads(config, stages)
     included, _, full_note = full_plan(config)
     policies = [p for p in config.policies if p != "full" or included]
     dev_time = dev_stage_seconds(config)
@@ -4450,13 +4656,101 @@ def write_projection(config: Config) -> dict:
     record = project_heldout(
         measured = measured, loads = loads, wall_s = dev_time["total_s"],
         heldout = heldout_shape(config), policies = policies, budget_hours = config.diagnostics.gpu_hours_budget,
-        other_spent = other,
+        other_spent = other, proxies = proxies,
     )
     record.update(dev_stage_time = dev_time, spent_components_missing = missing, full = full_note, gpu = config.environment.gpu_name, dev_cells_measured = len(measured),
                   stage_runs = sum(1 for st in stages if st.get("event", "finished") == "finished"), generation = _generation_id(config), config_hash = config_hash(config),
                   generated_at = time.time())
+    return record
+
+
+def _archive_record(config: Config, name: str) -> Optional[str]:
+    """Keep the current ``name`` (say projection.json) as ``projection.<n>.json``, local and Drive,
+    before it is replaced; ``n`` is the first number free on both sides. Returns the kept name."""
+    current = None
+    for side in [config.experiment_dir, *([Path(config.durable_root) / config.experiment_id] if config.durable_root else [])]:
+        if (side / name).is_file():
+            current = (side / name).read_text(encoding = "utf-8")
+            break
+    if current is None:
+        return None
+    stem, suffix = name.rsplit(".", 1)
+    sides = [config.experiment_dir, *([Path(config.durable_root) / config.experiment_id] if config.durable_root else [])]
+    n = 1
+    while any((side / f"{stem}.{n}.{suffix}").exists() for side in sides):
+        n += 1
+    kept = f"{stem}.{n}.{suffix}"
+    _require_mounted(config.durable_root)
+    for side in sides:
+        _write_atomic(side / kept, current)
+    return kept
+
+
+def write_projection(config: Config, *, reproject: bool = False) -> dict:
+    """After the confirmation pass: measured seconds per call kind on this GPU, the projected
+    held-out matrix against ``diagnostics.gpu_hours_budget``, and any scope cut -> projection.json.
+    An existing projection.json is replaced only by ``reproject`` (``run ... --reproject``) or when
+    its ``ceiling_hours`` is not the config's budget; the old one is kept as projection.<n>.json."""
+    if not isinstance(_read_record(config, CONFIRMATION_NAME), dict):
+        raise ValueError("the projection comes after the confirmation pass; run --split dev until it is recorded")
+    record = _projection_record(config)
+    previous = _read_record(config, PROJECTION_NAME)
+    if isinstance(previous, dict):
+        kept = _archive_record(config, PROJECTION_NAME)
+        record["replaces"] = {"kept_as": kept, "reason": "--reproject" if reproject else (
+            f"ceiling_hours {previous.get('ceiling_hours')} differs from diagnostics.gpu_hours_budget "
+            f"{config.diagnostics.gpu_hours_budget}")}
     _write_record(config, PROJECTION_NAME, record)
     return record
+
+
+def projection_stale(config: Config) -> bool:
+    """projection.json exists but was projected against another budget than the config's."""
+    record = _read_record(config, PROJECTION_NAME)
+    return isinstance(record, dict) and record.get("ceiling_hours") != config.diagnostics.gpu_hours_budget
+
+
+EARLY_PROJECTION_NAME = "projection.early.json"
+EARLY_PROXY = {"mask": "trim", "summary": "trim"}
+EARLY_PROXY_RULE = (
+    "after the first tuning step (fixed Native/Full cells and Trim's candidates), a policy with no dev "
+    "cell yet is projected at Trim's mean seconds per cell at the same size: a lower bound, since Mask "
+    "and Summary make the same final call plus their own; the projection stops dev tuning only when even "
+    "that lower bound does not fit what is left after the Mask-first cut"
+)
+
+
+def write_early_projection(config: Config) -> dict:
+    """``projection.early.json`` (local and Drive): the held-out projection from the first tuning
+    step's measured cells against what is left of the budget (R48), Mask and Summary at Trim's
+    per-cell time (EARLY_PROXY_RULE). A re-run keeps the previous one as projection.early.<n>.json."""
+    if not isinstance(_read_record(config, f"{TUNING_DIR}/{TUNING_ORDER[0]}.json"), dict):
+        raise ValueError(f"the early projection comes after the first tuning step ({TUNING_ORDER[0]})")
+    record = _projection_record(config, proxies = EARLY_PROXY)
+    record.update(early = True, proxy_rule = EARLY_PROXY_RULE, after_step = TUNING_ORDER[0])
+    if isinstance(_read_record(config, EARLY_PROJECTION_NAME), dict):
+        record["replaces"] = {"kept_as": _archive_record(config, EARLY_PROJECTION_NAME)}
+    _write_record(config, EARLY_PROJECTION_NAME, record)
+    return record
+
+
+def early_projection_problem(config: Config) -> Optional[str]:
+    """None when dev tuning may go on: before the first step is recorded, or when the early
+    projection (written now if missing or projected against another budget) fits after its cuts.
+    Otherwise the message to stop on."""
+    if not isinstance(_read_record(config, f"{TUNING_DIR}/{TUNING_ORDER[0]}.json"), dict):
+        return None
+    record = _read_record(config, EARLY_PROJECTION_NAME)
+    if not isinstance(record, dict) or record.get("ceiling_hours") != config.diagnostics.gpu_hours_budget:
+        record = write_early_projection(config)
+    if record.get("fits") is True:
+        return None
+    left = float(record.get("remaining_s") or 0.0) / 3600
+    cuts = [c.get("cut") for c in record.get("cuts") or []]
+    detail = "; ".join(record.get("problems") or [])
+    return (f"early projection ({EARLY_PROJECTION_NAME}): projected {record.get('projected_hours', 0):.2f} h > "
+            f"{left:.2f} h left of {record.get('ceiling_hours'):g} h even after the cuts {cuts}; stop before spending "
+            f"more dev time and bring {EARLY_PROJECTION_NAME} to the user" + (f" ({detail})" if detail else ""))
 
 
 # --- freeze: data, checkers, tuned policies, pins and scope, before any held-out cell -------------
@@ -4621,6 +4915,7 @@ def model_file_digests(files: Sequence[Path]) -> list[dict]:
 def _split_cases(config: Config, split: str) -> list[Case]:
     """One split's cases parsed from the local data/ as they are now, unverified: the freeze
     compares their hashes itself (``read_diagnostic_cases`` verifies them at freeze time)."""
+    restore_local_data(config)
     cases = []
     for line in (config.experiment_dir / _DATA_DIR / split / _CASES_NAME).read_text(encoding = "utf-8").splitlines():
         if line.strip():
@@ -4632,6 +4927,7 @@ def _split_cases(config: Config, split: str) -> list[Case]:
 def _freeze_data(config: Config) -> dict:
     """Ids and case hashes of both splits, every data file's sha256 (the sealed answers' bytes are
     hashed, never parsed), the generation and the generator's seed and target."""
+    restore_local_data(config)
     data = config.experiment_dir / _DATA_DIR
     done = _read_json(data / "complete.json")
     if not isinstance(done, dict) or not isinstance(done.get("files"), dict):
@@ -4701,7 +4997,26 @@ def _get_path(tree: Any, path: str) -> Any:
     return tree
 
 
-def _freeze_sections(config: Config, commit: Optional[str], *, accepted_reason: Optional[str] = None) -> tuple[dict, dict[str, str], list[Path]]:
+def _freeze_dev_evidence(config: Config, accepted_invalid: Optional[str]) -> dict:
+    """The frozen dev evidence: the confirmation's per-policy accuracy over its scores (the
+    confirmation cells and the fixed Native/Full cells), without the invalid_protocol cells, which
+    are listed with the user's acceptance reason when ``--accept-invalid-protocol`` took them (R66)."""
+    record = _read_record(config, CONFIRMATION_NAME)
+    if not isinstance(record, dict):
+        raise ValueError(f"{CONFIRMATION_NAME} is missing")
+    invalid = sorted(record.get("invalid_protocol") or [])
+    excluded = set(invalid)
+    kept = [r for r in record.get("scores") or [] if f"{r.get('run')}:{_cell_key(r)}" not in excluded]
+    accuracy = {}
+    for policy in sorted({r["policy"] for r in kept}):
+        result = candidate_result(None, None, [r for r in kept if r["policy"] == policy], {})
+        accuracy[policy] = {k: result[k] for k in ("cells", "attempted", "correct", "accuracy")}
+    return {"confirmation_accuracy": accuracy, "excluded_invalid_protocol": invalid,
+            "accepted_invalid_protocol_reason": accepted_invalid if invalid else None}
+
+
+def _freeze_sections(config: Config, commit: Optional[str], *, accepted_reason: Optional[str] = None,
+                     accepted_invalid: Optional[str] = None) -> tuple[dict, dict[str, str], list[Path]]:
     """freeze.json's content recomputed from disk now, the fields that could not be computed (and
     why), and the model files hashed. The model files are hashed exactly once here (R53)."""
     paths: list[Path] = []
@@ -4731,6 +5046,7 @@ def _freeze_sections(config: Config, commit: Optional[str], *, accepted_reason: 
         ("checkpoints", lambda: {"min_checkpoints": config.diagnostics.min_checkpoints,
                                  "dev_native_below_min": dev_checkpoint_shortfall(config),
                                  "accepted_below_min_reason": accepted_reason}),
+        ("dev_evidence", lambda: _freeze_dev_evidence(config, accepted_invalid)),
         ("exclusion_rule", lambda: EXCLUSION_RULE),
         ("scope", lambda: _freeze_scope(config)),
     ]
@@ -4802,18 +5118,38 @@ def _saved_freeze(side: Path) -> tuple[Optional[bytes], Optional[str]]:
 
 
 def _durable_record(config: Config, name: str, what: str) -> dict:
-    """A development record present, identical, on both sides (Drive is where a restart resumes)."""
-    local = _read_json(config.experiment_dir / name)
+    """A development record present, identical, on both sides (Drive is where a restart resumes).
+    A local copy missing after a VM recycle is restored from Drive's, byte for byte, when Drive's
+    parses as a record (``_write_record`` replaces it atomically, so it is whole or absent)."""
+    local_path = config.experiment_dir / name
+    durable_path = Path(config.durable_root) / config.experiment_id / name if config.durable_root is not None else None
+    local = _read_json(local_path)
+    durable = _read_json(durable_path) if durable_path is not None else None
+    if local_path.exists() and not isinstance(local, dict):
+        raise FreezeRefused(f"{what} ({name}): the local copy {local_path} is unreadable; compare it with Drive's "
+                            f"{durable_path} and remove the broken one")
     if not isinstance(local, dict):
-        raise FreezeRefused(f"{what} ({name}) is not recorded")
-    if config.durable_root is not None:
-        durable = _read_json(Path(config.durable_root) / config.experiment_id / name)
+        if not isinstance(durable, dict):
+            where = f"locally ({local_path}) or on Drive ({durable_path})" if durable_path else f"locally ({local_path})"
+            raise FreezeRefused(f"{what} ({name}) is recorded neither {where}: run the step that writes it first")
+        data = durable_path.read_bytes()
+        _copy_atomic(durable_path, local_path)
+        if local_path.read_bytes() != data:
+            raise RuntimeError(f"restored {local_path} does not match Drive's {durable_path} byte for byte")
+        print(f"restored {name} from Drive ({durable_path})", file = sys.stderr)
+        return durable
+    if durable_path is not None:
+        if not isinstance(durable, dict):
+            raise FreezeRefused(f"{what} ({name}) is recorded locally but its Drive copy {durable_path} is missing or "
+                                "unreadable: it is not durable")
         if durable != local:
-            raise FreezeRefused(f"{what} ({name}) is not durable: its Drive copy is missing or differs")
+            raise FreezeRefused(f"{what} ({name}): the local copy {local_path} and the Drive copy {durable_path} "
+                                "differ; decide which is right before freezing")
     return local
 
 
-def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = None) -> None:
+def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = None,
+                          accept_invalid: Optional[str] = None) -> None:
     """Refuse unless development is complete, durable and of this generation and config, Full's
     fit is recorded, and the projection says the (post-cut) held-out matrix fits (R54)."""
     if config.durable_root is None:
@@ -4822,7 +5158,11 @@ def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = N
     digest = config_hash(config)
     records = {step: _durable_record(config, f"{TUNING_DIR}/{step}.json", f"tuning step {step}") for step in TUNING_ORDER}
     records["confirmation"] = _durable_record(config, CONFIRMATION_NAME, "the confirmation pass")
-    _durable_record(config, FULL_FIT_NAME, "the Full fit")
+    fit = _durable_record(config, FULL_FIT_NAME, "the Full fit")
+    if (fit.get("outcome") or {}).get("full") == "error" or fit.get("config_problems"):
+        raise FreezeRefused(f"{FULL_FIT_NAME} records a configuration problem, not a capacity failure: "
+                            f"{fit.get('config_problems')}; fix it and re-run generate-diagnostics --full-fit "
+                            "(Full is never dropped for a configuration problem)")
     records["projection"] = projection = _durable_record(config, PROJECTION_NAME, "the held-out projection")
     for what, record in records.items():
         for key, expected in (("generation", generation), ("config_hash", digest)):
@@ -4838,9 +5178,17 @@ def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = N
     invalid = records["confirmation"].get("invalid_protocol")
     if not isinstance(invalid, list):
         raise FreezeRefused(f"{CONFIRMATION_NAME} has no invalid_protocol list")
-    if invalid:
-        raise FreezeRefused(f"the confirmation has {len(invalid)} invalid_protocol cell(s), which no override "
-                            f"accepts (R55): {invalid}; each cell's validity.json says why")
+    if invalid and accept_invalid is None:
+        raise FreezeRefused(f"the confirmation has {len(invalid)} invalid_protocol cell(s) (confirmation and fixed "
+                            f"Native/Full dev cells, R58): {invalid}; each cell's validity.json says why. Resolve them, "
+                            "or freeze with --accept-invalid-protocol \"<reason>\" to record them and exclude them "
+                            "from the frozen dev evidence (R66)")
+    stale = stale_checker_rows(config)
+    if stale:
+        raise FreezeRefused(f"{len(stale)} dev score row(s) were scored under other checkers than now (checker_hash "
+                            f"{scoring.checker_hash()}): {stale[:5]}{' ...' if len(stale) > 5 else ''}. Rescore with "
+                            "`run --suite diagnostic --split dev --rescore` (a regrade with its reason; no Studio), "
+                            "review the rescored confirmation, then freeze")
     try:
         short = dev_checkpoint_shortfall(config)
     except ValueError as exc:
@@ -4854,7 +5202,10 @@ def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = N
         raise FreezeRefused(f"{PROJECTION_NAME} says the held-out matrix does not fit the budget even after its cuts "
                             f"{[c.get('cut') for c in projection.get('cuts') or []]}: bring it to the user")
     scope = projection.get("heldout_policies")
-    included, _, full_note = full_plan(config)
+    try:
+        included, _, full_note = full_plan(config)
+    except ValueError as exc:
+        raise FreezeRefused(str(exc)) from exc
     if not isinstance(scope, list) or not scope or set(scope) - set(config.policies):
         raise FreezeRefused(f"{PROJECTION_NAME} lists held-out policies {scope}, not a subset of {list(config.policies)}")
     if "full" in scope and not included:
@@ -4872,7 +5223,8 @@ def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = N
                             f"the config says seed {d.seed} target {d.target_tokens}")
 
 
-def freeze(config: Config, *, commit: Optional[str] = None, accept_below_min: Optional[str] = None) -> dict:
+def freeze(config: Config, *, commit: Optional[str] = None, accept_below_min: Optional[str] = None,
+           accept_invalid: Optional[str] = None) -> dict:
     """``runner freeze``: pin everything a held-out run depends on in ``freeze/freeze.json``.
 
     Refuses (FreezeRefused) unless every tuning step and the confirmation pass are recorded and
@@ -4883,12 +5235,15 @@ def freeze(config: Config, *, commit: Optional[str] = None, accept_below_min: Op
     field. A side holding freeze.json without complete.json never froze and is overwritten."""
     if accept_below_min is not None and not accept_below_min.strip():
         raise FreezeRefused("--accept-below-min-checkpoints needs a non-blank reason")
+    if accept_invalid is not None and not accept_invalid.strip():
+        raise FreezeRefused("--accept-invalid-protocol needs a non-blank reason")
     _require_mounted(config.durable_root)
     changes = harness_change_problems()
     if changes:
         raise FreezeRefused("; ".join(changes))
-    _freeze_preconditions(config, accept_below_min = accept_below_min)
-    content, failed, paths = _freeze_sections(config, commit, accepted_reason = accept_below_min)
+    _freeze_preconditions(config, accept_below_min = accept_below_min, accept_invalid = accept_invalid)
+    content, failed, paths = _freeze_sections(config, commit, accepted_reason = accept_below_min,
+                                              accepted_invalid = accept_invalid)
     if failed:
         raise FreezeRefused("; ".join(f"{field}: {why}" for field, why in failed.items()))
     text = json.dumps(content, sort_keys = True, indent = 1, ensure_ascii = False)
@@ -4948,7 +5303,9 @@ def check_freeze(config: Config, *, commit: Optional[str] = None) -> list[str]:
     frozen = json.loads(texts[0])
     problems += harness_change_problems()
     reason = _get_path(frozen, "checkpoints.accepted_below_min_reason")
-    now, failed, _ = _freeze_sections(config, commit, accepted_reason = reason if isinstance(reason, str) else None)
+    invalid_reason = _get_path(frozen, "dev_evidence.accepted_invalid_protocol_reason")
+    now, failed, _ = _freeze_sections(config, commit, accepted_reason = reason if isinstance(reason, str) else None,
+                                      accepted_invalid = invalid_reason if isinstance(invalid_reason, str) else None)
     for field, why in failed.items():
         problems.append(f"{field}: cannot recompute: {why}")
         if field == "pins":
@@ -4959,9 +5316,9 @@ def check_freeze(config: Config, *, commit: Optional[str] = None) -> list[str]:
     return problems + freeze_diff(frozen, now)
 
 
-def freeze_cli(config: Config, *, accept_below_min: Optional[str] = None) -> int:
+def freeze_cli(config: Config, *, accept_below_min: Optional[str] = None, accept_invalid: Optional[str] = None) -> int:
     try:
-        result = freeze(config, accept_below_min = accept_below_min)
+        result = freeze(config, accept_below_min = accept_below_min, accept_invalid = accept_invalid)
     except FreezeRefused as exc:
         print(f"freeze refused: {exc}", file = sys.stderr)
         return 1
@@ -5413,7 +5770,11 @@ def generate_diagnostics_cli(config: Config, *, calibrate: bool, fit_full: bool,
     if client is None:
         return 1
     if calibrate:
-        record = calibrate_diagnostics(config, client)
+        try:
+            record = calibrate_diagnostics(config, client)
+        except CountRefused as exc:
+            print(str(exc), file = sys.stderr)
+            return 1
         for row in record["cases"]:
             print(f"{row['case_id']} [{row['context']}]: {row['source_tokens']} tokens, "
                   f"~{row['estimated_checkpoints']} checkpoint(s){' BELOW MINIMUM' if row['below_min'] else ''}")
@@ -5422,9 +5783,20 @@ def generate_diagnostics_cli(config: Config, *, calibrate: bool, fit_full: bool,
                   "diagnostics.target_tokens (development only) and regenerate before freeze", file = sys.stderr)
             return 1
         return 0
-    record = full_fit(config, client)
+    try:
+        record = full_fit(config, client)
+    except CountRefused as exc:
+        print(str(exc), file = sys.stderr)
+        return 1
     print(f"full: longest {record['longest_cell']} = {record['longest_tokens']} tokens, window "
-          f"{record['context_length']}, peak VRAM {record['peak_vram_mib']} MiB, fit {record['fit']}")
+          f"{record['context_length']} (counted with {record.get('counting_context_length')} loaded), peak VRAM "
+          f"{record['peak_vram_mib']} MiB, fit {record['fit']}")
+    if record["outcome"].get("full") == "error":
+        for problem in record["config_problems"]:
+            print(f"  - {problem}", file = sys.stderr)
+        print("Full fit error: a configuration problem, not a capacity failure. Fix it and re-run "
+              "generate-diagnostics --full-fit; Full is not dropped for it", file = sys.stderr)
+        return 1
     if not record["fit"]:
         for problem in record["problems"]:
             print(f"  - {problem}", file = sys.stderr)
@@ -5459,7 +5831,8 @@ def _refuse_unhooked(capture: Path) -> bool:
 
 
 def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: Optional[str],
-            capture_log: Optional[str], context: Optional[str] = None, give_up: bool = False) -> int:
+            capture_log: Optional[str], context: Optional[str] = None, give_up: bool = False,
+            reproject: bool = False, rescore: bool = False) -> int:
     """``run --suite diagnostic --split dev``: the next pending development stage. Tuning steps and
     the confirmation pass need Studio; the projection reads saved records only.
     ``--split heldout [--context constrained_a|constrained_b|full]``: the frozen held-out matrix
@@ -5467,6 +5840,15 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
     if suite != "diagnostic":
         print(f"run --suite {suite} lands on Day 4", file = sys.stderr)
         return 2
+    if (reproject or rescore) and split != "dev":
+        print("--reproject and --rescore apply to --split dev only", file = sys.stderr)
+        return 2
+    if rescore:
+        try:
+            return DevTuning(config, None, capture_log = None).rescore()
+        except ValueError as exc:
+            print(f"rescore refused: {exc}", file = sys.stderr)
+            return 1
     if split != "dev":
         problems = check_freeze(config)
         if problems:
@@ -5501,11 +5883,19 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
         return 2
     try:
         stage = next_dev_stage(config)
-        if stage == "done":
-            print("development is recorded: tuning/<step>.json, tuning/confirmation.json and projection.json; next: freeze")
+        if reproject and stage not in ("done", "projection"):
+            print(f"--reproject recomputes projection.json after the confirmation pass; the next dev stage is {stage}",
+                  file = sys.stderr)
+            return 2
+        if stage == "done" and not reproject:
+            print("development is recorded: tuning/<step>.json, tuning/confirmation.json and projection.json; next: freeze "
+                  "(run --reproject to recompute projection.json)")
             return 0
-        if stage == "projection":
-            record = write_projection(config)
+        if stage in ("done", "projection"):
+            record = write_projection(config, reproject = reproject)
+            if record.get("replaces"):
+                print(f"projection.json replaced ({record['replaces']['reason']}); the previous one is kept as "
+                      f"{record['replaces']['kept_as']}")
             print(f"projection: {record['projected_hours']:.2f} h of held-out work against {record['remaining_s'] / 3600:.2f} h "
                   f"left of {record['ceiling_hours']:g} h; policies {', '.join(record['heldout_policies'])}")
             for cut in record["cuts"]:
@@ -5516,13 +5906,27 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
                 print(record["next_step"], file = sys.stderr)
                 return 1
             return 0
+        stop = early_projection_problem(config)  # before any later step spends more dev time (R65)
+        if stop:
+            print(stop, file = sys.stderr)
+            return 1
         capture = Path(capture_log) if capture_log else config.experiment_dir / "captured_payloads.jsonl"
         if _refuse_unhooked(capture):
             return 1
         client = _studio_client(config, base_url)
         if client is None:
             return 1
-        return DevTuning(config, client, capture_log = capture).execute(resume = resume)
+        code = DevTuning(config, client, capture_log = capture).execute(resume = resume)
+        if code == 0 and stage == TUNING_ORDER[0] and isinstance(_read_record(config, f"{TUNING_DIR}/{stage}.json"), dict):
+            record = write_early_projection(config)
+            print(f"early projection: {record['projected_hours']:.2f} h of held-out work against "
+                  f"{record['remaining_s'] / 3600:.2f} h left of {record['ceiling_hours']:g} h "
+                  f"(Mask and Summary at Trim's per-cell time, a lower bound) -> {EARLY_PROJECTION_NAME}")
+            stop = early_projection_problem(config)
+            if stop:
+                print(stop, file = sys.stderr)
+                return 1
+        return code
     except ValueError as exc:
         print(f"run refused: {exc}", file = sys.stderr)
         return 1
@@ -5565,12 +5969,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command.add_argument("--capture-log", default = None)
             command.add_argument("--context", choices = HELDOUT_SCOPES, default = None,
                                  help = "held-out only: run one size (or Full) of the frozen matrix")
+            command.add_argument("--rescore", action = "store_true",
+                                 help = "dev only, no Studio: rescore every recorded dev stage under the current checkers")
+            command.add_argument("--reproject", action = "store_true",
+                                 help = "dev only: recompute projection.json (the previous one is kept as projection.<n>.json)")
             command.add_argument("--give-up", action = "store_true",
                                  help = f"held-out only: give up cells with {MAX_INCOMPLETE_ATTEMPTS}+ incomplete attempts "
                                         "as terminal 'interrupted' (irreversible; the user's decision)")
         if name == "freeze":
             command.add_argument("--accept-below-min-checkpoints", default = None, metavar = "REASON",
                                  help = "freeze although dev Native cells are below min_checkpoints; the reason is recorded")
+            command.add_argument("--accept-invalid-protocol", default = None, metavar = "REASON",
+                                 help = "freeze although dev cells ended invalid_protocol; they are recorded with the "
+                                        "reason and excluded from the frozen dev evidence (R66)")
         if name == "preflight":
             command.add_argument("--base-url", default = None)
             command.add_argument("--context", choices = CONSTRAINED, default = None)
@@ -5612,11 +6023,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config, calibrate = args.calibrate, fit_full = args.full_fit, base_url = args.base_url
         )
     if args.command == "freeze":
-        return freeze_cli(config, accept_below_min = args.accept_below_min_checkpoints)
+        return freeze_cli(config, accept_below_min = args.accept_below_min_checkpoints,
+                          accept_invalid = args.accept_invalid_protocol)
     if args.command == "run":
         return run_cli(
             config, suite = args.suite, split = args.split, resume = args.resume, base_url = args.base_url,
             capture_log = args.capture_log, context = args.context, give_up = args.give_up,
+            reproject = args.reproject, rescore = args.rescore,
         )
     print(f"{args.command} is not implemented yet (lands on {_LATER[args.command]})", file = sys.stderr)
     return 2
