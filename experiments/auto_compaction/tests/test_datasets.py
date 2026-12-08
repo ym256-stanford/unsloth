@@ -535,9 +535,6 @@ class DiagnosticCaseTests(unittest.TestCase):
         self.assertGreater(capped, 2 + 3 + 40 + 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RoundCeilingTests(unittest.TestCase):
     """C2 / R65: every round's atomic group (its user turn and the assistant/tool turns after it)
@@ -576,3 +573,16 @@ class RoundCeilingTests(unittest.TestCase):
                     tokens = sum(datasets._message_tokens(m, approx_tokens, datasets.SMOKE_TOOL_CAP) for m in group)
                     with self.subTest(case = case.case_id, round = start):
                         self.assertLessEqual(tokens, ceiling)
+
+    def test_diagnostic_conversations_have_about_25_rounds(self):
+        # User decision (C2, 2026-12-07): ~25 longer rounds at the same ~13,500-token target, so Native
+        # makes ~25 bookkeeping calls per cell instead of ~40.
+        for split in ("dev", "heldout"):
+            for case in diagnostic_cases(3407, split)[0]:
+                with self.subTest(case = case.case_id):
+                    self.assertGreaterEqual(len(case.rounds), 23)
+                    self.assertLessEqual(len(case.rounds), 30)
+
+
+if __name__ == "__main__":
+    unittest.main()

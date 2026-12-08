@@ -4354,8 +4354,11 @@ class DevTuning:
             picked = {"index": 0, "value": results[0]["value"], "decided_by": "no_affected_policy_configured"}
         if expect_winner is not _NO_EXPECTATION and picked["value"] != expect_winner:
             print(f"{stage}: rescored under the current checkers the winner would be {picked['value']}, not the recorded "
-                  f"{expect_winner}; the later steps ran at {expect_winner}, so nothing is rewritten. Start development "
-                  "over under a new experiment_id (pre-freeze, development only).", file = sys.stderr)
+                  f"{expect_winner}. Regrade score files (scores.regrade-N.jsonl with their reasons) were written for the "
+                  f"stages up to and including {stage}, but tuning/{stage}.json and the later records are not rewritten: "
+                  f"the later steps ran at {expect_winner}. Freeze still refuses (the later stages' rows are still from "
+                  "the old checkers); start development over under a new experiment_id (pre-freeze, development only).",
+                  file = sys.stderr)
             return 1
         winner = candidates[picked["index"]]["choice"]
         fixed = next((g for g in groups if g["run"] == FIXED_RUN), None)
@@ -5198,6 +5201,9 @@ def _freeze_preconditions(config: Config, *, accept_below_min: Optional[str] = N
         raise FreezeRefused(f"dev Native cells below {config.diagnostics.min_checkpoints} observed checkpoints: {listed}. "
                             "Regenerate under a new experiment_id, or freeze with --accept-below-min-checkpoints "
                             "\"<reason>\" (R55)")
+    if projection.get("ceiling_hours") != config.diagnostics.gpu_hours_budget:
+        raise FreezeRefused(f"{PROJECTION_NAME} was projected against {projection.get('ceiling_hours')} GPU-hours, the config's "
+                            f"budget is {config.diagnostics.gpu_hours_budget}: run `run --suite diagnostic --split dev --reproject`")
     if projection.get("fits") is not True:
         raise FreezeRefused(f"{PROJECTION_NAME} says the held-out matrix does not fit the budget even after its cuts "
                             f"{[c.get('cut') for c in projection.get('cuts') or []]}: bring it to the user")

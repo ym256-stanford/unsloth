@@ -433,6 +433,21 @@ class DiagnosticSpec:
     seed: int
 
 
+# Diagnostic filler rounds are longer than the smoke's (user decision C2, 2026-12-07): ~25 rounds
+# carry the ~13,500-token target, so Native makes ~25 bookkeeping calls per cell instead of ~40.
+# Each round must stay under the 2,048 per-round ceiling (620 estimated tokens: a Summary update
+# request at 2,048 beside a full 512-token previous summary; tests.test_datasets.RoundCeilingTests).
+DIAGNOSTIC_FILLER_SENTENCES = 10
+
+
+def diagnostic_filler_turn(index: int, topics: list[str]) -> tuple[str, str]:
+    """A fact-free scripted round of about 500-575 estimated tokens: Day 1's filler wording with a
+    longer reply. Smoke cases keep ``filler_turn`` (their hashes are pinned)."""
+    user, reply = filler_turn(index, topics)
+    sentence = reply[: len(reply) // 6]  # filler_turn's reply is one sentence six times
+    return user, sentence * DIAGNOSTIC_FILLER_SENTENCES
+
+
 class _Timeline(_Script):
     """A ``_Script`` that keeps a running length estimate and records evidence turns."""
 
@@ -448,7 +463,9 @@ class _Timeline(_Script):
         return message
 
     def pair(self) -> None:
-        self.filler(self.fillers, 1)
+        user, reply = diagnostic_filler_turn(self.fillers, self.topics)
+        self.add("user", user)
+        self.add("assistant", reply)
         self.fillers += 1
 
     def fill_to(self, goal: int) -> None:

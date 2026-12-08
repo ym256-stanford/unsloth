@@ -74,6 +74,7 @@ diagnostics:
   seed: 3407
   target_tokens: 13500
   min_checkpoints: 3          # fewest Native checkpoints a dev case must reach at each size
-  # Day 3's L4 ceiling (user, 2026-12-07). run --split dev writes projection.json, which holds the
-  # projected held-out matrix to what is left of it and applies the spec's cut order (Mask first).
-  gpu_hours_budget: 8
+  # Day 3's L4 ceiling (user, 2026-12-07: raised from 8 to 14 with ~25-round diagnostics, run over two
+  # or more Colab sessions). run --split dev writes projection.json, which holds the projected
+  # held-out matrix to what is left of it and applies the spec's cut order (Mask first).
+  gpu_hours_budget: 14

@@ -340,7 +340,7 @@ class CliTests(unittest.TestCase):
         # Day 3 runs under its own id (R43); Day 2's day2-smoke records never resume under it.
         self.assertEqual(config.experiment_id, "day3-diagnostics")
         self.assertEqual(config.diagnostics, runner.DiagnosticsConfig(
-            seed = 3407, target_tokens = 13500, min_checkpoints = 3, gpu_hours_budget = 8.0))
+            seed = 3407, target_tokens = 13500, min_checkpoints = 3, gpu_hours_budget = 14.0))  # user, 2026-12-07 (C2)
 
 
 class OfflineImportTests(unittest.TestCase):
@@ -3604,7 +3604,11 @@ class RescoreTests(DevRunBase):
                 code, out = self.rescore()
             self.assertEqual(code, 1)
             self.assertIn("new experiment_id", out)
+            self.assertIn("Regrade score files", out)
+            self.assertIn("Freeze still refuses", out)
+            self.assertNotIn("nothing is rewritten", out)
             self.assertEqual((self.small.experiment_dir / "tuning" / "trim_k.json").read_bytes(), trim_k)
+            self.assertTrue(runner.stale_checker_rows(self.small))  # later stages: freeze still refuses
             code, out = self.rescore()
             self.assertEqual(code, 0, out)
             self.assertIn("confirmation rescored", out)
@@ -4100,6 +4104,16 @@ class FreezeTests(FreezeBase):
                 self.assertIn(f"{run}:{dev}/constrained_a/native", str(caught.exception))
                 scores.write_text(json.dumps({**row, "checker_hash": scoring.checker_hash()}) + "\n")
         self.assertEqual(self.freeze()["status"], "written")
+
+    def test_freeze_refuses_a_projection_made_against_another_budget(self):
+        drive = self.config.durable_root / self.config.experiment_id
+        for side in (self.config.experiment_dir, drive):
+            path = side / runner.PROJECTION_NAME
+            path.write_text(json.dumps({**json.loads(path.read_text()), "ceiling_hours": 14.0}))
+        with self.assertRaises(runner.FreezeRefused) as caught:
+            self.freeze()
+        self.assertIn("--reproject", str(caught.exception))
+        self.assertIn("14.0", str(caught.exception))
 
     def test_freeze_refuses_a_full_fit_configuration_error(self):
         runner._write_record(self.config, runner.FULL_FIT_NAME, {
