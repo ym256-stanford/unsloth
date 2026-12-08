@@ -2025,6 +2025,18 @@ class NotebookTests(unittest.TestCase):
         self.assertTrue(accept)
         self.assertTrue(all(l.lstrip().startswith("#") for l in accept), accept)
         self.assertIn("DEV_SCORES_REVIEWED = False", joined)
+        # R62: section 33 retries once, and gives up only on the user's explicit flag (default False).
+        summary = next(src for _, src in cells if "write_heldout_summary" in src)
+        self.assertIn("GIVE_UP_STUCK_CELLS = False", summary)
+        self.assertNotIn("for _ in range", summary)
+        self.assertEqual(summary.count('runner_exit(*HELDOUT_RUN)'), 1)
+        give_up = [l for l in summary.splitlines() if '"--give-up"' in l]
+        self.assertEqual(len(give_up), 1)
+        lines = summary.splitlines()
+        guard = lines[lines.index(give_up[0]) - 2]
+        self.assertIn("and GIVE_UP_STUCK_CELLS:", guard)
+        self.assertNotIn('"--give-up"', joined.replace(summary, ""))
+        self.assertIn('g["4_native_checkpoints_recorded"]["failing"]', summary)
         self.assertEqual(re.search(r'^REF = "([^"]+)"', self.cells[1][0], re.M).group(1), "claude/day-3-eval")
 
 
@@ -2588,6 +2600,54 @@ class FullFitTests(unittest.TestCase):
         self.assertTrue(record["tokenize_only"])
         durable = config.durable_root / config.experiment_id / "full_fit.json"
         self.assertEqual(json.loads(durable.read_text())["fit"], True)
+
+    def test_every_full_fit_run_is_timed_even_one_that_raises(self):
+        # R62: full_fit itself appends runs/full_fit.jsonl on success and when it raises mid-run.
+        config = self.config()
+        runner.generate_diagnostics(config)
+        ticks = iter(range(0, 10 ** 9, 10))
+        clock = mock.patch.object(runner.time, "monotonic", side_effect = lambda: float(next(ticks)))
+        with clock:
+            record = self.fit(config, FakeStudio(self.root / "captures.jsonl"))
+
+        class Dying(FakeStudio):
+            calls = 0
+
+            def count_tokens(self, payload):
+                Dying.calls += 1
+                if Dying.calls > 5:
+                    raise RuntimeError("Studio went away mid-count")
+                return super().count_tokens(payload)
+
+        with clock, self.assertRaises(RuntimeError):
+            self.fit(config, Dying(self.root / "captures.jsonl"))
+        history = config.durable_root / config.experiment_id / runner.FULL_FIT_RUNS_NAME
+        runs = [json.loads(line) for line in history.read_text().splitlines()]
+        self.assertEqual(len(runs), 2)
+        self.assertEqual((runs[0]["elapsed_s"], runs[0]["fit"]), (record["elapsed_s"], True))
+        self.assertNotIn("error", runs[0])
+        self.assertIn("Studio went away", runs[1]["error"])
+        self.assertGreater(runs[1]["elapsed_s"], 0)
+        self.assertEqual(runs[1]["generation"], runner._generation_id(config))
+        self.assertEqual((config.experiment_dir / runner.FULL_FIT_RUNS_NAME).read_text(), history.read_text())
+        self.assertEqual(runner.day3_other_seconds(config)[0]["full_fit_s"], runs[0]["elapsed_s"] + runs[1]["elapsed_s"])
+        # The failed run did not replace the successful run's full_fit.json.
+        self.assertEqual(json.loads((config.experiment_dir / "full_fit.json").read_text())["elapsed_s"], record["elapsed_s"])
+
+    def test_a_calibration_that_raises_is_timed_too(self):
+        config = self.config()
+        runner.generate_diagnostics(config)
+
+        class Dying(FakeStudio):
+            def count_tokens(self, payload):
+                raise RuntimeError("tokenizer unavailable")
+
+        with self.assertRaises(RuntimeError):
+            runner.calibrate_diagnostics(config, Dying(self.root / "captures.jsonl"))
+        runs = [json.loads(line) for line in (config.experiment_dir / runner.CALIBRATION_RUNS_NAME).read_text().splitlines()]
+        self.assertEqual(len(runs), 1)
+        self.assertIn("tokenizer unavailable", runs[0]["error"])
+        self.assertIn("calibrate_s", runner.day3_other_seconds(config)[0])
 
     def test_full_that_does_not_fit_is_dropped_never_truncated(self):
         config = self.config()
@@ -3949,8 +4009,10 @@ def _flaky_replay(flaky: dict):
 
 class HeldoutRunTests(unittest.TestCase):
     """The whole frozen held-out matrix on the fakes, once per class: a freeze, then ``run --split
-    heldout`` for constrained A, constrained B and Full, with one Native cell failing for good
-    (given up after MAX_INCOMPLETE_ATTEMPTS) and one failing once (retried as a new attempt).
+    heldout`` for constrained A, constrained B and Full, then plain --resume runs and finally one
+    with --give-up (the user's decision, R62). One Native cell and one Full cell keep failing (retried
+    without --give-up even past MAX_INCOMPLETE_ATTEMPTS, given up only by the --give-up run) and one
+    Native cell fails once (retried as a new attempt).
     Scoring is attempted (and must refuse) while cells are pending, and only at the end succeeds."""
 
     PERMANENT = ("diag-heldout-correction-user-early", "constrained_b", "native")
@@ -3979,17 +4041,23 @@ class HeldoutRunTests(unittest.TestCase):
         cls.capture = cls.config.experiment_dir / "captured_payloads.jsonl"
         mark_hooks(cls.capture)
         cls.studio = FakeStudio(cls.capture)
-        cls.flaky = {cls.PERMANENT: runner.MAX_INCOMPLETE_ATTEMPTS, cls.ONCE: 1, cls.FULL: runner.MAX_INCOMPLETE_ATTEMPTS}
+        stuck = runner.MAX_INCOMPLETE_ATTEMPTS + 1  # fails on every visit before the --give-up run
+        cls.flaky = {cls.PERMANENT: stuck, cls.ONCE: 1, cls.FULL: stuck}
         cls.registered = runner.heldout_cells(
             runner.read_diagnostic_cases(cls.config, "heldout"), policies = cls.config.policies,
             mask_cases = sorted(c.case_id for c in runner.read_diagnostic_cases(cls.config, "heldout")
                                 if runner.has_tool_exchange(c)))
-        cls.codes, cls.pending_scores = [], []
+        cls.codes, cls.pending_scores, cls.errs = [], [], []
         never = mock.Mock(side_effect = AssertionError("run never scores or opens the sealed answers"))
-        # The notebook's held-out A, B and Full cells, then plain --resume runs until everything is terminal.
+        # The notebook's held-out A, B and Full cells, three plain --resume runs (the third is a 4th
+        # visit of the stuck cells: still retried, never given up without the flag), then --give-up.
         invocations = [["--context", "constrained_a"], ["--context", "constrained_b"], ["--context", "full"],
-                       [], [], []]
+                       [], [], [], ["--give-up"]]
         for extra in invocations:
+            if extra == ["--give-up"]:
+                cls.summary_before_give_up = json.loads(
+                    (cls.config.experiment_dir / runner.HELDOUT_SUMMARY_NAME).read_text())
+            err = io.StringIO()
             with mock.patch.object(runner, "_studio_client", return_value = cls.studio), \
                     mock.patch.object(runner, "running_llama_server_cmdlines",
                                       side_effect = lambda: FAKE_CMDLINE(cls.studio.context_length)), \
@@ -3997,9 +4065,10 @@ class HeldoutRunTests(unittest.TestCase):
                     mock.patch.object(runner.scoring, "score_run", never), \
                     mock.patch.object(runner.scoring, "read_sealed_answers", never), \
                     mock.patch.object(runner, "check_answer", never), \
-                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    redirect_stdout(io.StringIO()), redirect_stderr(err):
                 cls.codes.append(runner.main(["run", "--suite", "diagnostic", "--split", "heldout", "--resume",
                                               "--config", str(cls.path), "--capture-log", str(cls.capture)] + extra))
+            cls.errs.append(err.getvalue())
             try:
                 cls.score()
                 cls.pending_scores.append(None)
@@ -4025,9 +4094,9 @@ class HeldoutRunTests(unittest.TestCase):
 
     def test_every_cell_gets_a_terminal_status(self):
         # A, B and Full each leave their flaky cell pending (exit 1). The next plain --resume retries
-        # ONCE (now completes), PERMANENT and FULL (fail again), the one after fails those a third
-        # time, and the last gives both up as interrupted: exit 0.
-        self.assertEqual(self.codes, [1, 1, 1, 1, 1, 0])
+        # ONCE (now completes), PERMANENT and FULL (fail again); the next two fail those again, the
+        # second of them at their 4th visit (no give-up without the flag); --give-up ends it: exit 0.
+        self.assertEqual(self.codes, [1, 1, 1, 1, 1, 1, 0])
         self.assertEqual(len(self.registered), 144 + 16 + 48)
         for cell in self.registered:
             with self.subTest(cell = "/".join(cell)):
@@ -4053,13 +4122,13 @@ class HeldoutRunTests(unittest.TestCase):
         self.assertIn("connection reset", json.loads((once[0] / runner.INFRA_FAILURE_NAME).read_text())["error"])
         self.assertEqual(self.latest(self.ONCE)["status"], "completed")
         attempts = sorted(self.cell(self.PERMANENT).glob("attempt-*"))
-        self.assertEqual(len(attempts), runner.MAX_INCOMPLETE_ATTEMPTS + 1)
+        self.assertEqual(len(attempts), runner.MAX_INCOMPLETE_ATTEMPTS + 2)  # 4 failed visits, then the give-up
         for path in attempts[:-1]:
             self.assertFalse((path / "complete.json").exists())
             self.assertTrue((path / "interrupted.json").exists())
         result = self.latest(self.PERMANENT)
         self.assertEqual(result["status"], "interrupted")
-        self.assertEqual([i["attempt"] for i in result["gave_up"]["incomplete_attempts"]], [1, 2, 3])
+        self.assertEqual([i["attempt"] for i in result["gave_up"]["incomplete_attempts"]], [1, 2, 3, 4])
         self.assertTrue(all("connection reset" in i["error"] for i in result["gave_up"]["incomplete_attempts"]))
         self.assertFalse((attempts[-1] / "calls.jsonl").exists())  # the give-up makes no call
         # The Full cell at B reuses the given-up A cell, so it keeps "interrupted" and says why (R32).
@@ -4070,20 +4139,31 @@ class HeldoutRunTests(unittest.TestCase):
         self.assertIn("given up", interrupted["/".join(self.PERMANENT)])
         self.assertIn("given up", interrupted["/".join(self.FULL)])
         self.assertIn("ended interrupted", interrupted["/".join(reused)])
+        # Before the --give-up run the stuck cells were pending with their errors, eligible for it,
+        # and the run printed each one's infrastructure errors.
+        before = {p["cell"]: p for p in self.summary_before_give_up["pending"]}
+        self.assertEqual(set(before), {"/".join(c) for c in (self.PERMANENT, self.FULL, reused)})
+        stuck = before["/".join(self.PERMANENT)]
+        self.assertTrue(stuck["give_up_eligible"])
+        self.assertEqual(len(stuck["incomplete_attempts"]), 4)
+        self.assertTrue(all("connection reset" in i["error"] for i in stuck["incomplete_attempts"]))
+        self.assertIn("/".join(self.PERMANENT) + ":", self.errs[5])
+        self.assertIn("connection reset", self.errs[5])
+        self.assertIs(self.summary_before_give_up["gates"]["2_every_cell_terminal"]["met"], False)
 
     def test_score_run_waits_for_terminal_heldout(self):
-        # After each of the first five runs a cell was pending, so scoring refused, naming it.
-        for message in self.pending_scores[:5]:
+        # After each of the first six runs a cell was pending, so scoring refused, naming it.
+        for message in self.pending_scores[:6]:
             self.assertIsNotNone(message)
             self.assertIn("pending, not scoring", message)
         self.assertIn("/full: no attempt", self.pending_scores[1])  # B done, Full not yet run
         self.assertIn("abstention-late-same_entity/constrained_b/full: no attempt", self.pending_scores[4])
-        for message in self.pending_scores[1:5]:
+        for message in self.pending_scores[1:6]:
             self.assertIn("/".join(self.PERMANENT), message)
         for message in self.pending_scores[:3]:  # ONCE's attempt-1 alone (interrupted) is pending
             self.assertIn("/".join(self.ONCE) + ": attempt-1 has no complete.json", message)
         self.assertNotIn("/".join(self.ONCE), self.pending_scores[3])
-        self.assertIsNone(self.pending_scores[5])  # every cell terminal: scoring went through
+        self.assertIsNone(self.pending_scores[6])  # every cell terminal: scoring went through
         rows = _read_scores(self.config.experiment_dir / "heldout" / "heldout" / "scores.jsonl")
         self.assertEqual(len(rows), len(self.registered))
         given_up = next(r for r in rows if (r["case_id"], r["context"], r["policy"]) == self.PERMANENT)
@@ -4142,9 +4222,22 @@ class HeldoutRunTests(unittest.TestCase):
         drive = self.config.durable_root / self.config.experiment_id / runner.HELDOUT_SUMMARY_NAME
         self.assertEqual(json.loads(drive.read_text()), s)
         stages = _read_scores(self.config.experiment_dir / runner.HELDOUT_STAGES_NAME)
-        self.assertEqual(sum(1 for r in stages if r.get("event") == "started"), 6)
+        self.assertEqual(sum(1 for r in stages if r.get("event") == "started"), 7)
         self.assertEqual(len(s["reused_full"]), 16)
         self.assertEqual(s["native_checkpoints"]["/".join(self.PERMANENT[:2])]["status"], "interrupted")
+        # The Task 7 gate is not widened (R61): every cell is terminal and the freeze came first, but
+        # the given-up cells fail gate 3 and the given-up Native cell fails gate 4, each with its reason.
+        gates = s["gates"]
+        self.assertIs(gates["1_freeze_before_first_call"]["met"], True)
+        self.assertIs(gates["2_every_cell_terminal"]["met"], True)
+        reused = ("diag-heldout-abstention-late-same_entity", "constrained_b", "full")
+        three = {f["cell"]: f["reason"] for f in gates["3_validity_passes_or_invalid_protocol_reported"]["failing"]}
+        self.assertEqual(set(three), {"/".join(c) for c in (self.PERMANENT, self.FULL, reused)})
+        self.assertTrue(all(r.startswith("interrupted:") for r in three.values()), three)
+        four = gates["4_native_checkpoints_recorded"]["failing"]
+        self.assertEqual([f["cell"] for f in four], ["/".join(self.PERMANENT)])
+        self.assertIn("status interrupted", four[0]["reason"])
+        self.assertIs(s["gate_passed"], False)
 
     def test_without_resume_a_rerun_refuses_and_a_scope_mismatch_refuses(self):
         with mock.patch.object(runner, "_harness_porcelain", return_value = ""), \

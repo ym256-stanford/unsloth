@@ -3093,12 +3093,48 @@ def _rendered(case: Case, ctx: ContextConfig, counter: "LiveCounter") -> list[di
     return _with_system(case, source)
 
 
+def _record_run(config: Config, history: str, started: float, line: dict) -> None:
+    """One line in ``runs/<kind>.jsonl`` for a GPU-attached step, success or not (ruling R62):
+    a run that raised still spent its time. A failed run's line carries ``error``; if the line
+    itself cannot be written then (e.g. Drive gone), say so rather than hide the original error."""
+    line = {"elapsed_s": round(time.monotonic() - started, 3), "measured_at": time.time(), **line}
+    if "error" not in line:
+        _append_stage(config, line, history)
+        return
+    try:
+        _append_stage(config, line, history)
+    except Exception as exc:  # noqa: BLE001 - the original exception is what propagates
+        print(f"could not record the failed run's time in {history}: {type(exc).__name__}: {exc}", file = sys.stderr)
+
+
+def _generation_or_none(config: Config) -> Optional[str]:
+    try:
+        return _generation_id(config)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def calibrate_diagnostics(config: Config, client) -> dict:
+    """``_calibrate_diagnostics``, with every run's time in runs/calibration.jsonl, a run that
+    raises included (rulings R52, R62)."""
+    started = time.monotonic()
+    try:
+        record = _calibrate_diagnostics(config, client, started)
+    except BaseException as exc:
+        _record_run(config, CALIBRATION_RUNS_NAME, started,
+                    {"generation": _generation_or_none(config), "error": f"{type(exc).__name__}: {exc}"})
+        raise
+    _record_run(config, CALIBRATION_RUNS_NAME, started, {
+        "elapsed_s": record["elapsed_s"], "measured_at": record["measured_at"],
+        "generation": record["generation"], "passed": record["passed"]})
+    return record
+
+
+def _calibrate_diagnostics(config: Config, client, started: float) -> dict:
     """Development only: count each dev case's rendered source with Studio's tokenizer at both
     sizes and estimate its Native checkpoints as floor(tokens / prompt_budget). The measured
     count comes from the dev Native cells (Task 4); a case below ``min_checkpoints`` means
     adjusting ``diagnostics.target_tokens`` and regenerating before freeze. Writes calibration.json."""
-    started = time.monotonic()
     cases = read_diagnostic_cases(config, "dev")
     minimum = config.diagnostics.min_checkpoints
     counters = {name: LiveCounter(client, max_tokens = ctx.max_output_tokens) for name, ctx in config.contexts.items()}
@@ -3127,8 +3163,6 @@ def calibrate_diagnostics(config: Config, client) -> dict:
         "elapsed_s": round(time.monotonic() - started, 3),  # GPU-attached time, for projection.json (R48)
     }
     _write_record(config, CALIBRATION_NAME, record)
-    _append_stage(config, {"elapsed_s": record["elapsed_s"], "measured_at": record["measured_at"],
-                           "generation": record["generation"], "passed": record["passed"]}, CALIBRATION_RUNS_NAME)
     return record
 
 
@@ -3143,12 +3177,29 @@ def full_fit(
     config: Config, client, *, cmdlines = running_llama_server_cmdlines,
     read_memory: Callable[[], list[int]] = read_gpu_memory_mib,
 ) -> dict:
+    """``_full_fit``, with every run's time in runs/full_fit.jsonl, a run that raises included
+    (rulings R52, R62)."""
+    started = time.monotonic()
+    try:
+        record = _full_fit(config, client, cmdlines = cmdlines, read_memory = read_memory, began = started)
+    except BaseException as exc:
+        _record_run(config, FULL_FIT_RUNS_NAME, started,
+                    {"generation": _generation_or_none(config), "error": f"{type(exc).__name__}: {exc}"})
+        raise
+    _record_run(config, FULL_FIT_RUNS_NAME, started, {
+        "elapsed_s": record["elapsed_s"], "measured_at": record["measured_at"],
+        "generation": record["generation"], "fit": record["fit"]})
+    return record
+
+
+def _full_fit(
+    config: Config, client, *, cmdlines, read_memory: Callable[[], list[int]], began: float,
+) -> dict:
     """Size Full on every split's longest rendered input (tokenize-only: held-out cases are
     counted, never generated from, and no answer is opened), load it once at
     ``derive_full_context`` (or the configured size) while sampling GPU memory, verify what
     llama-server runs, and write full_fit.json. A window that does not fit is never shrunk: Full
     is dropped from the affected cells and reported."""
-    began = time.monotonic()
     output = config.full.max_output_tokens
     measures, ids = [], []
     for split in DIAGNOSTIC_SPLITS:
@@ -3199,8 +3250,6 @@ def full_fit(
     record.update(problems = problems, fit = fit, outcome = full_fit_outcome(fit, ids), measured_at = time.time(),
                   elapsed_s = round(time.monotonic() - began, 3))  # counting + load, for projection.json (R48)
     _write_record(config, FULL_FIT_NAME, record)
-    _append_stage(config, {"elapsed_s": record["elapsed_s"], "measured_at": record["measured_at"],
-                           "generation": record["generation"], "fit": fit}, FULL_FIT_RUNS_NAME)
     return record
 
 
@@ -4937,14 +4986,16 @@ HELDOUT_RUN = "heldout"
 HELDOUT_SCOPES = (*CONSTRAINED, "full")
 INFRA_FAILURE_NAME = "infrastructure.json"
 # A cell is retried (a new attempt, R21) after an infrastructure failure: Studio unreachable, a
-# killed process or Colab restart, an exception outside the replay. After this many incomplete
-# attempts it is given up: one more attempt records the terminal status "interrupted" (R40).
+# killed process or Colab restart, an exception outside the replay. Once it has this many incomplete
+# attempts, a run given --give-up (the user's explicit decision, ruling R62) gives it up: one more
+# attempt records the terminal status "interrupted" (R40). Without --give-up it is retried again.
 MAX_INCOMPLETE_ATTEMPTS = 3
 GIVE_UP_RULE = (
     f"an attempt without complete.json (interrupted.json, or none after a kill) is pending and --resume "
-    f"retries the cell as a new attempt; once a cell has {MAX_INCOMPLETE_ATTEMPTS} incomplete attempts, the next "
-    "visit gives it up: a final attempt records status \"interrupted\" with the earlier attempts and their "
-    "infrastructure errors, makes no call, and is never retried; scoring counts it not_applicable"
+    f"retries the cell as a new attempt; once a cell has {MAX_INCOMPLETE_ATTEMPTS} or more incomplete attempts, "
+    "only a run given --give-up (the user's explicit decision) gives it up: a final attempt records status "
+    "\"interrupted\" with the earlier attempts and their infrastructure errors, makes no call, and is never "
+    "retried; scoring counts it not_applicable, and an interrupted cell fails the Task 7 gate (ruling R61)"
 )
 HELDOUT_SCORING_NOTE = (
     "run never scores: scoring.score_run(<experiment>/heldout, 'heldout', cells=<registered>) refuses until every "
@@ -5018,6 +5069,7 @@ class HeldoutCellRunner(DiagnosticRun):
         super().__init__(config, client, capture_log = capture_log, cmdlines = cmdlines, run = HELDOUT_RUN,
                          choice = choice, cases = cases, full_size = full_size, store = heldout_store(config))
         self.given_up = 0
+        self.allow_give_up = False  # set by run --give-up only (ruling R62)
 
     def _logger(self, attempt: Attempt) -> CallLog:
         log = super()._logger(attempt)
@@ -5066,13 +5118,13 @@ class HeldoutCellRunner(DiagnosticRun):
 
     def _run_cell(self, case: Case, ctx: ContextConfig, policy: str) -> bool:
         incomplete = self.incomplete_attempts(case.case_id, ctx.name, policy)
-        if len(incomplete) >= MAX_INCOMPLETE_ATTEMPTS:
+        if self.allow_give_up and len(incomplete) >= MAX_INCOMPLETE_ATTEMPTS:
             return self._give_up(case, ctx.name, policy, incomplete)
         return super()._run_cell(case, ctx, policy)
 
     def _reuse_cell(self, case: Case, context: str, source_context: str) -> bool:
         incomplete = self.incomplete_attempts(case.case_id, context, "full")
-        if len(incomplete) >= MAX_INCOMPLETE_ATTEMPTS:
+        if self.allow_give_up and len(incomplete) >= MAX_INCOMPLETE_ATTEMPTS:
             return self._give_up(case, context, "full", incomplete)
         return super()._reuse_cell(case, context, source_context)
 
@@ -5119,7 +5171,8 @@ class HeldoutRun(DevTuning):
             return [c for c in self.cells if c[2] == "full"]
         return [c for c in self.cells if c[1] == only and c[2] != "full"]
 
-    def execute(self, *, only: Optional[str] = None, resume: bool = False) -> int:
+    def execute(self, *, only: Optional[str] = None, resume: bool = False, give_up: bool = False) -> int:
+        self.runner.allow_give_up = give_up
         problems = self.problems()
         if problems:
             print("held-out run refused before loading a model:", file = sys.stderr)
@@ -5139,7 +5192,7 @@ class HeldoutRun(DevTuning):
                   "them. Nothing is run or scored twice.", file = sys.stderr)
             return 2
         stage = only or "all"
-        record: dict[str, Any] = {"stage": stage, "started": time.time(), "resume": resume, "loads": [],
+        record: dict[str, Any] = {"stage": stage, "started": time.time(), "resume": resume, "give_up": give_up, "loads": [],
                                   "groups": [HELDOUT_RUN], "run_id": uuid.uuid4().hex, "event": "finished",
                                   "full": f"Full at {self.scope['full_size']}" if self.scope["full_size"] else "Full not in scope"}
         _append_stage(self.config, {"event": "started", "run_id": record["run_id"], "stage": stage,
@@ -5166,6 +5219,9 @@ class HeldoutRun(DevTuning):
         if not loaded or failures or pending:
             print(f"held-out {stage}: {len(pending)} cell(s) not terminal ({len(failures)} infrastructure failure(s)); "
                   f"rerun with --resume ({GIVE_UP_RULE})", file = sys.stderr)
+            for p in pending:
+                errors = [i.get("error") for i in p.get("incomplete_attempts") or []]
+                print(f"  - {p['cell']}: {p['why']}; infrastructure errors {errors}", file = sys.stderr)
             return 1
         return 0
 
@@ -5241,7 +5297,13 @@ def write_heldout_summary(config: Config) -> dict:
                 mine[k] += kind[k]
         number, result, why = scoring._terminal_result(store._cell(*cell))
         if result is None:
-            pending.append({"cell": key, "why": why})
+            incomplete = []
+            for n, path in store._attempts(*cell, local_only = True):
+                if not (path / "complete.json").exists():
+                    failure = _read_json(path / INFRA_FAILURE_NAME)
+                    incomplete.append({"attempt": n, "error": failure.get("error") if isinstance(failure, dict) else None})
+            pending.append({"cell": key, "why": why, "incomplete_attempts": incomplete,
+                            "give_up_eligible": len(incomplete) >= MAX_INCOMPLETE_ATTEMPTS})
             continue
         status = result["status"]
         for table, name in ((by_policy, policy), (by_context, context), (by_policy_context, f"{policy}/{context}")):
@@ -5278,14 +5340,35 @@ def write_heldout_summary(config: Config) -> dict:
     first_stage = min((float(r["started"]) for r in stages), default = None)
     first_call = min(starts, default = None)
     registered = len(cells)
+    no_count = []
+    for c in (c for c in cells if c[2] == "native"):
+        row = checkpoints.get(f"{c[0]}/{c[1]}")
+        if row is None:
+            no_count.append({"cell": "/".join(c), "reason": "not terminal (pending)"})
+        elif not _is_count(row["observed"]):
+            no_count.append({"cell": "/".join(c), "reason": f"no checkpoint count recorded (status {row['status']})"})
+    not_valid = ([{"cell": r["cell"], "reason": f"interrupted: {r['reason']}"} for r in interrupted]
+                 + [{"cell": r["cell"], "reason": f"status {r['status']}, validity passed {r['validity_passed']}"}
+                    for r in unexplained]
+                 + [{"cell": p["cell"], "reason": f"not terminal: {p['why']}"} for p in pending])
+    freeze_first = (None if frozen_at is None or untimed or first_call is None
+                    else frozen_at < first_call and (first_stage is None or frozen_at < first_stage))
+    # The plan's Task 7 gate, not widened (ruling R61): an interrupted (given-up) cell fails 3, and a
+    # Native cell without a recorded checkpoint count (interrupted or pending included) fails 4.
+    gates = {
+        "1_freeze_before_first_call": {"met": freeze_first is True, "value": freeze_first},
+        "2_every_cell_terminal": {"met": not pending, "failing": [{"cell": p["cell"], "reason": p["why"]} for p in pending]},
+        "3_validity_passes_or_invalid_protocol_reported": {"met": not not_valid, "failing": not_valid},
+        "4_native_checkpoints_recorded": {"met": not no_count, "failing": no_count},
+    }
     summary = {
         "split": "heldout", "experiment_id": config.experiment_id, "generation": _generation_id(config),
         "config_hash": config_hash(config), "generated_at": time.time(),
         "freeze": {"frozen_at": frozen_at, "commit": (frozen.get("pins") or {}).get("commit"),
                    "first_stage_started_at": first_stage, "first_call_at": first_call,
                    "calls_without_timestamp": untimed,
-                   "freeze_before_first_call": (None if frozen_at is None or untimed or first_call is None
-                                                else frozen_at < first_call and (first_stage is None or frozen_at < first_stage))},
+                   "freeze_before_first_call": freeze_first},
+        "gates": gates, "gate_passed": all(g["met"] for g in gates.values()),
         "scope": {k: scope[k] for k in ("policies", "winners", "full_size", "cuts", "reasons")},
         "mask_cases": scope["mask_cases"], "matrix": scope["matrix"],
         "registered_cells": registered, "terminal_cells": registered - len(pending), "all_terminal": not pending,
@@ -5376,7 +5459,7 @@ def _refuse_unhooked(capture: Path) -> bool:
 
 
 def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: Optional[str],
-            capture_log: Optional[str], context: Optional[str] = None) -> int:
+            capture_log: Optional[str], context: Optional[str] = None, give_up: bool = False) -> int:
     """``run --suite diagnostic --split dev``: the next pending development stage. Tuning steps and
     the confirmation pass need Studio; the projection reads saved records only.
     ``--split heldout [--context constrained_a|constrained_b|full]``: the frozen held-out matrix
@@ -5411,9 +5494,10 @@ def run_cli(config: Config, *, suite: str, split: str, resume: bool, base_url: O
         if client is None:
             return 1
         run.client = run.runner.client = client
-        return run.execute(only = context, resume = resume)
-    if context is not None:
-        print("--context applies to --split heldout only; dev stages load each size themselves", file = sys.stderr)
+        return run.execute(only = context, resume = resume, give_up = give_up)
+    if context is not None or give_up:
+        print("--context and --give-up apply to --split heldout only; dev stages load each size themselves",
+              file = sys.stderr)
         return 2
     try:
         stage = next_dev_stage(config)
@@ -5481,6 +5565,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             command.add_argument("--capture-log", default = None)
             command.add_argument("--context", choices = HELDOUT_SCOPES, default = None,
                                  help = "held-out only: run one size (or Full) of the frozen matrix")
+            command.add_argument("--give-up", action = "store_true",
+                                 help = f"held-out only: give up cells with {MAX_INCOMPLETE_ATTEMPTS}+ incomplete attempts "
+                                        "as terminal 'interrupted' (irreversible; the user's decision)")
         if name == "freeze":
             command.add_argument("--accept-below-min-checkpoints", default = None, metavar = "REASON",
                                  help = "freeze although dev Native cells are below min_checkpoints; the reason is recorded")
@@ -5529,7 +5616,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "run":
         return run_cli(
             config, suite = args.suite, split = args.split, resume = args.resume, base_url = args.base_url,
-            capture_log = args.capture_log, context = args.context,
+            capture_log = args.capture_log, context = args.context, give_up = args.give_up,
         )
     print(f"{args.command} is not implemented yet (lands on {_LATER[args.command]})", file = sys.stderr)
     return 2

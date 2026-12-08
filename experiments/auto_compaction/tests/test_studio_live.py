@@ -22,9 +22,9 @@ AUTO_COMPACTION_CONFIG) and require every entry to pass. They need no model load
 Day 3 (``Day3Tests``): the held-out run has finished (``run --split heldout`` for both sizes and
 Full) and the notebook's summary cell wrote heldout/summary.json. They read only saved artifacts
 and check the plan's Task 7 gate: the freeze was completed before the first held-out call, every
-held-out cell is terminal, every cell's validity.json passes or the cell is reported (an
-invalid_protocol cell with its failed checks, an interrupted cell with why it was given up), and
-every Native cell recorded its observed checkpoints. No model needs to be loaded:
+held-out cell is terminal, every cell's validity.json passes or the cell is reported as
+invalid_protocol with its failed checks, and every Native cell recorded its observed checkpoints.
+A given-up (interrupted) cell fails gates 3 and 4 (ruling R61). No model needs to be loaded:
 
   python -m pytest experiments/auto_compaction/tests/test_studio_live.py -m live -k Day3Tests -v
 """
@@ -504,32 +504,45 @@ class Day3Tests(unittest.TestCase):
         self.assertTrue(self.summary["all_terminal"], self.summary["pending"][:10])
 
     def test_3_every_validity_passes_or_the_cell_is_reported(self):
+        """Passes, or is invalid_protocol with its failed checks. Not widened (ruling R61): an
+        interrupted (given-up) cell, a pending one, or any other unpassed validity fails the gate."""
+        failing = []
         for cell in self.cells:
-            number, result, _ = self.latest(cell)
+            key = "/".join(cell)
+            number, result, why = self.latest(cell)
             if result is None:
-                continue  # test 2 reports it
-            with self.subTest(cell = "/".join(cell)):
-                validity = json.loads((self.store._cell(*cell) / f"attempt-{number}" / self.runner.VALIDITY_NAME)
-                                      .read_text(encoding = "utf-8"))
-                if result["status"] == "invalid_protocol":
-                    self.assertTrue(validity.get("failed"), "invalid_protocol without a failed check")
-                elif result["status"] == "interrupted":
-                    reason = (result.get("gave_up") or {}).get("reason") or result.get("reuse_failure")
-                    self.assertTrue(reason, "interrupted without a give-up reason")
-                else:
-                    self.assertIs(validity.get("passed"), True, validity.get("failed"))
-        self.assertEqual(self.summary["validity"]["unexplained"], [])
+                failing.append(f"{key}: not terminal ({why})")
+                continue
+            validity = json.loads((self.store._cell(*cell) / f"attempt-{number}" / self.runner.VALIDITY_NAME)
+                                  .read_text(encoding = "utf-8"))
+            if result["status"] == "invalid_protocol":
+                if not validity.get("failed"):
+                    failing.append(f"{key}: invalid_protocol without a failed check")
+            elif result["status"] == "interrupted":
+                reason = (result.get("gave_up") or {}).get("reason") or result.get("reuse_failure")
+                failing.append(f"{key}: interrupted ({reason})")
+            elif validity.get("passed") is not True:
+                failing.append(f"{key}: status {result['status']}, validity failed {validity.get('failed')}")
+        self.assertEqual(failing, [], f"{len(failing)} held-out cell(s) fail gate 3:\n" + "\n".join(failing))
+        self.assertTrue(self.summary["gates"]["3_validity_passes_or_invalid_protocol_reported"]["met"])
 
     def test_4_every_native_cell_recorded_its_checkpoints(self):
+        """An integer observed checkpoint count on every Native cell; an interrupted or pending
+        Native cell has none and fails the gate (ruling R61)."""
         natives = [c for c in self.cells if c[2] == "native"]
         self.assertTrue(natives)
+        failing = []
         for cell in natives:
-            _, result, _ = self.latest(cell)
-            if result is None or result["status"] == "interrupted":
-                continue  # tests 2 and 3 report these
-            with self.subTest(cell = "/".join(cell)):
-                self.assertIsInstance(result.get("natural_checkpoints"), int)
-                self.assertIn(f"{cell[0]}/{cell[1]}", self.summary["native_checkpoints"])
+            key = "/".join(cell)
+            _, result, why = self.latest(cell)
+            if result is None:
+                failing.append(f"{key}: not terminal ({why})")
+            elif not isinstance(result.get("natural_checkpoints"), int) or isinstance(result.get("natural_checkpoints"), bool):
+                failing.append(f"{key}: no checkpoint count recorded (status {result['status']})")
+            elif f"{cell[0]}/{cell[1]}" not in self.summary["native_checkpoints"]:
+                failing.append(f"{key}: missing from heldout/summary.json")
+        self.assertEqual(failing, [], f"{len(failing)} Native cell(s) fail gate 4:\n" + "\n".join(failing))
+        self.assertTrue(self.summary["gates"]["4_native_checkpoints_recorded"]["met"])
 
 
 if __name__ == "__main__":
