@@ -27,6 +27,7 @@ _EXPECTED_POST_PARAMS = ["self", "body", "timeout", "path"]
 _GENERATION_PATHS = ("/v1/chat/completions", "/v1/completions", "/completion")
 # Our own tag: Studio's @contextlib.contextmanager already sets __wrapped__ on _open_stream.
 _HOOK_MARKER = "_auto_compaction_capture_original"
+_CAPTURE_PATH = "_auto_compaction_capture_path"
 
 
 class ServerError(RuntimeError):
@@ -116,6 +117,7 @@ def install_capture_hook(backend_cls: type, log) -> Callable[[], None]:
         return original(self, url, payload, cancel_event)
 
     setattr(_open_stream, _HOOK_MARKER, original)
+    setattr(_open_stream, _CAPTURE_PATH, str(log.path.resolve()))
     setattr(backend_cls, "_open_stream", _open_stream)
 
     def restore() -> None:
@@ -144,6 +146,8 @@ def install_upstream_capture_hook(upstream_cls: type, log) -> Callable[[], None]
 
     setattr(build_request, _HOOK_MARKER, original_build)
     setattr(post, _HOOK_MARKER, original_post)
+    for wrapper in (build_request, post):
+        setattr(wrapper, _CAPTURE_PATH, str(log.path.resolve()))
     setattr(upstream_cls, "build_request", build_request)
     setattr(upstream_cls, "post", post)
 
@@ -208,6 +212,33 @@ def write_hook_marker(capture_log: Path, hooked: dict) -> Path:
     tmp.write_text(json.dumps(hook_marker_record(capture_log, hooked)), encoding = "utf-8")
     os.replace(tmp, path)
     return path
+
+
+def reinstate_hook_marker(capture_log: Path, *, backend_cls: type | None = None,
+                          upstream_cls: type | None = None) -> Path:
+    """Rewrite a missing or stale marker from the hooks live in THIS process, for a notebook whose
+    section 5 launched Studio but whose marker went missing. Never imports Studio: the classes come
+    from modules this process already loaded, and each hooked method must be the capture wrapper
+    writing to ``capture_log`` right now, so nothing is vouched for that is not true."""
+    hint = "restart the runtime and run sections 1-5 in order (section 5 launches Studio once per runtime)"
+    if backend_cls is None or upstream_cls is None:
+        backend_mod, routes_mod = sys.modules.get("core.inference.llama_cpp"), sys.modules.get("routes.inference")
+        if backend_mod is None or routes_mod is None:
+            raise ServerError(f"Studio was never launched in this runtime; {hint}")
+        backend_cls = backend_cls or getattr(backend_mod, "LlamaCppBackend")
+        upstream_cls = upstream_cls or getattr(routes_mod, "_LlamaUpstream")
+    hooked = {
+        "LlamaCppBackend._open_stream": (backend_cls, "_open_stream"),
+        "_LlamaUpstream.build_request": (upstream_cls, "build_request"),
+        "_LlamaUpstream.post": (upstream_cls, "post"),
+    }
+    want = str(Path(capture_log).resolve())
+    wrong = [f"{label} captures into {getattr(cls.__dict__.get(name), _CAPTURE_PATH, None)}"
+             for label, (cls, name) in hooked.items()
+             if getattr(cls.__dict__.get(name), _CAPTURE_PATH, None) != want]
+    if wrong:
+        raise ServerError(f"capture hooks are not live for {want} in this runtime ({'; '.join(wrong)}); {hint}")
+    return write_hook_marker(capture_log, hooked)
 
 
 def remove_hook_marker(capture_log: Path) -> None:

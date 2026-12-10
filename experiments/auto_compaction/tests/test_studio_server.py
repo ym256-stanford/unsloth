@@ -320,6 +320,28 @@ class HookMarkerTests(unittest.TestCase):
                 undo()
             self.assertTrue(any("no capture-hook marker" in p for p in studio_server.capture_hook_problems(log)))
 
+    def test_reinstate_rewrites_a_lost_marker_only_from_live_hooks_on_this_log(self):
+        studio_server, backend, upstream = self.hooked()
+        classes = dict(backend_cls = backend, upstream_cls = upstream)
+        with tempfile.TemporaryDirectory() as tmp:
+            log, other = Path(tmp) / "captured.jsonl", Path(tmp) / "other.jsonl"
+            with self.assertRaises(ServerError):  # nothing hooked yet
+                studio_server.reinstate_hook_marker(log, **classes)
+            restores = [install_capture_hook(backend, log), install_upstream_capture_hook(upstream, log)]
+            with self.assertRaisesRegex(ServerError, "not live for"):  # hooks write elsewhere
+                studio_server.reinstate_hook_marker(other, **classes)
+            self.assertFalse(studio_server.hook_marker_path(other).exists())
+            self.assertTrue(studio_server.capture_hook_problems(log))  # the marker is missing
+            studio_server.reinstate_hook_marker(log, **classes)
+            self.assertEqual(studio_server.capture_hook_problems(log), [])
+            for undo in reversed(restores):
+                undo()
+            with self.assertRaises(ServerError):  # restored: the hooks are gone
+                studio_server.reinstate_hook_marker(log, **classes)
+        with mock.patch.dict(studio_server.sys.modules, {"core.inference.llama_cpp": None}):
+            with self.assertRaisesRegex(ServerError, "never launched"):
+                studio_server.reinstate_hook_marker(Path("/nonexistent/x.jsonl"))
+
     def test_problems_for_a_bare_file_another_log_a_missing_hook_or_a_dead_process(self):
         from experiments.auto_compaction import studio_server
 
