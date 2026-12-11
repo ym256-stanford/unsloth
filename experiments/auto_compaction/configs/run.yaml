@@ -59,11 +59,12 @@ studio:
 # sm_89 GPU with b12966 kept every compaction number but changed the model's wording.
 # The notebook passes the release to studio/setup.sh (UNSLOTH_LLAMA_TAG / _RELEASE_TAG) and
 # refuses another GPU before setup; preflight checks both again and records them.
-# Days 1-2 ran on an L4 (user's choice, 2026-12-03). Day 3 runs on an A100 or an L4 (user, 2026-12-10:
+# Days 1-2 ran on an L4 (user's choice, 2026-12-03). Day 3 runs on an A100, L4 or T4 (user, 2026-12-10:
 # GPU fallback). This file pins the A100; the Colab notebook's section 2 detects the runtime's GPU and
 # writes a derived config with that GPU's pin and experiment_id day3-diagnostics-<gpu>, so each GPU
 # keeps its own records and freeze pins one GPU for dev and held-out alike.
-# "A100" matches both Colab variants (A100-SXM4-40GB / -80GB), compute 8.0; the L4 is compute 8.9.
+# "A100" matches both Colab variants (A100-SXM4-40GB / -80GB), compute 8.0; L4 8.9; T4 ("Tesla T4") 7.5,
+# whose 15 GB cannot hold all 15.8 GB of weights, so some layers run on the CPU (slowest).
 environment:
   llama_cpp_release: b12858-mix-86f7dbf   # its cuda13-older bundle lists sm 75/80/86/89
   gpu_name: A100                          # whole model name in nvidia-smi ("NVIDIA A100-SXM4-40GB")
