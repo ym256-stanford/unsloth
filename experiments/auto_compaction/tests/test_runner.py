@@ -338,9 +338,10 @@ class CliTests(unittest.TestCase):
         config = runner.load_config(REPO_ROOT / "experiments/auto_compaction/configs/run.yaml")
         self.assertEqual(config.contexts["constrained_a"].prompt_budget, 1536)
         # Day 3 runs under its own id (R43); Day 2's day2-smoke records never resume under it.
-        self.assertEqual(config.experiment_id, "day3-diagnostics")
+        # target_tokens 14,500 on dev calibration evidence (2026-12-12) runs under a new id.
+        self.assertEqual(config.experiment_id, "day3-diagnostics-14500")
         self.assertEqual(config.diagnostics, runner.DiagnosticsConfig(
-            seed = 3407, target_tokens = 13500, min_checkpoints = 3, gpu_hours_budget = 14.0))  # user, 2026-12-07 (C2)
+            seed = 3407, target_tokens = 14500, min_checkpoints = 3, gpu_hours_budget = 14.0))  # user, 2026-12-07 (C2)
 
 
 class OfflineImportTests(unittest.TestCase):

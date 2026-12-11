@@ -3,7 +3,10 @@
 
 # Day 3 runs under its own id (ruling R43): Day 2's day2-smoke records on Drive stay untouched
 # and never resume under this config.
-experiment_id: day3-diagnostics
+# target_tokens 13,500 -> 14,500 on dev calibration evidence (2026-12-12, T4 run): two dev cases measured
+# 10,679 and 10,722 tokens at 4,096, under the 10,752 (3 x 3,584) that 3 checkpoints need. A new
+# target is a new generation, so it runs under a new id (the notebook appends -<gpu>).
+experiment_id: day3-diagnostics-14500
 runtime_root: /content/auto-compaction-eval
 # Google Drive, authorized by the user on 2026-12-04. Case records land in
 # <durable_root>/<experiment_id>/cases/, each verified by checksum with complete.json written last.
@@ -75,7 +78,7 @@ environment:
 # change only on development calibration evidence, before freeze, under a new experiment_id.
 diagnostics:
   seed: 3407
-  target_tokens: 13500
+  target_tokens: 14500       # measured ~79% of target: shortest dev case ~11,470 tokens, 3 checkpoints at 4,096
   min_checkpoints: 3          # fewest Native checkpoints a dev case must reach at each size
   # Day 3's GPU-hour ceiling, A100 from 2026-12-10 (user, 2026-12-07: raised from 8 to 14 with ~25-round diagnostics, run over two
   # or more Colab sessions). run --split dev writes projection.json, which holds the projected
