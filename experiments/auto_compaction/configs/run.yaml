@@ -59,13 +59,14 @@ studio:
 # sm_89 GPU with b12966 kept every compaction number but changed the model's wording.
 # The notebook passes the release to studio/setup.sh (UNSLOTH_LLAMA_TAG / _RELEASE_TAG) and
 # refuses another GPU before setup; preflight checks both again and records them.
-# L4 for the whole week (user's choice, 2026-12-03; the plan assumed A100). No earlier run used
-# L4 with this release, so the next run is the reference. Risk carried: Full's context is
-# sized on Days 3-4 and must fit the L4's 24 GB next to 15.8 GB of weights.
+# Days 1-2 ran on an L4 (user's choice, 2026-12-03). Day 3 onward runs on an A100 (user, 2026-12-10:
+# L4 runtimes could not be allocated; Day 3 had recorded nothing yet). Every Day 3 session and the
+# held-out run must use the A100 (freeze pins it); Day 2's L4 wording is not compared against it.
+# "A100" matches both Colab variants (A100-SXM4-40GB / -80GB), compute 8.0.
 environment:
   llama_cpp_release: b12858-mix-86f7dbf   # its cuda13-older bundle lists sm 75/80/86/89
-  gpu_name: L4                            # whole model name in nvidia-smi ("NVIDIA L4", not L40S)
-  gpu_compute_capability: "8.9"
+  gpu_name: A100                          # whole model name in nvidia-smi ("NVIDIA A100-SXM4-40GB")
+  gpu_compute_capability: "8.0"
 
 # Diagnostic generation (generate-diagnostics). Cases are deterministic in (seed, target_tokens)
 # and the generator code; a different generation never replaces a saved one. target_tokens may
@@ -74,7 +75,7 @@ diagnostics:
   seed: 3407
   target_tokens: 13500
   min_checkpoints: 3          # fewest Native checkpoints a dev case must reach at each size
-  # Day 3's L4 ceiling (user, 2026-12-07: raised from 8 to 14 with ~25-round diagnostics, run over two
+  # Day 3's GPU-hour ceiling, A100 from 2026-12-10 (user, 2026-12-07: raised from 8 to 14 with ~25-round diagnostics, run over two
   # or more Colab sessions). run --split dev writes projection.json, which holds the projected
   # held-out matrix to what is left of it and applies the spec's cut order (Mask first).
   gpu_hours_budget: 14

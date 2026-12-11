@@ -5994,7 +5994,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if name == "generate-diagnostics":
             live = command.add_mutually_exclusive_group()
             live.add_argument("--calibrate", action = "store_true", help = "count dev cases (model loaded)")
-            live.add_argument("--full-fit", action = "store_true", help = "size and load Full on the L4")
+            live.add_argument("--full-fit", action = "store_true", help = "size and load Full on the pinned GPU")
             command.add_argument("--base-url", default = None)
         if name == "smoke":
             command.add_argument("--context", choices = SMOKE_SCOPES, default = "constrained_a")
